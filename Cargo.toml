@@ -2,5 +2,7 @@
 name = "ferrite_db"
 version = "0.1.0"
 edition = "2024"
+description = "Work in progress: a Mongo-style embedded document database, built while learning Rust"
+license = "MIT"
 
 [dependencies]
