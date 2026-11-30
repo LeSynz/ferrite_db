@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use super::object_id::ObjectId;
 use super::value::Value;
 
+#[derive(Clone, PartialEq)]
 pub struct Document {
     pub fields: HashMap<String, Value>,
 }
@@ -12,8 +13,39 @@ impl Document {
         Document { fields: HashMap::new() }
     }
 
-    // Top-level documents get an _id when stored. Nested ones don't.
+    // Only top-level documents get an _id.
     pub fn ensure_id(&mut self) {
         self.fields.entry(String::from("_id")).or_insert_with(|| Value::ObjectId(ObjectId::new()));
+    }
+}
+
+#[cfg(test)]
+impl Document {
+    pub fn from_pairs(pairs: Vec<(&str, Value)>) -> Self {
+        let mut doc = Document::new();
+        for (name, value) in pairs {
+            doc.fields.insert(name.to_string(), value);
+        }
+        doc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_id_adds_object_id() {
+        let mut doc = Document::new();
+        doc.ensure_id();
+        assert!(matches!(doc.fields.get("_id"), Some(Value::ObjectId(_))));
+    }
+
+    #[test]
+    fn ensure_id_keeps_existing_id() {
+        let mut doc = Document::new();
+        doc.fields.insert(String::from("_id"), Value::Int(5));
+        doc.ensure_id();
+        assert!(matches!(doc.fields.get("_id"), Some(Value::Int(5))));
     }
 }

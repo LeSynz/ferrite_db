@@ -4,7 +4,8 @@ use std::time::{ SystemTime, UNIX_EPOCH };
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-// 12 bytes: seconds since epoch, process id, counter. Same size as MongoDB's.
+// seconds, process id, counter
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectId([u8; 12]);
 
 impl ObjectId {
