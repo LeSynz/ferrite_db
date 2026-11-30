@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use super::fields::Fields;
 use super::object_id::ObjectId;
 use super::value::Value;
 
@@ -8,16 +7,18 @@ use super::json::MAX_DOC_DEPTH;
 
 #[derive(Clone, PartialEq)]
 pub struct Document {
-    pub fields: HashMap<String, Value>,
+    pub fields: Fields,
 }
 
 impl Document {
     pub fn new() -> Self {
-        Document { fields: HashMap::new() }
+        Document { fields: Fields::new() }
     }
 
     pub fn ensure_id(&mut self) {
-        self.fields.entry(String::from("_id")).or_insert_with(|| Value::ObjectId(ObjectId::new()));
+        if !self.fields.contains_key("_id") {
+            self.fields.insert("_id", Value::ObjectId(ObjectId::new()));
+        }
     }
 
     // "address.city" is the city field of the address document, and "scores.0"
@@ -183,9 +184,7 @@ fn set_in_document(
         return Ok(());
     }
 
-    let next = doc.fields
-        .entry(first.to_string())
-        .or_insert_with(|| Value::Document(Document::new()));
+    let next = doc.fields.get_or_insert_with(first, || Value::Document(Document::new()));
     set_in_value(next, rest, value, path)
 }
 

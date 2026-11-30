@@ -34,6 +34,14 @@ impl ObjectId {
         ObjectId(bytes)
     }
 
+    pub fn from_bytes(bytes: [u8; 12]) -> ObjectId {
+        ObjectId(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 12] {
+        &self.0
+    }
+
     pub fn from_hex(hex: &str) -> Option<ObjectId> {
         if hex.len() != 24 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;

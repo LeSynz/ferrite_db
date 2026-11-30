@@ -29,7 +29,7 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
             }
 
             // the value ends up that many arrays and documents down
-            let depth = match op.as_str() {
+            let depth = match op {
                 "$set" => {
                     value.check_names()?;
                     value.depth()
@@ -79,7 +79,7 @@ pub fn apply_validated(doc: &mut Document, update: &Document) -> Result<(), Erro
         };
 
         for (name, value) in &targets.fields {
-            match op.as_str() {
+            match op {
                 "$set" => doc.set_path(name, value.clone())?,
                 "$inc" => increment(doc, name, value)?,
                 _ => {
@@ -339,7 +339,7 @@ mod tests {
             let target = |op: &str, path: &str, value: Value| {
                 (op.to_string(), Value::Document(Document::from_pairs(vec![(path, value)])))
             };
-            let mut fields = std::collections::HashMap::new();
+            let mut fields = crate::document::fields::Fields::new();
             let (op1, v1) = target(first.0, first.1, first.2);
             let (op2, v2) = target(second.0, second.1, second.2);
             // two targets under one operator, or one each

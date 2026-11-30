@@ -6,7 +6,7 @@ use crate::document::value::Value;
 
 pub fn matches(doc: &Document, filter: &Document) -> Result<bool, Error> {
     for (key, condition) in &filter.fields {
-        let ok = match key.as_str() {
+        let ok = match key {
             "$and" => {
                 let mut all = true;
                 for sub in sub_filters("$and", condition)? {
@@ -44,7 +44,7 @@ pub fn matches(doc: &Document, filter: &Document) -> Result<bool, Error> {
 // error even when an index says nothing can match.
 pub fn validate(filter: &Document) -> Result<(), Error> {
     for (key, condition) in &filter.fields {
-        match key.as_str() {
+        match key {
             "$and" | "$or" => {
                 for sub in sub_filters(key, condition)? {
                     validate(sub)?;
@@ -67,7 +67,7 @@ pub fn validate(filter: &Document) -> Result<(), Error> {
 
 fn validate_operators(ops: &Document) -> Result<(), Error> {
     for (op, arg) in &ops.fields {
-        match (op.as_str(), arg) {
+        match (op, arg) {
             ("$gt" | "$gte" | "$lt" | "$lte" | "$ne", _) => {}
             ("$in" | "$all", Value::Array(_)) => {}
             ("$in" | "$all", _) => {

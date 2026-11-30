@@ -22,7 +22,7 @@ It runs as a TCP server. Each request and each response is one line of JSON.
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`
 - Update operators: `$set` and `$inc`
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
-- An append-only log, with a checksum on every line, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
+- An append-only log, in a compact binary format with a checksum on every record, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
 
 ## Try it
 

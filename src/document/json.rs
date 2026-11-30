@@ -66,7 +66,7 @@ fn write_string(out: &mut String, text: &str) {
 }
 
 fn write_document(out: &mut String, doc: &Document) {
-    let mut names: Vec<&String> = doc.fields.keys().collect();
+    let mut names: Vec<&str> = doc.fields.keys().collect();
     names.sort();
 
     out.push('{');
@@ -226,6 +226,7 @@ impl Parser<'_> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    doc.fields.shrink_to_fit();
                     return Ok(object_id_or_document(doc));
                 }
                 _ => {

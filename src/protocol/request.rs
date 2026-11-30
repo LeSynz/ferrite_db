@@ -132,7 +132,7 @@ fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, Error> {
         Some(Value::Document(fields)) if fields.fields.len() <= 1 => {
             fields.fields
                 .iter()
-                .map(|(name, value)| Ok((name.clone(), direction(value)?)))
+                .map(|(name, value)| Ok((name.to_string(), direction(value)?)))
                 .collect()
         }
         Some(Value::Document(_)) => {

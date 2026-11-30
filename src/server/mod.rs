@@ -521,8 +521,7 @@ mod tests {
                     for i in 0..50 {
                         assert!(client.ask(&insert_line(c, i)).contains(r#""ok":true"#));
                         // the reply came back, so this entry is already in the file
-                        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
-                        assert!(lines > i);
+                        assert!(crate::storage::log::count_records(&path) > i);
                     }
                 })
             })
@@ -531,7 +530,7 @@ mod tests {
             client.join().unwrap();
         }
 
-        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 200);
+        assert_eq!(crate::storage::log::count_records(&path), 200);
         std::fs::remove_file(&path).unwrap();
     }
 

@@ -1,5 +1,5 @@
 use std::fs::{ self, File, OpenOptions };
-use std::io::{ self, BufWriter, Read, Write };
+use std::io::{ self, BufReader, BufWriter, Read, Write };
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{ Path, PathBuf };
@@ -11,9 +11,8 @@ use std::time::Duration;
 
 use crate::error::Error;
 use crate::document::document::Document;
-use crate::document::json::{ from_json, to_json };
 use crate::document::object_id::ObjectId;
-use crate::document::value::Value;
+use super::binary::{ put_document, put_id, put_string, put_u32, Reader };
 
 pub enum Entry {
     Insert {
@@ -39,95 +38,77 @@ pub enum Entry {
     },
 }
 
-impl Entry {
-    fn to_line(&self) -> String {
-        let text = |s: &str| Value::String(s.to_string());
+const INSERT: u8 = 1;
+const UPDATE: u8 = 2;
+const DELETE: u8 = 3;
+const DELETE_MANY: u8 = 4;
+const CREATE_INDEX: u8 = 5;
 
-        let entry = match self {
-            Entry::Insert { collection, doc } =>
-                Document::from_pairs(
-                    vec![
-                        ("op", text("insert")),
-                        ("collection", text(collection)),
-                        ("doc", Value::Document(doc.clone()))
-                    ]
-                ),
-            Entry::Update { collection, filter, update } =>
-                Document::from_pairs(
-                    vec![
-                        ("op", text("update")),
-                        ("collection", text(collection)),
-                        ("filter", Value::Document(filter.clone())),
-                        ("update", Value::Document(update.clone()))
-                    ]
-                ),
-            Entry::Delete { collection, id } =>
-                Document::from_pairs(
-                    vec![
-                        ("op", text("delete")),
-                        ("collection", text(collection)),
-                        ("id", Value::ObjectId(*id))
-                    ]
-                ),
-            Entry::DeleteMany { collection, ids } =>
-                Document::from_pairs(
-                    vec![
-                        ("op", text("deleteMany")),
-                        ("collection", text(collection)),
-                        (
-                            "ids",
-                            Value::Array(
-                                ids
-                                    .iter()
-                                    .map(|id| Value::ObjectId(*id))
-                                    .collect()
-                            ),
-                        )
-                    ]
-                ),
-            Entry::CreateIndex { collection, field } =>
-                Document::from_pairs(
-                    vec![
-                        ("op", text("createIndex")),
-                        ("collection", text(collection)),
-                        ("field", text(field))
-                    ]
-                ),
-        };
-        to_json(&Value::Document(entry))
+impl Entry {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Entry::Insert { collection, doc } => {
+                out.push(INSERT);
+                put_string(&mut out, collection);
+                put_document(&mut out, doc);
+            }
+            Entry::Update { collection, filter, update } => {
+                out.push(UPDATE);
+                put_string(&mut out, collection);
+                put_document(&mut out, filter);
+                put_document(&mut out, update);
+            }
+            Entry::Delete { collection, id } => {
+                out.push(DELETE);
+                put_string(&mut out, collection);
+                put_id(&mut out, id);
+            }
+            Entry::DeleteMany { collection, ids } => {
+                out.push(DELETE_MANY);
+                put_string(&mut out, collection);
+                put_u32(&mut out, ids.len() as u32);
+                for id in ids {
+                    put_id(&mut out, id);
+                }
+            }
+            Entry::CreateIndex { collection, field } => {
+                out.push(CREATE_INDEX);
+                put_string(&mut out, collection);
+                put_string(&mut out, field);
+            }
+        }
+        out
     }
 
-    fn from_line(line: &str) -> Result<Entry, Error> {
-        let Value::Document(entry) = from_json(line)? else {
-            return Err(Error::storage("entry is not a document"));
-        };
-
-        let collection = entry.text_field("collection")?;
-        match entry.text_field("op")?.as_str() {
-            "insert" => Ok(Entry::Insert { collection, doc: entry.doc_field("doc")? }),
-            "update" =>
-                Ok(Entry::Update {
+    fn decode(bytes: &[u8]) -> Result<Entry, Error> {
+        let mut reader = Reader::new(bytes);
+        let op = reader.byte()?;
+        let collection = reader.string()?;
+        let entry = match op {
+            INSERT => Entry::Insert { collection, doc: reader.document()? },
+            UPDATE =>
+                Entry::Update {
                     collection,
-                    filter: entry.doc_field("filter")?,
-                    update: entry.doc_field("update")?,
-                }),
-            "delete" => Ok(Entry::Delete { collection, id: entry.id_field("id")? }),
-            "deleteMany" => {
-                let Some(Value::Array(items)) = entry.fields.get("ids") else {
-                    return Err(Error::storage("deleteMany needs a list of ids"));
-                };
-                let ids = items.iter().map(|item| {
-                    match item {
-                        Value::ObjectId(id) => Ok(*id),
-                        _ => Err(Error::storage("deleteMany ids must be ids")),
-                    }
-                });
-                Ok(Entry::DeleteMany { collection, ids: ids.collect::<Result<_, _>>()? })
+                    filter: reader.document()?,
+                    update: reader.document()?,
+                },
+            DELETE => Entry::Delete { collection, id: reader.id()? },
+            DELETE_MANY => {
+                let count = reader.count(12)?;
+                let mut ids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ids.push(reader.id()?);
+                }
+                Entry::DeleteMany { collection, ids }
             }
-            "createIndex" =>
-                Ok(Entry::CreateIndex { collection, field: entry.text_field("field")? }),
-            op => Err(Error::storage(format!("unknown op {}", op))),
-        }
+            CREATE_INDEX => Entry::CreateIndex { collection, field: reader.string()? },
+            op => {
+                return Err(Error::storage(format!("unknown op {}", op)));
+            }
+        };
+        reader.finish()?;
+        Ok(entry)
     }
 }
 
@@ -191,27 +172,115 @@ impl Durable {
     }
 }
 
-// Every line is the entry, a tab, and the CRC-32 of the entry as 8 hex digits. JSON
-// writes a tab inside a string as \t, so the last tab on a line is always this one.
-// A flipped bit, or a half-written line, no longer passes for data.
-fn record(entry: &Entry) -> String {
-    let json = entry.to_line();
-    format!("{}\t{:08x}\n", json, crc32(json.as_bytes()))
+// The file starts with MAGIC and goes on with records. A record is the length of the
+// entry, the checksum of that length, the entry, and the checksum of the entry, all
+// numbers as u32 little endian. The length has a checksum of its own so that a
+// flipped bit in it is told apart from an entry that a crash cut short: only a
+// length that checks out can say that the rest of the file is missing.
+const MAGIC: &[u8; 8] = b"FERRITE1";
+
+fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
+    let payload = entry.encode();
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return Err(Error::limit("an entry is too big for the log"));
+    };
+
+    let mut out = Vec::with_capacity(payload.len() + 12);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc32(&len.to_le_bytes()).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&crc32(&payload).to_le_bytes());
+    Ok(out)
 }
 
-fn parse_record(line: &str) -> Result<Entry, Error> {
-    let Some((json, sum)) = line.rsplit_once('\t') else {
-        return Err(Error::storage("there is no checksum"));
-    };
-    // lower case only: a bit flipped in a digit that is a letter must not still pass
-    if sum.len() != 8 || !sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(Error::storage("the checksum is not 8 lower case hex digits"));
+// a record around bytes that are not necessarily an entry
+#[cfg(test)]
+pub fn raw_record(payload: &[u8]) -> Vec<u8> {
+    let len = (payload.len() as u32).to_le_bytes();
+    [&len[..], &crc32(&len).to_le_bytes(), payload, &crc32(payload).to_le_bytes()].concat()
+}
+
+// how many entries a log file has right now
+#[cfg(test)]
+pub fn count_records(path: &Path) -> usize {
+    read_all(&fs::read(path).unwrap()).map_or(0, |(entries, _)| entries.len())
+}
+
+// Reads the records after the magic one at a time and gives each entry to `apply`, so
+// the log is never all in memory at once. Says how many entries there were and how
+// much of the file was whole records, which is less than all of it when a crash cut
+// the last one off.
+fn read_records<R: Read>(
+    mut input: R,
+    total: u64,
+    name: &str,
+    mut apply: impl FnMut(Entry) -> Result<(), Error>
+) -> Result<(usize, u64), Error> {
+    let fail = |why: &str| Error::storage(format!("cannot read log {}: {}", name, why));
+
+    let mut head = [0u8; 8];
+    if total < 8 || input.read_exact(&mut head).is_err() {
+        return Err(fail("it does not look like a ferrite log"));
     }
-    let expected = u32::from_str_radix(sum, 16).map_err(|_| Error::storage("bad checksum"))?;
-    if crc32(json.as_bytes()) != expected {
-        return Err(Error::storage("the checksum does not match"));
+    if &head != MAGIC {
+        return Err(
+            fail(
+                if head[0] == b'{' {
+                    "it is a JSON text log from an older version, delete it to start again"
+                } else {
+                    "it does not look like a ferrite log"
+                }
+            )
+        );
     }
-    Entry::from_line(json)
+
+    let mut count = 0;
+    let mut pos = 8u64;
+    let mut payload = Vec::new();
+    while pos < total {
+        let n = count + 1;
+        let left = total - pos;
+        // less than a header is what a crash in the middle of writing one leaves
+        if left < 8 {
+            break;
+        }
+
+        let mut header = [0u8; 8];
+        input.read_exact(&mut header).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
+        let len_bytes = [header[0], header[1], header[2], header[3]];
+        if crc32(&len_bytes) != u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
+            return Err(fail(&format!("record {} has a bad length", n)));
+        }
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if left - 8 < (len as u64) + 4 {
+            break;
+        }
+
+        payload.resize(len, 0);
+        input.read_exact(&mut payload).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
+        let mut sum = [0u8; 4];
+        input.read_exact(&mut sum).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
+        if crc32(&payload) != u32::from_le_bytes(sum) {
+            return Err(fail(&format!("record {}: the checksum does not match", n)));
+        }
+
+        let entry = Entry::decode(&payload).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
+        apply(entry)?;
+        count += 1;
+        pos += 8 + (len as u64) + 4;
+    }
+    Ok((count, pos))
+}
+
+// the same, for bytes that are already in memory
+#[cfg(test)]
+pub fn read_all(bytes: &[u8]) -> Result<(Vec<Entry>, usize), Error> {
+    let mut entries = Vec::new();
+    let (_, whole) = read_records(bytes, bytes.len() as u64, "test", |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok((entries, whole as usize))
 }
 
 const CRC_TABLE: [u32; 256] = crc_table();
@@ -261,7 +330,12 @@ pub struct Log {
 }
 
 impl Log {
-    pub fn open(path: &Path, policy: SyncPolicy) -> Result<(Log, Vec<Entry>), Error> {
+    // Gives every entry in the file to `apply`, in order, and then returns the log.
+    pub fn open(
+        path: &Path,
+        policy: SyncPolicy,
+        apply: impl FnMut(Entry) -> Result<(), Error>
+    ) -> Result<Log, Error> {
         let name = path.display();
         let existed = path.exists();
 
@@ -273,71 +347,44 @@ impl Log {
         let mut file = options
             .open(path)
             .map_err(|e| Error::storage(format!("cannot open {}: {}", name, e)))?;
-        if !existed {
-            sync_dir(path)?;
-        }
+        let total = file
+            .metadata()
+            .map_err(|e| Error::storage(format!("cannot read {}: {}", name, e)))?
+            .len();
 
-        let mut bytes = Vec::new();
-        file
-            .read_to_end(&mut bytes)
-            .map_err(|e| Error::storage(format!("cannot read {}: {}", name, e)))?;
-
-        // A line that ends in a newline was written whole. What comes after the last
-        // newline may be the start of an entry that a crash cut off.
-        let complete = bytes
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |i| i + 1);
-        let text = std::str::from_utf8(&bytes[..complete]).map_err(|e| {
-            let line =
-                bytes[..e.valid_up_to()]
-                    .iter()
-                    .filter(|b| **b == b'\n')
-                    .count() + 1;
-            Error::storage(format!("corrupt log {} on line {}: it is not text", name, line))
-        })?;
-
-        let mut entries = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            let entry = parse_record(line).map_err(|e|
-                Error::storage(format!("corrupt log {} on line {}: {}", name, i + 1, e))
-            )?;
-            entries.push(entry);
-        }
-
-        // Nothing is changed in the file until every line has been read and found good.
-        let tail = &bytes[complete..];
-        let mut length = complete as u64;
-        if !tail.is_empty() {
-            let whole = std::str
-                ::from_utf8(tail)
-                .ok()
-                .and_then(|text| parse_record(text).ok());
-            match whole {
-                // all of it is there, only the newline is missing
-                Some(entry) => {
-                    file
-                        .write_all(b"\n")
-                        .map_err(|e| Error::storage(format!("cannot repair {}: {}", name, e)))?;
-                    entries.push(entry);
-                    length += (tail.len() as u64) + 1;
-                }
-                // a crash in the middle of an entry
-                None if tail[0] == b'{' => {
-                    file
-                        .set_len(complete as u64)
-                        .map_err(|e| Error::storage(format!("cannot repair {}: {}", name, e)))?;
-                }
-                // not the start of an entry, so most likely not a log at all
-                None => {
-                    return Err(
-                        Error::storage(
-                            format!("{} does not look like a ferrite log, it ends in something that is not an entry", name)
-                        )
-                    );
-                }
+        let (entries, length) = if total < (MAGIC.len() as u64) {
+            let mut head = Vec::new();
+            file
+                .read_to_end(&mut head)
+                .map_err(|e| Error::storage(format!("cannot read {}: {}", name, e)))?;
+            // a new file, or one that a crash stopped part way through its first 8 bytes
+            if !MAGIC.starts_with(&head) {
+                return Err(
+                    Error::storage(
+                        format!("cannot read log {}: it does not look like a ferrite log", name)
+                    )
+                );
             }
-        }
+            let started = file
+                .set_len(0)
+                .and_then(|_| file.write_all(MAGIC))
+                .and_then(|_| file.sync_all());
+            started.map_err(|e| Error::storage(format!("cannot start {}: {}", name, e)))?;
+            if !existed {
+                sync_dir(path)?;
+            }
+            (0, MAGIC.len() as u64)
+        } else {
+            let input = BufReader::with_capacity(1 << 16, &file);
+            let (entries, whole) = read_records(input, total, &name.to_string(), apply)?;
+            // nothing is changed in the file until every record has been read and found good
+            if whole < total {
+                file
+                    .set_len(whole)
+                    .map_err(|e| Error::storage(format!("cannot repair {}: {}", name, e)))?;
+            }
+            (entries, whole)
+        };
 
         let dirty = Arc::new(AtomicBool::new(false));
         let sync_failed = Arc::new(AtomicBool::new(false));
@@ -360,13 +407,24 @@ impl Log {
             syncer,
             shared,
             group_thread: None,
-            entries: entries.len(),
+            entries,
             bytes: length,
             broken: None,
             #[cfg(test)]
             fail_after: None,
         };
         log.start_group()?;
+        Ok(log)
+    }
+
+    // `open` for tests, which want the entries in a list
+    #[cfg(test)]
+    pub fn open_all(path: &Path, policy: SyncPolicy) -> Result<(Log, Vec<Entry>), Error> {
+        let mut entries = Vec::new();
+        let log = Log::open(path, policy, |entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
         Ok((log, entries))
     }
 
@@ -411,8 +469,8 @@ impl Log {
     pub fn append(&mut self, entry: &Entry) -> Result<(), Error> {
         self.healthy()?;
 
-        let record = record(entry);
-        if let Err(e) = self.write_record(record.as_bytes()) {
+        let record = record(entry)?;
+        if let Err(e) = self.write_record(&record) {
             // part of it may be in the file, and the next entry would be glued on to it
             let _ = self.file.set_len(self.bytes);
             return Err(self.break_log(format!("cannot write log: {}", e)));
@@ -566,14 +624,15 @@ fn write_new(
     }
 
     let mut out = BufWriter::new(file);
+    out.write_all(MAGIC).map_err(|e| Error::storage(format!("cannot write {}: {}", name, e)))?;
     let mut count = 0;
-    let mut bytes = 0u64;
+    let mut bytes = MAGIC.len() as u64;
     for entry in entries {
-        let line = record(&entry);
+        let record = record(&entry)?;
         out
-            .write_all(line.as_bytes())
+            .write_all(&record)
             .map_err(|e| Error::storage(format!("cannot write {}: {}", name, e)))?;
-        bytes += line.len() as u64;
+        bytes += record.len() as u64;
         count += 1;
     }
 
@@ -678,6 +737,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::document::value::Value;
 
     fn temp(name: &str) -> PathBuf {
         let path = PathBuf::from(format!("target/ferrite_log_{}_{}.log", name, std::process::id()));
@@ -709,7 +769,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> Result<(Log, Vec<Entry>), Error> {
-        Log::open(path, SyncPolicy::Always)
+        Log::open_all(path, SyncPolicy::Always)
     }
 
     #[test]
@@ -721,64 +781,94 @@ mod tests {
     }
 
     #[test]
-    fn a_record_ends_in_its_checksum_and_reads_back() {
-        let line = record(&insert(7, "tab\there"));
-        assert!(line.ends_with('\n'));
-        let body = line.trim_end_matches('\n');
-        let (json, sum) = body.rsplit_once('\t').unwrap();
-        assert_eq!(sum.len(), 8);
-        assert_eq!(sum, format!("{:08x}", crc32(json.as_bytes())));
-        assert_eq!(numbers(&[parse_record(body).unwrap()]), vec![7]);
+    fn a_record_is_the_length_its_checksum_the_entry_and_its_checksum() {
+        let bytes = record(&insert(7, "tab\there")).unwrap();
+        let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), len + 12);
+        assert_eq!(bytes[4..8], crc32(&bytes[0..4]).to_le_bytes());
+        assert_eq!(bytes[len + 8..], crc32(&bytes[8..len + 8]).to_le_bytes());
+
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&bytes);
+        let (entries, whole) = read_all(&file).unwrap();
+        assert_eq!(numbers(&entries), vec![7]);
+        assert_eq!(whole, file.len());
     }
 
     #[test]
-    fn every_flipped_bit_in_a_record_is_caught() {
-        let line = record(&insert(1, "héllo 日本 😀 \"quoted\" and a tab\t"));
-        let body = line.trim_end_matches('\n').as_bytes().to_vec();
-        for i in 0..body.len() {
+    fn every_kind_of_entry_reads_back() {
+        let id = ObjectId::new();
+        let doc = |n: i64| Document::from_pairs(vec![("n", Value::Int(n))]);
+        let entries = vec![
+            insert(1, "x"),
+            Entry::Update { collection: String::from("c"), filter: doc(1), update: doc(2) },
+            Entry::Delete { collection: String::from("é"), id },
+            Entry::DeleteMany { collection: String::from("c"), ids: vec![id, ObjectId::new()] },
+            Entry::DeleteMany { collection: String::from("c"), ids: vec![] },
+            Entry::CreateIndex { collection: String::from("c"), field: String::from("a.b") }
+        ];
+        let mut file = MAGIC.to_vec();
+        for entry in &entries {
+            file.extend_from_slice(&record(entry).unwrap());
+        }
+
+        let (back, whole) = read_all(&file).unwrap();
+        assert_eq!(whole, file.len());
+        // fields may come back in another order, but not changed
+        for (a, b) in back.iter().zip(&entries) {
+            assert_eq!(record(a).unwrap().len(), record(b).unwrap().len());
+        }
+        assert!(
+            matches!(&back[2], Entry::Delete { collection, id: found } if collection == "é" && *found == id)
+        );
+        assert!(
+            matches!(&back[3], Entry::DeleteMany { ids, .. } if ids.len() == 2 && ids[0] == id)
+        );
+        assert!(matches!(&back[4], Entry::DeleteMany { ids, .. } if ids.is_empty()));
+        assert!(matches!(&back[5], Entry::CreateIndex { field, .. } if field == "a.b"));
+    }
+
+    #[test]
+    fn every_flipped_bit_in_a_log_is_caught() {
+        let path = temp("bit_flips");
+        let whole = sample_log(&path);
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(read_all(&whole).unwrap().0.len(), 6);
+        for i in 0..whole.len() {
             for bit in 0..8 {
-                let mut bad = body.clone();
+                let mut bad = whole.clone();
                 bad[i] ^= 1 << bit;
-                // a flip can make bytes that are not text, which is as caught as anything
-                let caught = match std::str::from_utf8(&bad) {
-                    Ok(text) => parse_record(text).is_err(),
-                    Err(_) => true,
-                };
-                assert!(caught, "byte {} bit {}", i, bit);
+                assert!(read_all(&bad).is_err(), "byte {} bit {}", i, bit);
             }
         }
     }
 
     #[test]
-    fn lines_with_no_or_a_wrong_checksum_are_refused() {
-        let json = insert(1, "x").to_line();
-        for line in [
-            json.clone(),
-            format!("{}\t", json),
-            format!("{}\t0000", json),
-            format!("{}\t{:08x}", json, crc32(json.as_bytes()) ^ 1),
-            format!("{}\t+{:07x}", json, crc32(json.as_bytes()) & 0x0fffffff),
-            format!("{}\t{:08X}x", json, crc32(json.as_bytes())),
-            String::from("\t"),
-            String::new(),
-        ] {
-            assert!(parse_record(&line).is_err(), "{:?}", line);
-        }
-        assert!(parse_record(&format!("{}\t{:08x}", json, crc32(json.as_bytes()))).is_ok());
-        // and a changed case is a change
-        assert!(parse_record(&format!("{}\t{:08X}", json, crc32(json.as_bytes()))).is_err());
+    fn a_wrong_checksum_is_refused_and_a_log_from_before_is_named() {
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&record(&insert(1, "x")).unwrap());
+        let last = file.len() - 1;
+        file[last] ^= 1;
+        assert!(read_all(&file).err().unwrap().message().contains("record 1"));
+
+        let old = br#"{"collection":"c","doc":{"n":1},"op":"insert"}	0badf00d
+"#;
+        let error = read_all(old).err().unwrap();
+        assert!(error.message().contains("older version"), "{}", error);
+        assert!(read_all(b"FERRITE2").is_err());
+        assert!(read_all(b"").is_err());
     }
 
     #[test]
-    fn a_log_made_before_checksums_does_not_open() {
+    fn a_log_made_before_binary_does_not_open_and_is_left_alone() {
         let path = temp("old_format");
-        fs::write(&path, format!("{}\n", insert(1, "x").to_line())).unwrap();
+        let old = br#"{"collection":"c","doc":{"n":1},"op":"insert"}	0badf00d
+"#;
+        fs::write(&path, old).unwrap();
         let error = open(&path).err().unwrap();
-        assert!(
-            error.message().contains("line 1") && error.message().contains("checksum"),
-            "{}",
-            error
-        );
+        assert!(error.message().contains("older version"), "{}", error);
+        assert_eq!(fs::read(&path).unwrap(), old);
         fs::remove_file(&path).unwrap();
     }
 
@@ -795,20 +885,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_log_is_just_the_magic() {
+        let path = temp("new");
+        let (log, entries) = open(&path).unwrap();
+        assert!(entries.is_empty());
+        drop(log);
+        assert_eq!(fs::read(&path).unwrap(), MAGIC);
+        // and opening it again changes nothing
+        drop(open(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), MAGIC);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_crash_at_any_byte_leaves_a_log_that_opens_and_takes_writes() {
         let path = temp("every_offset");
         let whole = sample_log(&path);
-        let ends: Vec<usize> = whole
+        let mut ends = Vec::new();
+        let mut end = MAGIC.len();
+        for (n, text) in ["plain", "é", "日本語", "😀 emoji", "tab\tand \"quotes\"", "last é日😀"]
             .iter()
-            .enumerate()
-            .filter(|(_, b)| **b == b'\n')
-            .map(|(i, _)| i + 1)
-            .collect();
-        assert_eq!(ends.len(), 6);
+            .enumerate() {
+            end += record(&insert(n as i64, text))
+                .unwrap()
+                .len();
+            ends.push(end);
+        }
+        assert_eq!(end, whole.len());
 
         for cut in 0..=whole.len() {
             fs::write(&path, &whole[..cut]).unwrap();
-            let complete = ends
+            let expected = ends
                 .iter()
                 .filter(|end| **end <= cut)
                 .count();
@@ -817,10 +924,6 @@ mod tests {
                 Ok(opened) => opened,
                 Err(e) => panic!("cut at {} of {}: {}", cut, whole.len(), e),
             };
-            // exactly the entries that were written whole, and the one that lost only its newline
-            let lost_newline = ends.iter().any(|end| *end == cut + 1);
-            let expected = complete + usize::from(lost_newline);
-            assert_eq!(entries.len(), expected, "cut at {}", cut);
             assert_eq!(
                 numbers(&entries),
                 (0..expected as i64).collect::<Vec<_>>(),
@@ -839,27 +942,15 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_last_entry_that_only_lacks_its_newline_is_kept() {
-        let path = temp("no_newline");
-        let whole = sample_log(&path);
-        fs::write(&path, &whole[..whole.len() - 1]).unwrap();
-
-        let (log, entries) = open(&path).unwrap();
-        assert_eq!(entries.len(), 6);
-        drop(log);
-        assert_eq!(fs::read(&path).unwrap(), whole);
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
     fn a_file_that_is_not_a_log_is_refused_and_left_alone() {
         let path = temp("not_a_log");
         for content in [
             "my notes, not a log".as_bytes().to_vec(),
             b"first line\nsecond line\n".to_vec(),
-            b"first line\nsecond line".to_vec(),
+            b"abc".to_vec(),
             vec![0xff, 0xfe, 0xfd],
             b"{\"a\":1}\n".to_vec(),
+            b"FERRITE2 and more".to_vec(),
         ] {
             fs::write(&path, &content).unwrap();
             assert!(open(&path).is_err(), "{:?}", String::from_utf8_lossy(&content));
@@ -873,37 +964,27 @@ mod tests {
         let path = temp("refused_untouched");
         let whole = sample_log(&path);
 
-        // a bad line in the middle, and then a torn end
+        // a bad record in the middle, and then a torn end
         let mut damaged = whole.clone();
-        damaged[10] ^= 0x01;
-        damaged.extend_from_slice(b"{\"torn");
+        damaged[20] ^= 0x01;
+        damaged.extend_from_slice(&[9, 0, 0, 0, 1]);
         fs::write(&path, &damaged).unwrap();
-        assert!(open(&path).is_err());
+        let error = open(&path).err().unwrap();
+        assert!(error.message().contains("record"), "{}", error);
         assert_eq!(fs::read(&path).unwrap(), damaged);
         fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn text_that_is_cut_inside_a_character_in_the_middle_is_corruption_with_a_line_number() {
-        let path = temp("cut_char_inside");
+    fn a_bad_length_in_the_middle_is_not_taken_for_a_torn_end() {
+        let path = temp("bad_length");
         let whole = sample_log(&path);
-        // the first line holds nothing but ASCII, the é is in the second
-        let second_start =
-            whole
-                .iter()
-                .position(|b| *b == b'\n')
-                .unwrap() + 1;
-        let e_at =
-            whole[second_start..]
-                .windows(2)
-                .position(|w| w == "é".as_bytes())
-                .unwrap() + second_start;
+        // the length of the first record, made to reach past the end of the file
         let mut damaged = whole.clone();
-        damaged.remove(e_at + 1);
+        damaged[MAGIC.len() + 3] = 0x7f;
         fs::write(&path, &damaged).unwrap();
-
-        let error = open(&path).err().unwrap();
-        assert!(error.message().contains("line 2"), "{}", error);
+        assert!(open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "good records were cut off");
         fs::remove_file(&path).unwrap();
     }
 
@@ -950,7 +1031,10 @@ mod tests {
     #[test]
     fn a_failed_sync_on_the_timer_shuts_the_log() {
         let path = temp("timer_sync");
-        let (mut log, _) = Log::open(&path, SyncPolicy::Every(Duration::from_millis(5))).unwrap();
+        let (mut log, _) = Log::open_all(
+            &path,
+            SyncPolicy::Every(Duration::from_millis(5))
+        ).unwrap();
         log.append(&insert(1, "one")).unwrap();
         assert!(log.healthy().is_ok());
 
@@ -966,7 +1050,7 @@ mod tests {
     #[test]
     fn a_failed_sync_for_group_commit_shuts_the_log() {
         let path = temp("group_sync");
-        let (mut log, _) = Log::open(&path, SyncPolicy::Group).unwrap();
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Group).unwrap();
         log.durable().unwrap().0.state.lock().unwrap().failed = Some(
             String::from("cannot sync log: test")
         );

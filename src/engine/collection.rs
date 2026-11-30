@@ -3,20 +3,25 @@ use std::collections::{ HashMap, HashSet };
 use super::index::Index;
 use crate::error::Error;
 use crate::document::document::Document;
+use crate::document::fields::Name;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::query::filter::{ is_operator_doc, matches, validate };
 use crate::query::find::{ Direction, FindOptions, arrange };
 use crate::query::update::{ apply_validated, validate_update };
 
+// how many different field names a collection remembers to share
+const NAMES_MAX: usize = 10_000;
+
 pub struct Collection {
     docs: HashMap<ObjectId, Document>,
     indexes: HashMap<String, Index>,
+    names: HashSet<Name>,
 }
 
 impl Collection {
     pub fn new() -> Self {
-        Collection { docs: HashMap::new(), indexes: HashMap::new() }
+        Collection { docs: HashMap::new(), indexes: HashMap::new(), names: HashSet::new() }
     }
 
     pub fn insert(&mut self, mut doc: Document) -> Result<ObjectId, Error> {
@@ -33,6 +38,7 @@ impl Collection {
             return Err(Error::duplicate("duplicate _id"));
         }
 
+        doc.fields.share_names(&mut self.names, NAMES_MAX);
         for index in self.indexes.values_mut() {
             index.add(id, &doc);
         }

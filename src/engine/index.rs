@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::collections::{ BTreeMap, HashMap, HashSet };
+use std::collections::{ hash_set, BTreeMap, HashMap, HashSet };
 use std::ops::Bound;
 
 use crate::error::Error;
@@ -94,32 +94,113 @@ fn emit(
     Ok(true)
 }
 
+// The ids that have one value. Most values belong to one document, and then there is
+// no table at all, which is most of what an index of unique values costs.
+enum Ids {
+    One(ObjectId),
+    Many(Box<HashSet<ObjectId>>),
+}
+
+impl Ids {
+    fn insert(&mut self, id: ObjectId) {
+        match self {
+            Ids::One(first) if *first == id => {}
+            Ids::One(first) => {
+                let mut set = HashSet::new();
+                set.insert(*first);
+                set.insert(id);
+                *self = Ids::Many(Box::new(set));
+            }
+            Ids::Many(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    // true when there are none left, and the value can be dropped
+    fn remove(&mut self, id: &ObjectId) -> bool {
+        match self {
+            Ids::One(only) => only == id,
+            Ids::Many(set) => {
+                set.remove(id);
+                if set.len() == 1 {
+                    let only = set.iter().next().copied();
+                    if let Some(only) = only {
+                        *self = Ids::One(only);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn iter(&self) -> IdsIter<'_> {
+        match self {
+            Ids::One(id) => IdsIter::One(Some(id)),
+            Ids::Many(set) => IdsIter::Many(set.iter()),
+        }
+    }
+}
+
+enum IdsIter<'a> {
+    One(Option<&'a ObjectId>),
+    Many(hash_set::Iter<'a, ObjectId>),
+}
+
+impl<'a> Iterator for IdsIter<'a> {
+    type Item = &'a ObjectId;
+
+    fn next(&mut self) -> Option<&'a ObjectId> {
+        match self {
+            IdsIter::One(id) => id.take(),
+            IdsIter::Many(ids) => ids.next(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Ids {
+    type Item = &'a ObjectId;
+    type IntoIter = IdsIter<'a>;
+
+    fn into_iter(self) -> IdsIter<'a> {
+        self.iter()
+    }
+}
+
 // Which ids have which value. Used twice by an index, once for the values
 // themselves and once for the elements of arrays.
 #[derive(Default)]
 struct Postings {
-    entries: HashMap<Key, HashSet<ObjectId>>,
-    numbers: BTreeMap<u64, HashSet<ObjectId>>,
-    strings: BTreeMap<String, HashSet<ObjectId>>,
+    entries: HashMap<Key, Ids>,
+    numbers: BTreeMap<u64, Ids>,
+    strings: BTreeMap<String, Ids>,
 }
 
 impl Postings {
     fn add(&mut self, id: ObjectId, value: &Value) {
         if let Some(key) = key(value) {
-            self.entries.entry(key).or_default().insert(id);
+            self.entries
+                .entry(key)
+                .and_modify(|ids| ids.insert(id))
+                .or_insert(Ids::One(id));
         }
         if let Some(n) = number_order(value) {
-            self.numbers.entry(n).or_default().insert(id);
+            self.numbers
+                .entry(n)
+                .and_modify(|ids| ids.insert(id))
+                .or_insert(Ids::One(id));
         } else if let Value::String(s) = value {
-            self.strings.entry(s.clone()).or_default().insert(id);
+            self.strings
+                .entry(s.clone())
+                .and_modify(|ids| ids.insert(id))
+                .or_insert(Ids::One(id));
         }
     }
 
     fn remove(&mut self, id: &ObjectId, value: &Value) {
         if let Some(key) = key(value) {
             if let Some(ids) = self.entries.get_mut(&key) {
-                ids.remove(id);
-                if ids.is_empty() {
+                if ids.remove(id) {
                     self.entries.remove(&key);
                 }
             }
@@ -301,7 +382,7 @@ impl Index {
                     for (key, ids) in slots {
                         // above 2^53 one key can hold numbers that are not equal
                         let ids = if unorder(*key).abs() >= EXACT_ABOVE {
-                            self.by_value(ids, docs, descending)
+                            self.by_value(ids.iter(), docs, descending)
                         } else {
                             by_id(ids.iter())
                         };
@@ -327,9 +408,11 @@ impl Index {
                     }
                     go_on
                 }
-                Group::Documents => emit(self.by_value(&self.documents, docs, descending), visit)?,
-                Group::Arrays => emit(self.by_value(&self.arrays, docs, descending), visit)?,
-                Group::ObjectIds => emit(self.by_value(&self.object_ids, docs, descending), visit)?,
+                Group::Documents =>
+                    emit(self.by_value(self.documents.iter(), docs, descending), visit)?,
+                Group::Arrays => emit(self.by_value(self.arrays.iter(), docs, descending), visit)?,
+                Group::ObjectIds =>
+                    emit(self.by_value(self.object_ids.iter(), docs, descending), visit)?,
                 Group::Bools => {
                     let (no, yes) = (Key::Bool(false), Key::Bool(true));
                     let order = if descending { [&yes, &no] } else { [&no, &yes] };
@@ -351,9 +434,9 @@ impl Index {
     }
 
     // for a slot whose values are not all equal: by value, then by id
-    fn by_value(
+    fn by_value<'a>(
         &self,
-        ids: &HashSet<ObjectId>,
+        ids: impl Iterator<Item = &'a ObjectId>,
         docs: &HashMap<ObjectId, Document>,
         descending: bool
     ) -> Vec<ObjectId> {
@@ -362,7 +445,7 @@ impl Index {
                 .and_then(|doc| doc.get_path(&self.field))
                 .unwrap_or(&Value::Null)
         };
-        let mut ids: Vec<ObjectId> = ids.iter().copied().collect();
+        let mut ids: Vec<ObjectId> = ids.copied().collect();
         ids.sort_by(|a, b| {
             let order = if descending {
                 value(b).sort_cmp(value(a))
@@ -390,7 +473,7 @@ impl Index {
     pub fn range(&self, ops: &Document) -> Option<Vec<ObjectId>> {
         let (mut lower, mut upper) = (None, None);
         for (op, arg) in &ops.fields {
-            match op.as_str() {
+            match op {
                 "$gt" | "$gte" => {
                     lower = lower.or(Some(arg));
                 }
@@ -472,25 +555,16 @@ fn text(bound: Option<&Value>) -> Option<&str> {
     }
 }
 
-fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(
-    map: &mut BTreeMap<K, HashSet<ObjectId>>,
-    key: &Q,
-    id: &ObjectId
-) {
+fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, Ids>, key: &Q, id: &ObjectId) {
     if let Some(ids) = map.get_mut(key) {
-        ids.remove(id);
-        if ids.is_empty() {
+        if ids.remove(id) {
             map.remove(key);
         }
     }
 }
 
 // empty when the bounds can't both be met, not a panic: BTreeMap::range refuses them
-fn strings_in(
-    map: &BTreeMap<String, HashSet<ObjectId>>,
-    lo: Option<&str>,
-    hi: Option<&str>
-) -> Vec<ObjectId> {
+fn strings_in(map: &BTreeMap<String, Ids>, lo: Option<&str>, hi: Option<&str>) -> Vec<ObjectId> {
     if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
         return Vec::new();
     }
@@ -499,11 +573,7 @@ fn strings_in(
     ids_in(map.range::<str, _>((from, to)))
 }
 
-fn collect(
-    map: &BTreeMap<u64, HashSet<ObjectId>>,
-    lo: Option<u64>,
-    hi: Option<u64>
-) -> Vec<ObjectId> {
+fn collect(map: &BTreeMap<u64, Ids>, lo: Option<u64>, hi: Option<u64>) -> Vec<ObjectId> {
     if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
         return Vec::new();
     }
@@ -512,14 +582,33 @@ fn collect(
     ids_in(map.range((from, to)))
 }
 
-fn ids_in<'a, K: 'a>(
-    entries: impl Iterator<Item = (&'a K, &'a HashSet<ObjectId>)>
-) -> Vec<ObjectId> {
+fn ids_in<'a, K: 'a>(entries: impl Iterator<Item = (&'a K, &'a Ids)>) -> Vec<ObjectId> {
     entries.flat_map(|(_, ids)| ids.iter().copied()).collect()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ids_grow_to_a_table_and_shrink_back_to_one() {
+        let (a, b, c) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let mut ids = Ids::One(a);
+        ids.insert(a);
+        assert!(matches!(ids, Ids::One(_)));
+        ids.insert(b);
+        ids.insert(c);
+        assert!(matches!(ids, Ids::Many(_)));
+        assert_eq!(ids.iter().count(), 3);
+
+        assert!(!ids.remove(&b));
+        assert!(!ids.remove(&b));
+        assert!(!ids.remove(&a));
+        assert!(matches!(ids, Ids::One(only) if only == c));
+        // an id that is not there leaves the last one alone
+        assert!(!ids.remove(&a));
+        assert_eq!(ids.iter().count(), 1);
+        assert!(ids.remove(&c));
+    }
+
     use super::*;
 
     fn doc(value: Value) -> Document {

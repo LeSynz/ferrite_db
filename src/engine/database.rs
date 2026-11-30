@@ -33,18 +33,14 @@ impl Database {
     }
 
     pub fn open(path: &Path, policy: SyncPolicy) -> Result<Database, Error> {
-        let (log, entries) = Log::open(path, policy)?;
-
         let mut db = Database::new();
-        for (i, entry) in entries.into_iter().enumerate() {
-            db
-                .apply(entry)
-                .map_err(|e| {
-                    Error::storage(
-                        format!("entry {} of the log could not be applied: {}", i + 1, e)
-                    )
-                })?;
-        }
+        let mut applied = 0;
+        let log = Log::open(path, policy, |entry| {
+            applied += 1;
+            db.apply(entry).map_err(|e| {
+                Error::storage(format!("entry {} of the log could not be applied: {}", applied, e))
+            })
+        })?;
         db.log = Some(log);
         db.maybe_compact();
         Ok(db)
@@ -381,7 +377,7 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap()
-            .write_all(br#"{"op":"ins"#)
+            .write_all(&[40, 0, 0, 0, 1, 2, 3])
             .unwrap();
 
         {
@@ -399,11 +395,11 @@ mod tests {
     #[test]
     fn corrupt_line_is_an_error() {
         let path = temp_log("corrupt");
-        fs::write(&path, "this is not json\n").unwrap();
+        fs::write(&path, "this is not a log at all\n").unwrap();
 
         let err = Database::open(&path, SyncPolicy::Always).err().unwrap();
         assert!(matches!(&err, Error::Storage(_)));
-        assert!(err.message().contains("line 1"), "{}", err);
+        assert!(err.message().contains("ferrite log"), "{}", err);
 
         fs::remove_file(&path).unwrap();
     }
@@ -411,9 +407,12 @@ mod tests {
     #[test]
     fn unknown_op_is_an_error() {
         let path = temp_log("unknown_op");
-        fs::write(&path, "{\"op\":\"explode\",\"collection\":\"users\"}\n").unwrap();
+        let mut bytes = b"FERRITE1".to_vec();
+        bytes.extend_from_slice(&crate::storage::log::raw_record(&[99, 0, 0, 0, 0]));
+        fs::write(&path, bytes).unwrap();
 
-        assert!(Database::open(&path, SyncPolicy::Always).is_err());
+        let err = Database::open(&path, SyncPolicy::Always).err().unwrap();
+        assert!(err.message().contains("unknown op"), "{}", err);
 
         fs::remove_file(&path).unwrap();
     }
@@ -528,7 +527,7 @@ mod tests {
     fn leftover_temp_file_does_not_matter() {
         let path = temp_log("leftover");
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        fs::write(&tmp, "half a compaction, not even json").unwrap();
+        fs::write(&tmp, "half a compaction, not even a log").unwrap();
 
         let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
         db.insert("users", person(1)).unwrap();
@@ -1105,7 +1104,7 @@ mod tests {
         };
 
         {
-            let (mut log, _) = Log::open(&path, SyncPolicy::Always).unwrap();
+            let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
             log.append(&taken()).unwrap();
             log.append(&taken()).unwrap();
         }
