@@ -10,12 +10,14 @@ use crate::query::filter::validate;
 use crate::query::find::FindOptions;
 use crate::query::update::validate_update;
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
+use crate::users::{ check_name, Role, User };
 
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
 
 pub struct Database {
     collections: HashMap<String, Collection>,
+    users: HashMap<String, User>,
     log: Option<Log>,
     compact_min: usize,
     // after a compaction that failed, not again until the log is this long
@@ -26,6 +28,7 @@ impl Database {
     pub fn new() -> Self {
         Database {
             collections: HashMap::new(),
+            users: HashMap::new(),
             log: None,
             compact_min: COMPACT_MIN,
             compact_retry_at: 0,
@@ -70,6 +73,12 @@ impl Database {
                     collection.delete(id);
                 }
             }
+            Entry::PutUser { name, user } => {
+                self.users.insert(name, user);
+            }
+            Entry::DropUser { name } => {
+                self.users.remove(&name);
+            }
         }
         Ok(())
     }
@@ -105,10 +114,11 @@ impl Database {
         if log.healthy().is_err() {
             return;
         }
-        let needed: usize = self.collections
-            .values()
-            .map(|c| c.len() + c.index_fields().count())
-            .sum();
+        let needed: usize =
+            self.collections
+                .values()
+                .map(|c| c.len() + c.index_fields().count())
+                .sum::<usize>() + self.users.len();
 
         let len = log.len();
         if len >= self.compact_min.max(self.compact_retry_at) && len >= 2 * needed {
@@ -137,7 +147,65 @@ impl Database {
             });
             inserts.chain(indexes)
         });
-        log.compact(entries)
+        let users = self.users.iter().map(|(name, user)| Entry::PutUser {
+            name: name.clone(),
+            user: user.clone(),
+        });
+        log.compact(entries.chain(users))
+    }
+
+    pub fn has_users(&self) -> bool {
+        !self.users.is_empty()
+    }
+
+    pub fn user(&self, name: &str) -> Option<&User> {
+        self.users.get(name)
+    }
+
+    // by name
+    pub fn users(&self) -> Vec<(&str, Role)> {
+        let mut users: Vec<_> = self.users
+            .iter()
+            .map(|(name, user)| (name.as_str(), user.role))
+            .collect();
+        users.sort();
+        users
+    }
+
+    pub fn create_user(&mut self, name: &str, user: User) -> Result<(), Error> {
+        self.writable()?;
+        check_name(name)?;
+        if self.users.contains_key(name) {
+            return Err(Error::duplicate(format!("user {} exists already", name)));
+        }
+        self.users.insert(name.to_string(), user.clone());
+        self.log(Entry::PutUser { name: name.to_string(), user })
+    }
+
+    // `keys` has the new password in it, as a user that has some role. Only its keys are
+    // taken, the role is what `role` says, or what the user had.
+    pub fn update_user(
+        &mut self,
+        name: &str,
+        keys: Option<User>,
+        role: Option<Role>
+    ) -> Result<(), Error> {
+        self.writable()?;
+        let Some(current) = self.users.get(name) else {
+            return Err(Error::invalid(format!("there is no user {}", name)));
+        };
+        let mut user = keys.unwrap_or_else(|| current.clone());
+        user.role = role.unwrap_or(current.role);
+        self.users.insert(name.to_string(), user.clone());
+        self.log(Entry::PutUser { name: name.to_string(), user })
+    }
+
+    pub fn drop_user(&mut self, name: &str) -> Result<(), Error> {
+        self.writable()?;
+        if self.users.remove(name).is_none() {
+            return Err(Error::invalid(format!("there is no user {}", name)));
+        }
+        self.log(Entry::DropUser { name: name.to_string() })
     }
 
     pub fn insert(&mut self, collection: &str, mut doc: Document) -> Result<ObjectId, Error> {
@@ -1113,6 +1181,82 @@ mod tests {
         assert!(matches!(error, Error::Storage(_)));
         assert!(error.message().contains("entry 2"), "{}", error);
         assert!(error.message().contains("duplicate"), "{}", error);
+        fs::remove_file(&path).unwrap();
+    }
+
+    fn user(role: Role) -> User {
+        User::new("a long enough password", role).unwrap()
+    }
+
+    #[test]
+    fn users_are_made_changed_and_dropped() {
+        let mut db = Database::new();
+        assert!(!db.has_users());
+        db.create_user("bob", user(Role::Read)).unwrap();
+        db.create_user("alice", user(Role::Admin)).unwrap();
+        assert!(db.has_users());
+        assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::Read)]);
+
+        let error = db.create_user("bob", user(Role::Read)).unwrap_err();
+        assert!(matches!(error, Error::Duplicate(_)));
+        for bad in ["", "has space", "a,b", "a=b", &"x".repeat(65)] {
+            assert!(db.create_user(bad, user(Role::Read)).is_err(), "{:?}", bad);
+        }
+
+        // a role alone keeps the keys, a password alone keeps the role
+        let before = db.user("bob").unwrap().clone();
+        db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+        let after = db.user("bob").unwrap();
+        assert_eq!(after.role, Role::ReadWrite);
+        assert_eq!((&after.salt, after.stored_key), (&before.salt, before.stored_key));
+
+        db.update_user("bob", Some(user(Role::Read)), None).unwrap();
+        let after = db.user("bob").unwrap();
+        assert_eq!(after.role, Role::ReadWrite);
+        assert_ne!(after.stored_key, before.stored_key);
+        assert!(db.update_user("nobody", None, Some(Role::Read)).is_err());
+
+        db.drop_user("bob").unwrap();
+        assert!(db.user("bob").is_none());
+        assert!(db.drop_user("bob").is_err());
+    }
+
+    #[test]
+    fn users_come_back_after_a_restart_and_a_compaction() {
+        let path = temp_log("users");
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.create_user("alice", user(Role::Admin)).unwrap();
+            db.create_user("bob", user(Role::Read)).unwrap();
+            db.create_user("carol", user(Role::Read)).unwrap();
+            db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+            db.drop_user("carol").unwrap();
+            db.insert("things", person(1)).unwrap();
+        }
+
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
+        let keys = db.user("alice").unwrap().clone();
+
+        db.compact().unwrap();
+        drop(db);
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
+        assert_eq!(db.user("alice").unwrap(), &keys);
+        assert_eq!(count(&db, "things"), 1);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_log_does_not_hold_the_password() {
+        let path = temp_log("no_password");
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            let user = User::new("hunter2 hunter2 hunter2", Role::Read).unwrap();
+            db.create_user("alice", user).unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"hunter2"));
         fs::remove_file(&path).unwrap();
     }
 }

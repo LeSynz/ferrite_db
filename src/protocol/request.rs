@@ -5,6 +5,7 @@ use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
 use crate::query::find::{ Direction, FindOptions };
+use crate::users::{ Role, User };
 
 pub enum Request {
     Insert {
@@ -47,6 +48,27 @@ pub enum Request {
     Auth {
         token: String,
     },
+    // the two messages of a login with a user name and a password, see users::scram
+    ScramStart {
+        payload: String,
+    },
+    ScramFinish {
+        payload: String,
+    },
+    CreateUser {
+        name: String,
+        password: String,
+        role: Role,
+    },
+    UpdateUser {
+        name: String,
+        password: Option<String>,
+        role: Option<Role>,
+    },
+    DropUser {
+        name: String,
+    },
+    Users,
 }
 
 impl Request {
@@ -56,11 +78,43 @@ impl Request {
         };
 
         let cmd = msg.text_field("cmd")?;
-        if cmd == "compact" {
-            return Ok(Request::Compact);
-        }
-        if cmd == "auth" {
-            return Ok(Request::Auth { token: msg.text_field("token")? });
+        match cmd.as_str() {
+            "compact" => {
+                return Ok(Request::Compact);
+            }
+            "auth" => {
+                return Ok(Request::Auth { token: msg.text_field("token")? });
+            }
+            "scramStart" => {
+                return Ok(Request::ScramStart { payload: msg.text_field("payload")? });
+            }
+            "scramFinish" => {
+                return Ok(Request::ScramFinish { payload: msg.text_field("payload")? });
+            }
+            "users" => {
+                return Ok(Request::Users);
+            }
+            "createUser" => {
+                return Ok(Request::CreateUser {
+                    name: msg.text_field("user")?,
+                    password: msg.text_field("password")?,
+                    role: Role::parse(&msg.text_field("role")?)?,
+                });
+            }
+            "updateUser" => {
+                let password = optional_text(&msg, "password")?;
+                let role = optional_text(&msg, "role")?
+                    .map(|role| Role::parse(&role))
+                    .transpose()?;
+                if password.is_none() && role.is_none() {
+                    return Err(Error::bad_request("updateUser needs a password or a role"));
+                }
+                return Ok(Request::UpdateUser { name: msg.text_field("user")?, password, role });
+            }
+            "dropUser" => {
+                return Ok(Request::DropUser { name: msg.text_field("user")? });
+            }
+            _ => {}
         }
 
         let collection = msg.text_field("collection")?;
@@ -105,7 +159,30 @@ impl Request {
     }
 
     pub fn is_write(&self) -> bool {
-        !matches!(self, Request::Find { .. } | Request::Get { .. } | Request::Count { .. })
+        !matches!(
+            self,
+            Request::Find { .. } | Request::Get { .. } | Request::Count { .. } | Request::Users
+        )
+    }
+
+    // the least a user has to be to run it
+    pub fn needs(&self) -> Role {
+        match self {
+            Request::Find { .. } | Request::Get { .. } | Request::Count { .. } => Role::Read,
+            | Request::Insert { .. }
+            | Request::Update { .. }
+            | Request::Delete { .. }
+            | Request::DeleteMany { .. }
+            | Request::CreateIndex { .. } => Role::ReadWrite,
+            _ => Role::Admin,
+        }
+    }
+}
+
+fn optional_text(msg: &Document, name: &str) -> Result<Option<String>, Error> {
+    match msg.fields.get(name) {
+        None => Ok(None),
+        Some(_) => msg.text_field(name).map(Some),
     }
 }
 
@@ -198,6 +275,22 @@ pub fn read(db: &Database, request: &Request) -> String {
                 Ok(count) => ok("count", Value::Int(count as i64)),
                 Err(e) => error(&e),
             }
+        Request::Users => {
+            let users = db
+                .users()
+                .into_iter()
+                .map(|(name, role)| {
+                    let user = Document::from_pairs(
+                        vec![
+                            ("name", Value::String(name.to_string())),
+                            ("role", Value::String(role.name().to_string()))
+                        ]
+                    );
+                    Value::Document(user)
+                })
+                .collect();
+            ok("users", Value::Array(users))
+        }
         _ => error(&Error::bad_request("not a read request")),
     }
 }
@@ -238,6 +331,20 @@ pub fn write(db: &mut Database, request: Request) -> String {
             db.create_index(&collection, &field).map(|created| ("created", Value::Bool(created)))
         }
         Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
+        // slow on purpose, and under the lock, but only an admin gets here
+        Request::CreateUser { name, password, role } => {
+            User::new(&password, role)
+                .and_then(|user| db.create_user(&name, user))
+                .map(|_| ("created", Value::Bool(true)))
+        }
+        Request::UpdateUser { name, password, role } => {
+            let keys = password.map(|password| User::new(&password, Role::Read)).transpose();
+            keys.and_then(|keys| db.update_user(&name, keys, role)).map(|_| (
+                "updated",
+                Value::Bool(true),
+            ))
+        }
+        Request::DropUser { name } => db.drop_user(&name).map(|_| ("dropped", Value::Bool(true))),
         _ => Err(Error::bad_request("not a write request")),
     };
 
@@ -254,6 +361,11 @@ fn ok(name: &str, value: Value) -> String {
 
 pub fn authenticated() -> String {
     ok("authenticated", Value::Bool(true))
+}
+
+// a message of the login with a name and a password
+pub fn scram_reply(payload: &str) -> String {
+    ok("payload", Value::String(payload.to_string()))
 }
 
 pub fn error(error: &Error) -> String {
@@ -842,5 +954,106 @@ mod tests {
 
         let fits = "x".repeat(MAX_REPLY);
         assert_eq!(limited(fits.clone()).len(), fits.len());
+    }
+
+    fn code(reply: &Document) -> &str {
+        match reply.fields.get("code") {
+            Some(Value::String(code)) => code,
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn users_are_made_listed_changed_and_dropped_with_commands() {
+        let mut db = Database::new();
+        let made = run(
+            &mut db,
+            r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}"#
+        );
+        assert!(succeeded(&made), "{}", to_json(&Value::Document(made)));
+        assert!(matches!(made.fields.get("created"), Some(Value::Bool(true))));
+
+        let again = run(
+            &mut db,
+            r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"read"}"#
+        );
+        assert!(!succeeded(&again));
+        assert_eq!(code(&again), "duplicate");
+
+        let short = run(
+            &mut db,
+            r#"{"cmd":"createUser","user":"bob","password":"short","role":"read"}"#
+        );
+        assert_eq!(code(&short), "invalid");
+
+        let listing = run(&mut db, r#"{"cmd":"users"}"#);
+        let text = to_json(&Value::Document(listing));
+        assert_eq!(text, r#"{"ok":true,"users":[{"name":"alice","role":"readWrite"}]}"#);
+
+        let changed = run(&mut db, r#"{"cmd":"updateUser","user":"alice","role":"admin"}"#);
+        assert!(succeeded(&changed));
+        let changed = run(
+            &mut db,
+            r#"{"cmd":"updateUser","user":"alice","password":"another password"}"#
+        );
+        assert!(succeeded(&changed));
+        assert_eq!(db.users(), vec![("alice", Role::Admin)]);
+        let nobody = run(&mut db, r#"{"cmd":"updateUser","user":"zed","role":"read"}"#);
+        assert_eq!(code(&nobody), "invalid");
+
+        assert!(succeeded(&run(&mut db, r#"{"cmd":"dropUser","user":"alice"}"#)));
+        assert_eq!(code(&run(&mut db, r#"{"cmd":"dropUser","user":"alice"}"#)), "invalid");
+    }
+
+    #[test]
+    fn user_commands_with_something_missing_or_wrong_are_bad_requests() {
+        let mut db = Database::new();
+        for line in [
+            r#"{"cmd":"createUser","user":"a","password":"correct horse"}"#,
+            r#"{"cmd":"createUser","user":"a","role":"read"}"#,
+            r#"{"cmd":"createUser","password":"correct horse","role":"read"}"#,
+            r#"{"cmd":"createUser","user":"a","password":"correct horse","role":"root"}"#,
+            r#"{"cmd":"createUser","user":"a","password":5,"role":"read"}"#,
+            r#"{"cmd":"updateUser","user":"a"}"#,
+            r#"{"cmd":"updateUser","user":"a","role":"root"}"#,
+            r#"{"cmd":"updateUser","role":"read"}"#,
+            r#"{"cmd":"dropUser"}"#,
+            r#"{"cmd":"scramStart"}"#,
+            r#"{"cmd":"scramFinish","payload":1}"#,
+        ] {
+            let reply = run(&mut db, line);
+            assert_eq!(code(&reply), "bad_request", "{}", line);
+        }
+    }
+
+    #[test]
+    fn what_a_command_needs_is_a_role_that_includes_what_it_does() {
+        let needs = |line: &str| Request::parse(line).ok().unwrap().needs();
+        for line in [
+            r#"{"cmd":"find","collection":"c"}"#,
+            r#"{"cmd":"count","collection":"c"}"#,
+            r#"{"cmd":"get","collection":"c","id":{"$oid":"000000000000000000000000"}}"#,
+        ] {
+            assert_eq!(needs(line), Role::Read, "{}", line);
+        }
+        for line in [
+            r#"{"cmd":"insert","collection":"c","doc":{}}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"a":1}}}"#,
+            r#"{"cmd":"delete","collection":"c","filter":{}}"#,
+            r#"{"cmd":"delete","collection":"c","id":{"$oid":"000000000000000000000000"}}"#,
+            r#"{"cmd":"createIndex","collection":"c","field":"a"}"#,
+        ] {
+            assert_eq!(needs(line), Role::ReadWrite, "{}", line);
+        }
+        for line in [
+            r#"{"cmd":"compact"}"#,
+            r#"{"cmd":"users"}"#,
+            r#"{"cmd":"dropUser","user":"a"}"#,
+            r#"{"cmd":"updateUser","user":"a","role":"read"}"#,
+            r#"{"cmd":"createUser","user":"a","password":"correct horse","role":"read"}"#,
+        ] {
+            assert_eq!(needs(line), Role::Admin, "{}", line);
+        }
+        assert!(Role::Read < Role::ReadWrite && Role::ReadWrite < Role::Admin);
     }
 }

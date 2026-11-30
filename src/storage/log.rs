@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
+use crate::users::{ Role, User };
 use super::binary::{ put_document, put_id, put_string, put_u32, Reader };
 
 pub enum Entry {
@@ -36,6 +37,14 @@ pub enum Entry {
         collection: String,
         ids: Vec<ObjectId>,
     },
+    // sets a user, new or changed
+    PutUser {
+        name: String,
+        user: User,
+    },
+    DropUser {
+        name: String,
+    },
 }
 
 const INSERT: u8 = 1;
@@ -43,6 +52,8 @@ const UPDATE: u8 = 2;
 const DELETE: u8 = 3;
 const DELETE_MANY: u8 = 4;
 const CREATE_INDEX: u8 = 5;
+const PUT_USER: u8 = 6;
+const DROP_USER: u8 = 7;
 
 impl Entry {
     fn encode(&self) -> Vec<u8> {
@@ -77,6 +88,20 @@ impl Entry {
                 put_string(&mut out, collection);
                 put_string(&mut out, field);
             }
+            Entry::PutUser { name, user } => {
+                out.push(PUT_USER);
+                put_string(&mut out, name);
+                out.push(user.role.byte());
+                put_u32(&mut out, user.iterations);
+                put_u32(&mut out, user.salt.len() as u32);
+                out.extend_from_slice(&user.salt);
+                out.extend_from_slice(&user.stored_key);
+                out.extend_from_slice(&user.server_key);
+            }
+            Entry::DropUser { name } => {
+                out.push(DROP_USER);
+                put_string(&mut out, name);
+            }
         }
         out
     }
@@ -103,6 +128,9 @@ impl Entry {
                 Entry::DeleteMany { collection, ids }
             }
             CREATE_INDEX => Entry::CreateIndex { collection, field: reader.string()? },
+            // the first name in an entry is a user's here, not a collection's
+            PUT_USER => Entry::PutUser { name: collection, user: read_user(&mut reader)? },
+            DROP_USER => Entry::DropUser { name: collection },
             op => {
                 return Err(Error::storage(format!("unknown op {}", op)));
             }
@@ -110,6 +138,21 @@ impl Entry {
         reader.finish()?;
         Ok(entry)
     }
+}
+
+fn read_user(reader: &mut Reader) -> Result<User, Error> {
+    let role = Role::from_byte(reader.byte()?).ok_or_else(|| Error::storage("unknown role"))?;
+    let iterations = reader.u32()?;
+    if iterations == 0 {
+        return Err(Error::storage("a user has no iterations"));
+    }
+    let salt_len = reader.count(1)?;
+    let salt = reader.bytes(salt_len)?.to_vec();
+    let mut stored_key = [0u8; 32];
+    stored_key.copy_from_slice(reader.bytes(32)?);
+    let mut server_key = [0u8; 32];
+    server_key.copy_from_slice(reader.bytes(32)?);
+    Ok(User { role, salt, iterations, stored_key, server_key })
 }
 
 #[derive(Clone, Copy)]
@@ -805,7 +848,9 @@ mod tests {
             Entry::Delete { collection: String::from("é"), id },
             Entry::DeleteMany { collection: String::from("c"), ids: vec![id, ObjectId::new()] },
             Entry::DeleteMany { collection: String::from("c"), ids: vec![] },
-            Entry::CreateIndex { collection: String::from("c"), field: String::from("a.b") }
+            Entry::CreateIndex { collection: String::from("c"), field: String::from("a.b") },
+            Entry::PutUser { name: String::from("alice"), user: a_user(Role::ReadWrite) },
+            Entry::DropUser { name: String::from("alice") }
         ];
         let mut file = MAGIC.to_vec();
         for entry in &entries {
@@ -826,6 +871,40 @@ mod tests {
         );
         assert!(matches!(&back[4], Entry::DeleteMany { ids, .. } if ids.is_empty()));
         assert!(matches!(&back[5], Entry::CreateIndex { field, .. } if field == "a.b"));
+        assert!(
+            matches!(&back[6], Entry::PutUser { name, user } if name == "alice" && *user == a_user(Role::ReadWrite))
+        );
+        assert!(matches!(&back[7], Entry::DropUser { name } if name == "alice"));
+    }
+
+    fn a_user(role: Role) -> User {
+        User {
+            role,
+            salt: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            iterations: 15000,
+            stored_key: [9; 32],
+            server_key: [10; 32],
+        }
+    }
+
+    #[test]
+    fn a_user_with_a_role_that_does_not_exist_is_refused() {
+        let mut bytes = (Entry::PutUser {
+            name: String::from("a"),
+            user: a_user(Role::Read),
+        }).encode();
+        // the op, the name (4 + 1), then the role
+        assert_eq!(bytes[6], 0);
+        bytes[6] = 3;
+        assert!(Entry::decode(&bytes).is_err());
+
+        // no iterations
+        let mut bytes = (Entry::PutUser {
+            name: String::from("a"),
+            user: a_user(Role::Read),
+        }).encode();
+        bytes[7..11].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(Entry::decode(&bytes).is_err());
     }
 
     #[test]

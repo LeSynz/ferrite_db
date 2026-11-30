@@ -94,6 +94,10 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        self.take(n)
+    }
+
     pub fn byte(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }

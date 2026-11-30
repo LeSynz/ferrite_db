@@ -9,8 +9,10 @@ use rustls::{ ServerConfig, ServerConnection, StreamOwned };
 
 use crate::engine::database::Database;
 use crate::error::Error;
-use crate::protocol::request::{ Request, authenticated, error, read, write };
+use crate::protocol::request::{ Request, authenticated, error, read, scram_reply, write };
 use crate::storage::log::Durable;
+use crate::users::Role;
+use crate::users::scram::{ self, Exchange };
 
 pub mod auth;
 pub mod tls;
@@ -208,16 +210,24 @@ fn run(
     token: Option<&str>
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    // A login is needed with a token, and when there are users. A connection that is
+    // open keeps being open if the first user is made while it is there.
+    let required =
+        token.is_some() ||
+        db
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .has_users();
     // handle moves the deadline on, this is for the TLS handshake and the first request
-    let first = if token.is_none() { limits.idle_timeout } else { limits.login_timeout };
+    let first = if required { limits.login_timeout } else { limits.idle_timeout };
     let stream = Timed { stream, deadline: Instant::now() + first };
 
     match tls {
         Some(config) => {
             let conn = ServerConnection::new(config).map_err(io::Error::other)?;
-            handle(StreamOwned::new(conn, stream), db, durable, limits, token)
+            handle(StreamOwned::new(conn, stream), db, durable, limits, token, required)
         }
-        None => handle(stream, db, durable, limits, token),
+        None => handle(stream, db, durable, limits, token, required),
     }
 }
 
@@ -226,22 +236,27 @@ fn handle<S: Connection>(
     db: &RwLock<Database>,
     durable: Option<&Durable>,
     limits: Limits,
-    token: Option<&str>
+    token: Option<&str>,
+    required: bool
 ) -> io::Result<()> {
-    let mut logged_in = token.is_none();
+    // what the connection may do, once it has logged in
+    let mut role = if required { None } else { Some(Role::Admin) };
+    // the login with a name and a password is two messages
+    let mut pending: Option<Exchange> = None;
     // With a token, the whole login has this long, however many lines the client sends,
     // so that blank lines every few seconds can't keep a connection that never logs in.
     let login_by = Instant::now() + limits.login_timeout;
     // when the request that is being waited for has to be all there, and not later: it is
     // not moved by blank lines, only by a request that was answered
     let mut deadline =
-        Instant::now() + (if logged_in { limits.idle_timeout } else { limits.login_timeout });
+        Instant::now() + (if role.is_some() { limits.idle_timeout } else { limits.login_timeout });
     let mut spoke = false;
 
     let mut reader = BufReader::new(stream);
     let mut line: Vec<u8> = Vec::new();
 
     loop {
+        let logged_in = role.is_some();
         let by = if logged_in { deadline } else { deadline.min(login_by) };
         reader.get_mut().set_deadline(by);
         let max_line = if logged_in { limits.max_line } else { LOGIN_LINE.min(limits.max_line) };
@@ -279,15 +294,16 @@ fn handle<S: Connection>(
             }
         }
 
-        let response = match (text, token) {
-            (None, Some(_)) if !logged_in => error(&Error::unauthorized("authentication required")),
-            (None, _) => error(&Error::bad_request("the request is not text")),
-            (Some(text), Some(token)) if !logged_in => {
-                match login(text, token) {
-                    Login::Accepted => {
-                        logged_in = true;
-                        authenticated()
+        let response = match (text, role) {
+            (None, None) => error(&Error::unauthorized("authentication required")),
+            (None, Some(_)) => error(&Error::bad_request("the request is not text")),
+            (Some(text), None) => {
+                match login(text, token, db, &mut pending) {
+                    Login::Accepted(allowed, response) => {
+                        role = Some(allowed);
+                        response
                     }
+                    Login::Next(response) => response,
                     Login::Wrong => {
                         thread::sleep(WRONG_TOKEN_DELAY);
                         reply(
@@ -300,7 +316,7 @@ fn handle<S: Connection>(
                     Login::Required => error(&Error::unauthorized("authentication required")),
                 }
             }
-            (Some(text), _) => respond(db, durable, token.is_some(), text),
+            (Some(text), Some(role)) => respond(db, durable, required, role, text),
         };
         reply(&mut reader, &response, limits.idle_timeout)?;
 
@@ -319,19 +335,55 @@ fn reply<S: Connection>(reader: &mut BufReader<S>, text: &str, wait: Duration) -
 }
 
 enum Login {
-    Accepted,
+    Accepted(Role, String),
+    // the first message of a login with a name and a password, answered
+    Next(String),
     Wrong,
     Required,
 }
 
 // anything that is not a login, including a line that is not even JSON, gets the
 // same answer, so a client that has not logged in learns nothing about the protocol
-fn login(line: &str, token: &str) -> Login {
+fn login(
+    line: &str,
+    token: Option<&str>,
+    db: &RwLock<Database>,
+    pending: &mut Option<Exchange>
+) -> Login {
     match Request::parse(line) {
-        Ok(Request::Auth { token: given }) if auth::same(given.as_bytes(), token.as_bytes()) => {
-            Login::Accepted
+        Ok(Request::Auth { token: given }) => {
+            match token {
+                Some(token) if auth::same(given.as_bytes(), token.as_bytes()) => {
+                    Login::Accepted(Role::Admin, authenticated())
+                }
+                _ => Login::Wrong,
+            }
         }
-        Ok(Request::Auth { .. }) => Login::Wrong,
+        Ok(Request::ScramStart { payload }) => {
+            let find = |name: &str| {
+                db.read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .user(name)
+                    .cloned()
+            };
+            match scram::start(&payload, find) {
+                Ok((exchange, first)) => {
+                    *pending = Some(exchange);
+                    Login::Next(scram_reply(&first))
+                }
+                Err(_) => Login::Wrong,
+            }
+        }
+        Ok(Request::ScramFinish { payload }) => {
+            match pending.take() {
+                Some(exchange) =>
+                    match exchange.finish(&payload) {
+                        Ok((role, last)) => Login::Accepted(role, scram_reply(&last)),
+                        Err(_) => Login::Wrong,
+                    }
+                None => Login::Required,
+            }
+        }
         _ => Login::Required,
     }
 }
@@ -359,12 +411,29 @@ fn respond(
     db: &RwLock<Database>,
     durable: Option<&Durable>,
     auth_enabled: bool,
+    role: Role,
     line: &str
 ) -> String {
     match Request::parse(line) {
         Err(e) => error(&e),
-        Ok(Request::Auth { .. }) if auth_enabled => authenticated(),
-        Ok(Request::Auth { .. }) => error(&Error::bad_request("authentication is not enabled")),
+        Ok(Request::Auth { .. } | Request::ScramStart { .. } | Request::ScramFinish { .. }) => {
+            if auth_enabled {
+                error(&Error::bad_request("already logged in"))
+            } else {
+                error(&Error::bad_request("authentication is not enabled"))
+            }
+        }
+        Ok(request) if request.needs() > role => {
+            error(
+                &Error::unauthorized(
+                    format!(
+                        "a user with the role {} can't do that, it needs {}",
+                        role.name(),
+                        request.needs().name()
+                    )
+                )
+            )
+        }
         Ok(request) if request.is_write() => {
             let (response, ticket) = {
                 let mut db = db.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -389,6 +458,8 @@ mod tests {
     use super::*;
     use crate::document::json::from_json;
     use crate::document::value::Value;
+    use crate::storage::log::SyncPolicy;
+    use crate::users::User;
 
     struct Client {
         reader: BufReader<TcpStream>,
@@ -728,8 +799,9 @@ mod tests {
                 .contains(r#""ok":true"#)
         );
         assert!(client.ask(FIND).contains(r#""a":1"#));
-        // logging in twice is harmless
-        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        // a second login is refused, whatever the token, and the connection stays as it was
+        assert!(client.ask(&auth_line(TOKEN)).contains("already logged in"));
+        assert!(client.ask(&auth_line("not the token")).contains("already logged in"));
         assert!(client.ask(FIND).contains(r#""ok":true"#));
     }
 
@@ -1369,9 +1441,15 @@ mod tests {
         assert!(result.is_err());
         assert!(db.is_poisoned());
 
-        let reply = respond(&db, None, false, r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#);
+        let reply = respond(
+            &db,
+            None,
+            false,
+            Role::Admin,
+            r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#
+        );
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
-        let reply = respond(&db, None, false, r#"{"cmd":"count","collection":"c"}"#);
+        let reply = respond(&db, None, false, Role::Admin, r#"{"cmd":"count","collection":"c"}"#);
         assert!(reply.contains(r#""count":1"#), "{}", reply);
     }
 
@@ -1391,10 +1469,254 @@ mod tests {
             &db,
             Some(&durable),
             false,
+            Role::Admin,
             r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#
         );
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
         drop(db);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // a server with users, and maybe a token
+    fn start_with_users(token: Option<&str>, users: &[(&str, &str, Role)]) -> std::net::SocketAddr {
+        let mut db = Database::new();
+        for (name, password, role) in users {
+            db.create_user(name, User::new(password, *role).unwrap()).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = token.map(String::from);
+        thread::spawn(move || serve_with(listener, db, Limits::default(), token, None));
+        addr
+    }
+
+    fn payload(reply: &str) -> String {
+        let Value::Document(doc) = from_json(reply).unwrap() else { panic!("{}", reply) };
+        doc.text_field("payload").unwrap_or_else(|_| panic!("no payload in {}", reply))
+    }
+
+    // the whole login of a client that knows SCRAM. True if the server let it in, and
+    // then it has proved itself to the client too.
+    fn login_as(client: &mut Client, name: &str, password: &str) -> bool {
+        let first = format!("n,,n={},r=clientnonce0123", name);
+        let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
+        let (last, expected) = scram::client_final(password, &first, &payload(&reply));
+        let reply = client.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last));
+        if !reply.contains(r#""ok":true"#) {
+            return false;
+        }
+        assert_eq!(payload(&reply), expected, "the server did not prove it had the keys");
+        true
+    }
+
+    const INSERT: &str = r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#;
+    const MAKE_USER: &str =
+        r#"{"cmd":"createUser","user":"zed","password":"zed has a password","role":"read"}"#;
+
+    #[test]
+    fn a_user_logs_in_with_a_password_and_gets_what_the_role_allows() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("reader", "reader password", Role::Read),
+                ("writer", "writer password", Role::ReadWrite),
+                ("boss", "boss password", Role::Admin),
+            ]
+        );
+
+        let mut client = Client::connect(addr);
+        assert!(login_as(&mut client, "reader", "reader password"));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+        let reply = client.ask(INSERT);
+        assert!(reply.contains(r#""code":"unauthorized""#), "{}", reply);
+        assert!(reply.contains("needs readWrite"), "{}", reply);
+        // still connected after being told no
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+
+        let mut client = Client::connect(addr);
+        assert!(login_as(&mut client, "writer", "writer password"));
+        assert!(client.ask(INSERT).contains(r#""ok":true"#));
+        assert!(client.ask(FIND).contains(r#""a":1"#));
+        assert!(client.ask(r#"{"cmd":"compact"}"#).contains("needs admin"));
+        assert!(client.ask(MAKE_USER).contains("needs admin"));
+        assert!(client.ask(r#"{"cmd":"users"}"#).contains("needs admin"));
+
+        let mut client = Client::connect(addr);
+        assert!(login_as(&mut client, "boss", "boss password"));
+        assert!(client.ask(INSERT).contains(r#""ok":true"#));
+        assert!(client.ask(MAKE_USER).contains(r#""created":true"#));
+        let listing = client.ask(r#"{"cmd":"users"}"#);
+        assert!(listing.contains(r#""name":"zed""#) && listing.contains(r#""role":"read""#));
+        // not what it needs to check a login, and not the password
+        assert!(!listing.contains("zed has a password"));
+        assert!(!listing.contains("salt") && !listing.contains("key"));
+
+        // the user that was just made can log in on its own connection
+        let mut other = Client::connect(addr);
+        assert!(login_as(&mut other, "zed", "zed has a password"));
+        assert!(other.ask(FIND).contains(r#""a":1"#));
+    }
+
+    #[test]
+    fn nothing_is_answered_before_a_login_when_there_are_users() {
+        let addr = start_with_users(None, &[("boss", "boss password", Role::Admin)]);
+
+        let mut client = Client::connect(addr);
+        for line in [
+            FIND,
+            INSERT,
+            MAKE_USER,
+            r#"{"cmd":"users"}"#,
+            r#"{"cmd":"scramFinish","payload":"x"}"#,
+        ] {
+            let reply = client.ask(line);
+            assert!(reply.contains("authentication required"), "{} gave {}", line, reply);
+        }
+        // what a login that has not started is told is the same as for any other line
+        assert!(login_as(&mut client, "boss", "boss password"));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_wrong_password_an_unknown_name_and_a_wrong_token_all_get_the_same_answer() {
+        let addr = start_with_users(Some(TOKEN), &[("boss", "boss password", Role::Admin)]);
+
+        let mut answers = Vec::new();
+        for attempt in 0..3 {
+            let mut client = Client::connect(addr);
+            let first = match attempt {
+                0 => "n,,n=boss,r=nonce1",
+                1 => "n,,n=nobody,r=nonce1",
+                _ => "n,,n=boss,r=nonce1",
+            };
+            if attempt == 2 {
+                answers.push(client.ask(&auth_line("not the token not the token")));
+                continue;
+            }
+            let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
+            let (last, _) = scram::client_final("a password", first, &payload(&reply));
+            answers.push(client.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last)));
+            // and then the connection is closed
+            assert_eq!(client.ask(FIND), "");
+        }
+        assert!(answers[0].contains("authentication failed"), "{}", answers[0]);
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
+    }
+
+    #[test]
+    fn a_bad_login_message_is_refused_and_the_connection_closed() {
+        let addr = start_with_users(None, &[("boss", "boss password", Role::Admin)]);
+        for line in [
+            r#"{"cmd":"scramStart","payload":"garbage"}"#,
+            r#"{"cmd":"scramStart","payload":"n,,n=boss"}"#,
+            r#"{"cmd":"auth","token":"x"}"#,
+        ] {
+            let mut client = Client::connect(addr);
+            let reply = client.ask(line);
+            assert!(reply.contains("authentication failed"), "{} gave {}", line, reply);
+            assert_eq!(client.ask(FIND), "");
+        }
+
+        // a finish that does not belong to what was started
+        let mut client = Client::connect(addr);
+        let first = "n,,n=boss,r=abc";
+        let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
+        let (last, _) = scram::client_final("boss password", first, &payload(&reply));
+        let mut other = Client::connect(addr);
+        let reply = other.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last));
+        assert!(reply.contains("authentication required"), "{}", reply);
+    }
+
+    #[test]
+    fn the_token_still_logs_in_as_an_admin_next_to_users() {
+        let addr = start_with_users(Some(TOKEN), &[("reader", "reader password", Role::Read)]);
+
+        let mut client = Client::connect(addr);
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""authenticated":true"#));
+        assert!(client.ask(INSERT).contains(r#""ok":true"#));
+        assert!(client.ask(MAKE_USER).contains(r#""created":true"#));
+        // a second login is refused whichever way it is made
+        assert!(client.ask(&auth_line(TOKEN)).contains("already logged in"));
+        assert!(
+            client
+                .ask(r#"{"cmd":"scramStart","payload":"n,,n=reader,r=abc"}"#)
+                .contains("already logged in")
+        );
+
+        let mut other = Client::connect(addr);
+        assert!(login_as(&mut other, "reader", "reader password"));
+        assert!(other.ask(INSERT).contains("needs readWrite"));
+    }
+
+    #[test]
+    fn an_open_server_makes_the_first_user_and_then_wants_a_login() {
+        let addr = start();
+        let mut open = Client::connect(addr);
+        assert!(open.ask(INSERT).contains(r#""ok":true"#));
+        assert!(
+            open
+                .ask(
+                    r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#
+                )
+                .contains(r#""created":true"#)
+        );
+        // the connection that was open stays open, a new one has to log in
+        assert!(open.ask(FIND).contains(r#""a":1"#));
+        let mut fresh = Client::connect(addr);
+        assert!(fresh.ask(FIND).contains("authentication required"));
+        assert!(login_as(&mut fresh, "boss", "boss password"));
+        assert!(fresh.ask(FIND).contains(r#""a":1"#));
+        // and there is no token to use on a server that has none
+        let mut other = Client::connect(addr);
+        assert!(other.ask(&auth_line(TOKEN)).contains("authentication failed"));
+    }
+
+    #[test]
+    fn a_changed_password_and_a_dropped_user_take_effect_for_the_next_login() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("zed", "zed old password", Role::Read),
+            ]
+        );
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+
+        assert!(
+            boss
+                .ask(r#"{"cmd":"updateUser","user":"zed","password":"zed new password"}"#)
+                .contains(r#""updated":true"#)
+        );
+        assert!(!login_as(&mut Client::connect(addr), "zed", "zed old password"));
+        assert!(login_as(&mut Client::connect(addr), "zed", "zed new password"));
+
+        assert!(
+            boss
+                .ask(r#"{"cmd":"updateUser","user":"zed","role":"readWrite"}"#)
+                .contains(r#""updated":true"#)
+        );
+        let mut zed = Client::connect(addr);
+        assert!(login_as(&mut zed, "zed", "zed new password"));
+        assert!(zed.ask(INSERT).contains(r#""ok":true"#));
+
+        assert!(boss.ask(r#"{"cmd":"dropUser","user":"zed"}"#).contains(r#""dropped":true"#));
+        assert!(!login_as(&mut Client::connect(addr), "zed", "zed new password"));
+    }
+
+    #[test]
+    fn users_survive_a_restart_of_the_server() {
+        let path = temp_path("users_restart");
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
+        }
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        let addr = start_with(db);
+        let mut client = Client::connect(addr);
+        assert!(client.ask(FIND).contains("authentication required"));
+        assert!(login_as(&mut client, "boss", "boss password"));
         std::fs::remove_file(&path).unwrap();
     }
 }

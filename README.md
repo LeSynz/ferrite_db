@@ -21,6 +21,7 @@ It runs as a TCP server. Each request and each response is one line of JSON.
 - Insert, get by id, find, update and delete
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`
 - Update operators: `$set` and `$inc`
+- Users with roles, logging in with SCRAM-SHA-256, and a token for an admin
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
 - An append-only log, in a compact binary format with a checksum on every record, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
 
@@ -94,7 +95,31 @@ The server refuses to start on a non-loopback address without a token. The token
 {"cmd":"auth","token":"<your token>"}
 ```
 
-A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. Without TLS the token is sent as plain text, see below.
+A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. Without TLS the token is sent as plain text, see below. The token logs in as an admin.
+
+## Users
+
+Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count), `readWrite` (also insert, update, delete, createIndex) and `admin` (also compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 bytes.
+
+An admin, the token for the first one, manages them:
+
+```
+{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}
+{"cmd":"updateUser","user":"alice","password":"another one","role":"read"}
+{"cmd":"dropUser","user":"alice"}
+{"cmd":"users"}
+```
+
+`updateUser` takes a password, a role or both. The password of `createUser` and `updateUser` does cross the connection, so use TLS. Once there is a user, every new connection has to log in, with the token or as a user. A connection that was open before the first user was made stays open.
+
+A login is the two messages of SCRAM, in the `payload` of a command, the same strings as in RFC 5802 and RFC 7677 (no channel binding):
+
+```
+{"cmd":"scramStart","payload":"n,,n=alice,r=<client nonce>"}
+{"cmd":"scramFinish","payload":"c=biws,r=<server nonce>,p=<proof>"}
+```
+
+The reply to the second one holds `v=<server signature>`, which a client should check. A wrong password, an unknown name and a wrong token all get `authentication failed` and the connection is closed. A password is not normalized (no SASLprep), it is used as the UTF-8 bytes it is sent in.
 
 ## TLS
 
@@ -127,7 +152,7 @@ The first line on a connection has to start with `{`, or the connection is close
 
 A BSON wire format.
 
-One dependency, `rustls` (with the `ring` crypto), for TLS. The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
+Two dependencies, `rustls` for TLS and `ring` for its crypto, which SCRAM also uses. The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
 
 ## Development
 

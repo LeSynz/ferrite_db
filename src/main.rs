@@ -14,6 +14,7 @@ mod protocol;
 mod query;
 mod server;
 mod storage;
+mod users;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -102,6 +103,8 @@ fn main() {
         },
         if token.is_some() {
             " (token required)"
+        } else if db.has_users() {
+            " (login required)"
         } else {
             ""
         }
