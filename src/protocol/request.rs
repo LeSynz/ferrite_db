@@ -5,6 +5,7 @@ use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
 use crate::query::find::{ Direction, FindOptions };
+use crate::query::projection::Projection;
 use crate::users::{ Role, User };
 
 pub enum Request {
@@ -16,10 +17,12 @@ pub enum Request {
         collection: String,
         filter: Document,
         options: FindOptions,
+        projection: Option<Projection>,
     },
     Get {
         collection: String,
         id: ObjectId,
+        projection: Option<Projection>,
     },
     Count {
         collection: String,
@@ -128,10 +131,22 @@ impl Request {
                     skip: whole_number(&msg, "skip", 0)?.unwrap_or(0),
                     limit: whole_number(&msg, "limit", 1)?,
                 };
-                Ok(Request::Find { collection, filter: optional_filter(&msg)?, options })
+                let projection = read_projection(&msg)?;
+                Ok(Request::Find {
+                    collection,
+                    filter: optional_filter(&msg)?,
+                    options,
+                    projection,
+                })
             }
             "count" => Ok(Request::Count { collection, filter: optional_filter(&msg)? }),
-            "get" => Ok(Request::Get { collection, id: msg.id_field("id")? }),
+            "get" => {
+                Ok(Request::Get {
+                    collection,
+                    id: msg.id_field("id")?,
+                    projection: read_projection(&msg)?,
+                })
+            }
             "update" => {
                 let mut update = msg.doc_field("update")?;
                 // the array filters travel inside the update, so that the log keeps them
@@ -195,6 +210,14 @@ impl Request {
             | Request::CreateIndex { .. } => Role::ReadWrite,
             _ => Role::Admin,
         }
+    }
+}
+
+fn read_projection(msg: &Document) -> Result<Option<Projection>, Error> {
+    match msg.fields.get("projection") {
+        None => Ok(None),
+        Some(Value::Document(spec)) => Projection::parse(spec).map(Some),
+        Some(_) => Err(Error::bad_request("projection must be a document")),
     }
 }
 
@@ -273,20 +296,32 @@ fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, E
 
 pub fn read(db: &Database, request: &Request) -> String {
     match request {
-        Request::Find { collection, filter, options } =>
+        Request::Find { collection, filter, options, projection } =>
             match db.find(collection, filter, options) {
                 Ok(docs) => {
+                    // projecting copies only what is asked for
                     let docs = docs
                         .into_iter()
-                        .map(|doc| Value::Document(doc.clone()))
+                        .map(|doc| {
+                            Value::Document(match projection {
+                                Some(projection) => projection.apply(doc),
+                                None => doc.clone(),
+                            })
+                        })
                         .collect();
                     limited(ok("docs", Value::Array(docs)))
                 }
                 Err(e) => error(&e),
             }
-        Request::Get { collection, id } =>
+        Request::Get { collection, id, projection } =>
             match db.get(collection, id) {
-                Some(doc) => limited(ok("doc", Value::Document(doc.clone()))),
+                Some(doc) => {
+                    let doc = match projection {
+                        Some(projection) => projection.apply(doc),
+                        None => doc.clone(),
+                    };
+                    limited(ok("doc", Value::Document(doc)))
+                }
                 None => ok("doc", Value::Null),
             }
         Request::Count { collection, filter } =>
@@ -1221,5 +1256,117 @@ mod tests {
         let again = run(&mut db, &line);
         assert!(!again.fields.contains_key("upserted"));
         assert!(matches!(again.fields.get("count"), Some(Value::Int(1))));
+    }
+
+    fn found_docs(reply: &Document) -> Vec<String> {
+        let Some(Value::Array(docs)) = reply.fields.get("docs") else { panic!("no docs") };
+        docs.iter().map(to_json).collect()
+    }
+
+    #[test]
+    fn find_gives_only_the_fields_that_a_projection_asks_for() {
+        let mut db = Database::new();
+        for n in 1..=3 {
+            let line = format!(
+                r#"{{"cmd":"insert","collection":"c","doc":{{"n":{},"name":"p{}","secret":"s","tags":[{{"t":"x","u":1}}]}}}}"#,
+                n,
+                n
+            );
+            assert!(succeeded(&run(&mut db, &line)));
+        }
+
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","filter":{"n":{"$gte":2}},"sort":{"n":-1},"projection":{"name":1,"tags.t":1,"_id":0}}"#
+        );
+        assert_eq!(found_docs(&reply), [
+            r#"{"name":"p3","tags":[{"t":"x"}]}"#,
+            r#"{"name":"p2","tags":[{"t":"x"}]}"#,
+        ]);
+
+        // what is filtered and sorted on does not have to be in it
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","sort":[["secret",1],["n",1]],"limit":1,"projection":{"secret":0,"tags":0,"name":0}}"#
+        );
+        let docs = found_docs(&reply);
+        assert_eq!(docs.len(), 1);
+        assert!(
+            docs[0].contains(r#""n":1"#) && docs[0].contains("$oid") && !docs[0].contains("secret")
+        );
+
+        // none is the whole document, and so is an empty one
+        for extra in ["", r#","projection":{}"#] {
+            let line = format!(r#"{{"cmd":"find","collection":"c","filter":{{"n":1}}{}}}"#, extra);
+            let docs = found_docs(&run(&mut db, &line));
+            assert!(docs[0].contains("secret") && docs[0].contains("name"));
+        }
+    }
+
+    #[test]
+    fn a_bad_projection_is_an_error_and_not_an_empty_answer() {
+        let mut db = Database::new();
+        run(&mut db, r#"{"cmd":"insert","collection":"c","doc":{"a":1,"b":2}}"#);
+        for (projection, code) in [
+            (r#"{"a":1,"b":0}"#, "invalid"),
+            (r#"{"a":{"$slice":"x"}}"#, "invalid"),
+            (r#"{"a":{"$elemMatch":{"x":1}}}"#, "invalid"),
+            (r#"{"a":"x"}"#, "invalid"),
+            (r#"{"a":1,"a.b":1}"#, "invalid"),
+            (r#"[1]"#, "bad_request"),
+            (r#""a""#, "bad_request"),
+            (r#"1"#, "bad_request"),
+            (r#"null"#, "bad_request"),
+        ] {
+            let line = format!(r#"{{"cmd":"find","collection":"c","projection":{}}}"#, projection);
+            let reply = run(&mut db, &line);
+            assert!(!succeeded(&reply), "{}", projection);
+            assert_eq!(reply_code(&reply), code, "{}", projection);
+        }
+    }
+
+    #[test]
+    fn get_and_find_take_a_slice_and_get_takes_a_projection() {
+        let mut db = Database::new();
+        let made = run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","doc":{"n":1,"secret":"s","log":[1,2,3,4,5],"o":{"a":1,"b":2}}}"#
+        );
+        let Some(Value::ObjectId(id)) = made.fields.get("id") else { panic!("no id") };
+
+        let got = run(
+            &mut db,
+            &format!(r#"{{"cmd":"get","collection":"c","id":{{"$oid":"{}"}},"projection":{{"n":1,"o.a":1,"_id":0}}}}"#, id)
+        );
+        let Some(doc) = got.fields.get("doc") else { panic!("no doc") };
+        assert_eq!(to_json(doc), r#"{"n":1,"o":{"a":1}}"#);
+
+        let got = run(
+            &mut db,
+            &format!(r#"{{"cmd":"get","collection":"c","id":{{"$oid":"{}"}},"projection":{{"secret":0,"log":{{"$slice":-2}}}}}}"#, id)
+        );
+        let Some(doc) = got.fields.get("doc") else { panic!("no doc") };
+        assert!(to_json(doc).contains(r#""log":[4,5]"#) && !to_json(doc).contains("secret"));
+
+        let missing = run(
+            &mut db,
+            r#"{"cmd":"get","collection":"c","id":{"$oid":"000000000000000000000000"},"projection":{"n":1}}"#
+        );
+        assert!(matches!(missing.fields.get("doc"), Some(Value::Null)));
+
+        let found = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","projection":{"_id":0,"n":1,"log":{"$slice":[1,2]}}}"#
+        );
+        assert_eq!(found_docs(&found), [r#"{"log":[2,3],"n":1}"#]);
+
+        for bad in [r#"{"n":1,"x":0}"#, r#"[1]"#, r#"{"log":{"$slice":[0,0]}}"#] {
+            let line = format!(
+                r#"{{"cmd":"get","collection":"c","id":{{"$oid":"{}"}},"projection":{}}}"#,
+                id,
+                bad
+            );
+            assert!(!succeeded(&run(&mut db, &line)), "{}", bad);
+        }
     }
 }

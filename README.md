@@ -18,7 +18,7 @@ It runs as a TCP server. Each request and each response is one line of JSON.
 
 - Documents with nested values: null, bool, int, float, string, array, document, a date (`{"$date": milliseconds}`), and an ObjectId `_id`
 - Databases with named collections, created on first use
-- Insert, get by id, find, update and delete
+- Insert, get by id, find (with `sort`, `skip` and `limit`), `projection` on both (fields to leave in or out, paths, `$slice`), update and delete
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$exists`, `$not`, `$mod`, `$type`, `$regex` (with `$options` of `i`, `m`, `s`, `x`, also as an item of `$in` and `$nin`), `$and`, `$or`, and for arrays `$all`, `$size`, `$elemMatch`
 - Update operators: `$set`, `$inc`, `$mul`, `$min`, `$max`, `$unset`, `$rename`, `$push` (with `$each`, `$position`, `$sort` and `$slice`), `$addToSet`, `$pop`, `$pull`, `$pullAll`, `$bit` and `$currentDate`. `$setOnInsert`, and `"upsert": true` on an update, which inserts a document built from the equalities of the filter when nothing matches. Paths can use the positional `$`, `$[]` and `$[name]` with `arrayFilters` (which can have `$and` and `$or`), as in MongoDB
 - Users with roles, logging in with SCRAM-SHA-256, and a token for an admin
