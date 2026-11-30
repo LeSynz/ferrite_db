@@ -39,6 +39,38 @@ pub fn matches(doc: &Document, filter: &Document) -> Result<bool, String> {
     Ok(true)
 }
 
+// Checks the shape of a filter without a document, so a bad filter is an
+// error even when an index says nothing can match.
+pub fn validate(filter: &Document) -> Result<(), String> {
+    for (key, condition) in &filter.fields {
+        match key.as_str() {
+            "$and" | "$or" => {
+                for sub in sub_filters(key, condition)? {
+                    validate(sub)?;
+                }
+            }
+            name if name.starts_with('$') => {
+                return Err(format!("unknown operator {}", name));
+            }
+            _ => {
+                let Value::Document(ops) = condition else { continue };
+                if !is_operator_doc(ops) {
+                    continue;
+                }
+                for (op, arg) in &ops.fields {
+                    match op.as_str() {
+                        "$gt" | "$gte" | "$lt" | "$lte" | "$ne" => {}
+                        "$in" if matches!(arg, Value::Array(_)) => {}
+                        "$in" => return Err(String::from("$in needs an array")),
+                        _ => return Err(format!("unknown operator {}", op)),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sub_filters<'a>(op: &str, condition: &'a Value) -> Result<Vec<&'a Document>, String> {
     let Value::Array(items) = condition else {
         return Err(format!("{} needs an array", op));
@@ -69,7 +101,7 @@ fn field_matches(field: Option<&Value>, condition: &Value) -> Result<bool, Strin
     }
 }
 
-fn is_operator_doc(doc: &Document) -> bool {
+pub fn is_operator_doc(doc: &Document) -> bool {
     !doc.fields.is_empty() && doc.fields.keys().all(|key| key.starts_with('$'))
 }
 
@@ -214,5 +246,30 @@ mod tests {
 
         let in_not_array = Document::from_pairs(vec![("age", op("$in", Value::Int(1)))]);
         assert!(matches(&doc, &in_not_array).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_good_filters_and_rejects_bad_ones() {
+        let nested = Value::Array(vec![Value::Document(Document::from_pairs(vec![("age", op("$gt", Value::Int(1)))]))]);
+        let good = Document::from_pairs(vec![
+            ("name", s("Dylan")),
+            ("age", op("$in", Value::Array(vec![]))),
+            ("$and", nested),
+        ]);
+        assert!(validate(&good).is_ok());
+        assert!(validate(&Document::new()).is_ok());
+
+        let bad_nested = Value::Array(vec![Value::Document(Document::from_pairs(vec![("age", op("$nope", Value::Int(1)))]))]);
+        let bad = [
+            Document::from_pairs(vec![("$nope", Value::Int(1))]),
+            Document::from_pairs(vec![("age", op("$nope", Value::Int(1)))]),
+            Document::from_pairs(vec![("age", op("$in", Value::Int(1)))]),
+            Document::from_pairs(vec![("$and", Value::Int(1))]),
+            Document::from_pairs(vec![("$or", Value::Array(vec![Value::Int(1)]))]),
+            Document::from_pairs(vec![("$or", bad_nested)]),
+        ];
+        for filter in &bad {
+            assert!(validate(filter).is_err());
+        }
     }
 }

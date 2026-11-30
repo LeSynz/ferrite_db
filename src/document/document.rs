@@ -16,6 +16,27 @@ impl Document {
     pub fn ensure_id(&mut self) {
         self.fields.entry(String::from("_id")).or_insert_with(|| Value::ObjectId(ObjectId::new()));
     }
+
+    pub fn text_field(&self, name: &str) -> Result<String, String> {
+        match self.fields.get(name) {
+            Some(Value::String(text)) => Ok(text.clone()),
+            _ => Err(format!("missing text field {}", name)),
+        }
+    }
+
+    pub fn doc_field(&self, name: &str) -> Result<Document, String> {
+        match self.fields.get(name) {
+            Some(Value::Document(doc)) => Ok(doc.clone()),
+            _ => Err(format!("missing document field {}", name)),
+        }
+    }
+
+    pub fn id_field(&self, name: &str) -> Result<ObjectId, String> {
+        match self.fields.get(name) {
+            Some(Value::ObjectId(id)) => Ok(*id),
+            _ => Err(format!("missing id field {}", name)),
+        }
+    }
 }
 
 impl Document {

@@ -1,6 +1,11 @@
-use std::fs::{ File, OpenOptions };
-use std::io::{ Read, Write };
-use std::path::Path;
+use std::fs::{ self, File, OpenOptions };
+use std::io::{ BufWriter, Read, Write };
+use std::path::{ Path, PathBuf };
+use std::sync::Arc;
+use std::sync::atomic::{ AtomicBool, Ordering };
+use std::sync::mpsc::{ self, Receiver, RecvTimeoutError, Sender };
+use std::thread::{ self, JoinHandle };
+use std::time::Duration;
 
 use crate::document::document::Document;
 use crate::document::json::{ from_json, to_json };
@@ -20,6 +25,10 @@ pub enum Entry {
     Delete {
         collection: String,
         id: ObjectId,
+    },
+    CreateIndex {
+        collection: String,
+        field: String,
     },
 }
 
@@ -53,6 +62,14 @@ impl Entry {
                         ("id", Value::ObjectId(*id))
                     ]
                 ),
+            Entry::CreateIndex { collection, field } =>
+                Document::from_pairs(
+                    vec![
+                        ("op", text("createIndex")),
+                        ("collection", text(collection)),
+                        ("field", text(field))
+                    ]
+                ),
         };
         to_json(&Value::Document(entry))
     }
@@ -62,45 +79,41 @@ impl Entry {
             return Err(String::from("entry is not a document"));
         };
 
-        let collection = text_field(&entry, "collection")?;
-        match text_field(&entry, "op")?.as_str() {
-            "insert" => Ok(Entry::Insert { collection, doc: doc_field(&entry, "doc")? }),
+        let collection = entry.text_field("collection")?;
+        match entry.text_field("op")?.as_str() {
+            "insert" => Ok(Entry::Insert { collection, doc: entry.doc_field("doc")? }),
             "update" =>
                 Ok(Entry::Update {
                     collection,
-                    filter: doc_field(&entry, "filter")?,
-                    update: doc_field(&entry, "update")?,
+                    filter: entry.doc_field("filter")?,
+                    update: entry.doc_field("update")?,
                 }),
-            "delete" =>
-                match entry.fields.get("id") {
-                    Some(Value::ObjectId(id)) => Ok(Entry::Delete { collection, id: *id }),
-                    _ => Err(String::from("delete needs an id")),
-                }
+            "delete" => Ok(Entry::Delete { collection, id: entry.id_field("id")? }),
+            "createIndex" => Ok(Entry::CreateIndex { collection, field: entry.text_field("field")? }),
             op => Err(format!("unknown op {}", op)),
         }
     }
 }
 
-fn text_field(doc: &Document, name: &str) -> Result<String, String> {
-    match doc.fields.get(name) {
-        Some(Value::String(text)) => Ok(text.clone()),
-        _ => Err(format!("missing text field {}", name)),
-    }
+#[derive(Clone, Copy)]
+pub enum SyncPolicy {
+    Always,
+    Every(Duration),
 }
 
-fn doc_field(doc: &Document, name: &str) -> Result<Document, String> {
-    match doc.fields.get(name) {
-        Some(Value::Document(inner)) => Ok(inner.clone()),
-        _ => Err(format!("missing document field {}", name)),
-    }
-}
+type Syncer = (Sender<()>, JoinHandle<()>);
 
 pub struct Log {
+    path: PathBuf,
     file: File,
+    policy: SyncPolicy,
+    dirty: Arc<AtomicBool>,
+    syncer: Option<Syncer>,
+    entries: usize,
 }
 
 impl Log {
-    pub fn open(path: &Path) -> Result<(Log, Vec<Entry>), String> {
+    pub fn open(path: &Path, policy: SyncPolicy) -> Result<(Log, Vec<Entry>), String> {
         let name = path.display();
         let mut file = OpenOptions::new()
             .read(true)
@@ -125,7 +138,16 @@ impl Log {
             )?;
             entries.push(entry);
         }
-        Ok((Log { file }, entries))
+
+        let dirty = Arc::new(AtomicBool::new(false));
+        let syncer = start_syncer(&file, policy, &dirty)?;
+        let log = Log { path: path.to_path_buf(), file, policy, dirty, syncer, entries: entries.len() };
+        Ok((log, entries))
+    }
+
+    // entries in the file, including ones a later entry made pointless
+    pub fn len(&self) -> usize {
+        self.entries
     }
 
     pub fn append(&mut self, entry: &Entry) -> Result<(), String> {
@@ -133,6 +155,124 @@ impl Log {
         line.push('\n');
 
         self.file.write_all(line.as_bytes()).map_err(|e| format!("cannot write log: {}", e))?;
-        self.file.sync_data().map_err(|e| format!("cannot sync log: {}", e))
+        self.entries += 1;
+
+        match self.policy {
+            SyncPolicy::Every(_) if self.syncer.is_some() => {
+                self.dirty.store(true, Ordering::Release);
+                Ok(())
+            }
+            _ => self.file.sync_data().map_err(|e| format!("cannot sync log: {}", e)),
+        }
+    }
+
+    // Replaces the log with `entries`. The new file is written and synced on
+    // the side, then renamed over the old one, so a crash leaves either the
+    // old log or the new one, never half of each.
+    pub fn compact(&mut self, entries: impl Iterator<Item = Entry>) -> Result<(), String> {
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+
+        let (new_file, count) = match write_new(&tmp, entries) {
+            Ok(written) => written,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+
+        // the old syncer holds the old file, which is about to be replaced
+        self.stop_syncer();
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            self.syncer = start_syncer(&self.file, self.policy, &self.dirty)?;
+            return Err(format!("cannot replace {}: {}", self.path.display(), e));
+        }
+
+        self.file = new_file;
+        self.entries = count;
+        self.dirty.store(false, Ordering::Release);
+        self.syncer = start_syncer(&self.file, self.policy, &self.dirty)?;
+        sync_dir(&self.path)
+    }
+
+    fn stop_syncer(&mut self) {
+        // closing the channel makes the sync thread do a last sync and exit
+        if let Some((stop, handle)) = self.syncer.take() {
+            drop(stop);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        self.stop_syncer();
+    }
+}
+
+// Writes a whole new log, syncs it, and returns a handle to append to it.
+fn write_new(path: &Path, entries: impl Iterator<Item = Entry>) -> Result<(File, usize), String> {
+    let name = path.display();
+    let file = File::create(path).map_err(|e| format!("cannot create {}: {}", name, e))?;
+
+    let mut out = BufWriter::new(file);
+    let mut count = 0;
+    for entry in entries {
+        let mut line = entry.to_line();
+        line.push('\n');
+        out.write_all(line.as_bytes()).map_err(|e| format!("cannot write {}: {}", name, e))?;
+        count += 1;
+    }
+
+    let file = out.into_inner().map_err(|e| format!("cannot write {}: {}", name, e.into_error()))?;
+    file.sync_all().map_err(|e| format!("cannot sync {}: {}", name, e))?;
+
+    let appender = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {}", name, e))?;
+    Ok((appender, count))
+}
+
+// makes a rename survive a power cut
+fn sync_dir(path: &Path) -> Result<(), String> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("cannot sync {}: {}", dir.display(), e))
+}
+
+fn start_syncer(
+    file: &File,
+    policy: SyncPolicy,
+    dirty: &Arc<AtomicBool>
+) -> Result<Option<Syncer>, String> {
+    let SyncPolicy::Every(interval) = policy else {
+        return Ok(None);
+    };
+
+    let file = file.try_clone().map_err(|e| format!("cannot start log sync: {}", e))?;
+    let (stop, stopped) = mpsc::channel();
+    let dirty = Arc::clone(dirty);
+    let handle = thread::spawn(move || sync_loop(file, interval, dirty, stopped));
+    Ok(Some((stop, handle)))
+}
+
+fn sync_loop(file: File, interval: Duration, dirty: Arc<AtomicBool>, stopped: Receiver<()>) {
+    loop {
+        let done = stopped.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected);
+        if dirty.swap(false, Ordering::Acquire) {
+            if let Err(e) = file.sync_data() {
+                eprintln!("cannot sync log: {}", e);
+            }
+        }
+        if done {
+            return;
+        }
     }
 }

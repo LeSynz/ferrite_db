@@ -1,58 +1,44 @@
+use std::net::TcpListener;
 use std::path::Path;
+use std::process;
+use std::time::Duration;
 
-use crate::document::document::Document;
-use crate::document::value::{ Value, print_value };
 use crate::engine::database::Database;
+use crate::storage::log::SyncPolicy;
 
 mod document;
 mod engine;
+mod protocol;
 mod query;
+mod server;
 mod storage;
 
 fn main() {
-    let mut address = Document::new();
-    address.fields.insert(String::from("city"), Value::String(String::from("Leeds")));
+    let mut args = std::env::args().skip(1);
+    let addr = args.next().unwrap_or_else(|| String::from("127.0.0.1:7878"));
 
-    let mut user = Document::new();
-    user.fields.insert(String::from("name"), Value::String(String::from("Dylan")));
-    user.fields.insert(String::from("age"), Value::Int(25));
-    user.fields.insert(String::from("address"), Value::Document(address));
-    user.fields.insert(
-        String::from("scores"),
-        Value::Array(vec![Value::Int(1), Value::Float(2.5)])
-    );
+    // milliseconds between fsyncs, 0 syncs on every write
+    let sync_ms: u64 = match args.next() {
+        Some(text) => text.parse().unwrap_or_else(|_| {
+            eprintln!("sync interval must be a number of milliseconds");
+            process::exit(1);
+        }),
+        None => 100,
+    };
+    let policy = match sync_ms {
+        0 => SyncPolicy::Always,
+        ms => SyncPolicy::Every(Duration::from_millis(ms)),
+    };
 
-    let values = [
-        Value::Null,
-        Value::Bool(true),
-        Value::Int(25),
-        Value::Float(3.14),
-        Value::String(String::from("Hello, World!")),
-    ];
+    let db = Database::open(Path::new("ferrite.log"), policy).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        process::exit(1);
+    });
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
+        eprintln!("cannot listen on {}: {}", addr, e);
+        process::exit(1);
+    });
 
-    for value in &values {
-        print_value(value);
-    }
-
-    let mut db = Database::open(Path::new("ferrite.log")).unwrap();
-    println!("users already stored: {}", db.find("users", &Document::new()).unwrap().len());
-
-    let id = db.insert("users", user).unwrap();
-    println!("inserted {}", id);
-    println!("found: {}", db.get("users", &id).is_some());
-
-    let mut over_18 = Document::new();
-    over_18.fields.insert(String::from("$gt"), Value::Int(18));
-    let mut filter = Document::new();
-    filter.fields.insert(String::from("age"), Value::Document(over_18));
-    println!("age > 18: {}", db.find("users", &filter).unwrap().len());
-
-    let mut add_one = Document::new();
-    add_one.fields.insert(String::from("age"), Value::Int(1));
-    let mut update = Document::new();
-    update.fields.insert(String::from("$inc"), Value::Document(add_one));
-    println!("updated: {}", db.update("users", &filter, &update).unwrap());
-
-    db.delete("users", &id).unwrap();
-    println!("found after delete: {}", db.get("users", &id).is_some());
+    println!("ferrite listening on {}", addr);
+    server::serve(listener, db);
 }
