@@ -1,0 +1,33 @@
+use std::fmt;
+use std::sync::atomic::{ AtomicU32, Ordering };
+use std::time::{ SystemTime, UNIX_EPOCH };
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+// 12 bytes: seconds since epoch, process id, counter. Same size as MongoDB's.
+pub struct ObjectId([u8; 12]);
+
+impl ObjectId {
+    pub fn new() -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is before 1970")
+            .as_secs() as u32;
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&secs.to_be_bytes());
+        bytes[4..8].copy_from_slice(&std::process::id().to_be_bytes());
+        bytes[8..12].copy_from_slice(&count.to_be_bytes());
+        ObjectId(bytes)
+    }
+}
+
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{:02x}", byte)?;
+        }
+        Ok(())
+    }
+}
