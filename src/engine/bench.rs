@@ -113,7 +113,13 @@ fn bench() {
     db.create_index("bench", "score").unwrap();
     let start = Instant::now();
     for _ in 0..finds {
-        assert_eq!(db.find("bench", &everyone, &by_score(Some(10))).unwrap().len(), 10);
+        assert_eq!(
+            db
+                .find("bench", &everyone, &by_score(Some(10)))
+                .unwrap()
+                .len(),
+            10
+        );
     }
     report("same, score indexed", finds, start);
 
@@ -131,7 +137,13 @@ fn bench() {
     let rare = Document::from_pairs(vec![("name", Value::String(String::from("user99999")))]);
     let start = Instant::now();
     for _ in 0..top {
-        assert_eq!(db.find("bench", &rare, &by_score(Some(10))).unwrap().len(), 1);
+        assert_eq!(
+            db
+                .find("bench", &rare, &by_score(Some(10)))
+                .unwrap()
+                .len(),
+            1
+        );
     }
     report("sort, limit 10, rare unindexed filter", top, start);
 

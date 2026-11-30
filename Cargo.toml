@@ -6,3 +6,7 @@ description = "Work in progress: a Mongo-style document database server, built w
 license = "MIT"
 
 [dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }

@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::collection::Collection;
-use crate::document::document::Document;
+use crate::error::Error;
+use crate::document::document::{ Document, bad_field_name };
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
+use crate::query::filter::validate;
 use crate::query::find::FindOptions;
+use crate::query::update::validate_update;
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
 
 // the log is rewritten once it holds this many entries and twice as many as it needs
@@ -15,19 +18,32 @@ pub struct Database {
     collections: HashMap<String, Collection>,
     log: Option<Log>,
     compact_min: usize,
+    // after a compaction that failed, not again until the log is this long
+    compact_retry_at: usize,
 }
 
 impl Database {
     pub fn new() -> Self {
-        Database { collections: HashMap::new(), log: None, compact_min: COMPACT_MIN }
+        Database {
+            collections: HashMap::new(),
+            log: None,
+            compact_min: COMPACT_MIN,
+            compact_retry_at: 0,
+        }
     }
 
-    pub fn open(path: &Path, policy: SyncPolicy) -> Result<Database, String> {
+    pub fn open(path: &Path, policy: SyncPolicy) -> Result<Database, Error> {
         let (log, entries) = Log::open(path, policy)?;
 
         let mut db = Database::new();
-        for entry in entries {
-            db.apply(entry)?;
+        for (i, entry) in entries.into_iter().enumerate() {
+            db
+                .apply(entry)
+                .map_err(|e| {
+                    Error::storage(
+                        format!("entry {} of the log could not be applied: {}", i + 1, e)
+                    )
+                })?;
         }
         db.log = Some(log);
         db.maybe_compact();
@@ -38,7 +54,7 @@ impl Database {
         self.collections.entry(name.to_string()).or_insert_with(Collection::new)
     }
 
-    fn apply(&mut self, entry: Entry) -> Result<(), String> {
+    fn apply(&mut self, entry: Entry) -> Result<(), Error> {
         match entry {
             Entry::Insert { collection, doc } => {
                 self.collection(&collection).insert(doc)?;
@@ -66,8 +82,17 @@ impl Database {
         self.log.as_ref().and_then(|log| log.durable())
     }
 
+    // A log that has stopped taking writes means no more changes, not changes that live
+    // in memory only. What is in memory is still there to read until a restart.
+    fn writable(&self) -> Result<(), Error> {
+        match &self.log {
+            Some(log) => log.healthy(),
+            None => Ok(()),
+        }
+    }
+
     // apply first, log after, so failed changes never reach the log
-    fn log(&mut self, entry: Entry) -> Result<(), String> {
+    fn log(&mut self, entry: Entry) -> Result<(), Error> {
         let Some(log) = &mut self.log else {
             return Ok(());
         };
@@ -81,23 +106,29 @@ impl Database {
         let Some(log) = &self.log else {
             return;
         };
+        if log.healthy().is_err() {
+            return;
+        }
         let needed: usize = self.collections
             .values()
             .map(|c| c.len() + c.index_fields().count())
             .sum();
 
-        if log.len() >= self.compact_min && log.len() >= 2 * needed {
+        let len = log.len();
+        if len >= self.compact_min.max(self.compact_retry_at) && len >= 2 * needed {
             if let Err(e) = self.compact() {
                 eprintln!("cannot compact log: {}", e);
+                // not on the very next write, each try rewrites everything under the write lock
+                self.compact_retry_at = len + self.compact_min;
             }
         }
     }
 
     // Rewrites the log as one entry per document and index. Holds up writers
     // while it runs, for as long as it takes to write every document.
-    pub fn compact(&mut self) -> Result<(), String> {
+    pub fn compact(&mut self) -> Result<(), Error> {
         let Some(log) = &mut self.log else {
-            return Err(String::from("database has no log"));
+            return Err(Error::invalid("database has no log"));
         };
 
         let entries = self.collections.iter().flat_map(|(name, c)| {
@@ -113,9 +144,10 @@ impl Database {
         log.compact(entries)
     }
 
-    pub fn insert(&mut self, collection: &str, mut doc: Document) -> Result<ObjectId, String> {
-        // replay needs the same _id
+    pub fn insert(&mut self, collection: &str, mut doc: Document) -> Result<ObjectId, Error> {
+        self.writable()?;
         doc.check_names()?;
+        // replay needs the same _id
         doc.ensure_id();
         let id = self.collection(collection).insert(doc.clone())?;
         self.log(Entry::Insert { collection: collection.to_string(), doc })?;
@@ -129,8 +161,15 @@ impl Database {
         filter: &Document,
         update: &Document,
         limit: Option<usize>
-    ) -> Result<usize, String> {
-        let ids = self.collection(collection).update(filter, update, limit)?;
+    ) -> Result<usize, Error> {
+        self.writable()?;
+        // a collection that is not there is not made for this, but a bad request is still one
+        let Some(target) = self.collections.get_mut(collection) else {
+            validate(filter)?;
+            validate_update(update)?;
+            return Ok(0);
+        };
+        let ids = target.update(filter, update, limit)?;
         if !ids.is_empty() {
             // which documents a limit picks is not repeatable, so a replay gets the ids
             let filter = if limit.is_some() { ids_filter(&ids) } else { filter.clone() };
@@ -143,8 +182,10 @@ impl Database {
         Ok(ids.len())
     }
 
-    pub fn delete(&mut self, collection: &str, id: &ObjectId) -> Result<bool, String> {
-        if self.collection(collection).delete(id).is_none() {
+    pub fn delete(&mut self, collection: &str, id: &ObjectId) -> Result<bool, Error> {
+        self.writable()?;
+        let removed = self.collections.get_mut(collection).and_then(|c| c.delete(id));
+        if removed.is_none() {
             return Ok(false);
         }
         self.log(Entry::Delete { collection: collection.to_string(), id: *id })?;
@@ -157,8 +198,13 @@ impl Database {
         collection: &str,
         filter: &Document,
         limit: Option<usize>
-    ) -> Result<usize, String> {
-        let ids = self.collection(collection).delete_many(filter, limit)?;
+    ) -> Result<usize, Error> {
+        self.writable()?;
+        let Some(target) = self.collections.get_mut(collection) else {
+            validate(filter)?;
+            return Ok(0);
+        };
+        let ids = target.delete_many(filter, limit)?;
         let count = ids.len();
         if count > 0 {
             self.log(Entry::DeleteMany { collection: collection.to_string(), ids })?;
@@ -166,16 +212,17 @@ impl Database {
         Ok(count)
     }
 
-    pub fn count(&self, collection: &str, filter: &Document) -> Result<usize, String> {
+    pub fn count(&self, collection: &str, filter: &Document) -> Result<usize, Error> {
         match self.collections.get(collection) {
             Some(c) => c.count(filter),
-            None => Ok(0),
+            None => validate(filter).map(|_| 0),
         }
     }
 
-    pub fn create_index(&mut self, collection: &str, field: &str) -> Result<bool, String> {
-        if field.split('.').any(|part| part.is_empty() || part.starts_with('$')) {
-            return Err(String::from("bad index field"));
+    pub fn create_index(&mut self, collection: &str, field: &str) -> Result<bool, Error> {
+        self.writable()?;
+        if field.split('.').any(bad_field_name) {
+            return Err(Error::invalid("bad index field"));
         }
         if !self.collection(collection).create_index(field) {
             return Ok(false);
@@ -196,10 +243,10 @@ impl Database {
         collection: &str,
         filter: &Document,
         options: &FindOptions
-    ) -> Result<Vec<&Document>, String> {
+    ) -> Result<Vec<&Document>, Error> {
         match self.collections.get(collection) {
             Some(c) => c.find(filter, options),
-            None => Ok(Vec::new()),
+            None => validate(filter).map(|_| Vec::new()),
         }
     }
 }
@@ -355,7 +402,8 @@ mod tests {
         fs::write(&path, "this is not json\n").unwrap();
 
         let err = Database::open(&path, SyncPolicy::Always).err().unwrap();
-        assert!(err.contains("line 1"), "{}", err);
+        assert!(matches!(&err, Error::Storage(_)));
+        assert!(err.message().contains("line 1"), "{}", err);
 
         fs::remove_file(&path).unwrap();
     }
@@ -808,10 +856,14 @@ mod tests {
             db.insert("users", doc).unwrap();
             db.create_index("users", "tags").unwrap();
 
-            let push = Document::from_pairs(vec![(
-                "$set",
-                Value::Document(Document::from_pairs(vec![("tags.1", Value::String(String::from("blue")))])),
-            )]);
+            let push = Document::from_pairs(
+                vec![(
+                    "$set",
+                    Value::Document(
+                        Document::from_pairs(vec![("tags.1", Value::String(String::from("blue")))])
+                    ),
+                )]
+            );
             assert_eq!(db.update("users", &Document::new(), &push, None).unwrap(), 1);
         }
 
@@ -820,6 +872,248 @@ mod tests {
         let blue = Document::from_pairs(vec![("tags", Value::String(String::from("blue")))]);
         assert_eq!(db.find("users", &blue, &FindOptions::default()).unwrap().len(), 1);
 
+        fs::remove_file(&path).unwrap();
+    }
+
+    fn set(path: &str, value: Value) -> Document {
+        Document::from_pairs(
+            vec![("$set", Value::Document(Document::from_pairs(vec![(path, value)])))]
+        )
+    }
+
+    #[test]
+    fn a_document_as_deep_as_is_allowed_survives_compaction_and_reopening() {
+        let path = temp_log("deepest");
+        let deepest = vec!["a"; crate::document::json::MAX_DOC_DEPTH].join(".");
+        let too_deep = vec!["a"; crate::document::json::MAX_DOC_DEPTH + 1].join(".");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.insert("c", Document::new()).unwrap();
+
+            let error = db
+                .update("c", &Document::new(), &set(&too_deep, Value::Int(1)), None)
+                .unwrap_err();
+            assert!(matches!(error, Error::Limit(_)));
+            assert_eq!(
+                db.update("c", &Document::new(), &set(&deepest, Value::Int(1)), None).unwrap(),
+                1
+            );
+            // the log has to be able to hold it as an insert
+            db.compact().unwrap();
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        let filter = Document::from_pairs(vec![(deepest.as_str(), Value::Int(1))]);
+        assert_eq!(db.find("c", &filter, &FindOptions::default()).unwrap().len(), 1);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_path_of_any_length_is_an_error_not_a_crash() {
+        let mut db = Database::new();
+        db.insert("c", Document::new()).unwrap();
+        for parts in [101, 5_000, 300_000] {
+            let long = vec!["a"; parts].join(".");
+            assert!(db.update("c", &Document::new(), &set(&long, Value::Int(1)), None).is_err());
+        }
+        assert_eq!(count(&db, "c"), 1);
+    }
+
+    #[test]
+    fn an_update_on_a_collection_that_is_not_there_makes_nothing_and_still_checks() {
+        let mut db = Database::new();
+        let ok = Document::new();
+        assert_eq!(db.update("ghost", &ok, &set("a", Value::Int(1)), None).unwrap(), 0);
+        assert_eq!(db.delete_many("ghost", &ok, None).unwrap(), 0);
+        assert!(!db.delete("ghost", &ObjectId::new()).unwrap());
+        assert_eq!(db.count("ghost", &ok).unwrap(), 0);
+        assert!(db.find("ghost", &ok, &FindOptions::default()).unwrap().is_empty());
+        assert!(db.collections.is_empty());
+
+        // a bad request is a bad request whether or not anything is there to run it on
+        let bad_filter = Document::from_pairs(vec![("$nope", Value::Int(1))]);
+        let bad_update = Document::from_pairs(vec![("$nope", Value::Document(Document::new()))]);
+        assert!(db.update("ghost", &bad_filter, &set("a", Value::Int(1)), None).is_err());
+        assert!(db.update("ghost", &ok, &bad_update, None).is_err());
+        assert!(db.update("ghost", &ok, &set("_id", Value::Int(1)), None).is_err());
+        assert!(db.delete_many("ghost", &bad_filter, None).is_err());
+        assert!(db.count("ghost", &bad_filter).is_err());
+        assert!(db.find("ghost", &bad_filter, &FindOptions::default()).is_err());
+        assert!(db.collections.is_empty());
+
+        // and on one that is there, with nothing that matches
+        db.insert("real", Document::new()).unwrap();
+        let none = Document::from_pairs(vec![("a", Value::Int(99))]);
+        assert!(db.update("real", &none, &bad_update, None).is_err());
+        assert!(db.update("real", &none, &set("_id", Value::Int(1)), None).is_err());
+        assert_eq!(db.update("real", &none, &set("a", Value::Int(1)), None).unwrap(), 0);
+    }
+
+    #[test]
+    fn updates_with_several_operators_replay_to_the_same_documents() {
+        let path = temp_log("many_operators");
+
+        let both = Document::from_pairs(
+            vec![
+                (
+                    "$set",
+                    Value::Document(
+                        Document::from_pairs(
+                            vec![("a", Value::Int(10)), ("s.t", Value::String(String::from("x")))]
+                        )
+                    ),
+                ),
+                (
+                    "$inc",
+                    Value::Document(
+                        Document::from_pairs(vec![("b", Value::Int(1)), ("c.d", Value::Int(5))])
+                    ),
+                )
+            ]
+        );
+
+        for round in 0..30 {
+            let before = {
+                let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+                db.insert("c", Document::new()).unwrap();
+                db.update("c", &Document::new(), &both, None).unwrap();
+                db.update("c", &Document::new(), &both, None).unwrap();
+                ages_json(&db)
+            };
+            let after = ages_json(&Database::open(&path, SyncPolicy::Always).unwrap());
+            assert_eq!(before, after, "round {}", round);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    // the whole collection as sorted JSON, without the generated ids
+    fn ages_json(db: &Database) -> Vec<String> {
+        let mut all: Vec<String> = db
+            .find("c", &Document::new(), &FindOptions::default())
+            .unwrap()
+            .iter()
+            .map(|doc| {
+                let mut doc = (*doc).clone();
+                doc.fields.remove("_id");
+                crate::document::json::to_json(&Value::Document(doc))
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn overlapping_targets_are_refused_by_the_database_too() {
+        let mut db = Database::new();
+        db.insert("c", Document::new()).unwrap();
+        let clash = Document::from_pairs(
+            vec![
+                ("$set", Value::Document(Document::from_pairs(vec![("a", Value::Int(5))]))),
+                ("$inc", Value::Document(Document::from_pairs(vec![("a.b", Value::Int(1))])))
+            ]
+        );
+        for _ in 0..20 {
+            assert!(db.update("c", &Document::new(), &clash, None).is_err());
+        }
+        assert_eq!(ages_json(&db), vec![String::from("{}")]);
+    }
+
+    #[test]
+    fn after_a_write_to_the_log_fails_no_more_changes_are_taken() {
+        let path = temp_log("fail_stop");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.insert("users", person(1)).unwrap();
+
+            db.log.as_mut().unwrap().fail_next_write_after(9);
+            let error = db.insert("users", person(2)).unwrap_err();
+            assert!(matches!(error, Error::Storage(_)));
+            // that one is in memory, and not in the log
+            assert_eq!(count(&db, "users"), 2);
+
+            // from here on nothing is applied, whichever way it is asked
+            let before = count(&db, "users");
+            let any = Document::new();
+            for result in [
+                db.insert("users", person(3)).map(|_| ()),
+                db.update("users", &any, &add_to_age(1), None).map(|_| ()),
+                db.delete_many("users", &any, None).map(|_| ()),
+                db.create_index("users", "age").map(|_| ()),
+                db.delete("users", &ObjectId::new()).map(|_| ()),
+                db.compact(),
+            ] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::Storage(_)));
+                assert!(error.message().contains("restart"), "{}", error);
+            }
+            assert_eq!(count(&db, "users"), before);
+            assert_eq!(ages(&db), vec![1, 2]);
+            // reading goes on
+            assert_eq!(db.find("users", &age_over(1), &FindOptions::default()).unwrap().len(), 1);
+        }
+
+        // and what a restart reads is what was really written
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(ages(&db), vec![1]);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_compaction_that_fails_waits_before_it_tries_again() {
+        let path = temp_log("compact_backoff");
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        let _ = fs::remove_dir_all(&tmp);
+        // a directory where the new log is to be written, so every try fails
+        fs::create_dir(&tmp).unwrap();
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.compact_min = 6;
+            db.insert("users", person(1)).unwrap();
+            assert_eq!(db.compact_retry_at, 0);
+
+            churn(&mut db, 8);
+            let first = db.compact_retry_at;
+            assert!(first >= 6, "no try was made");
+
+            // these writes are short of where the next try is, and would each have tried again
+            churn(&mut db, 2);
+            assert_eq!(db.compact_retry_at, first);
+            // and past it there is one more try, which fails and moves the next one on
+            churn(&mut db, 4);
+            assert!(db.compact_retry_at > first);
+            assert_eq!(ages(&db), vec![15]);
+        }
+
+        fs::remove_dir_all(&tmp).unwrap();
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(ages(&db), vec![15]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_applied_is_named_when_the_log_is_opened() {
+        let path = temp_log("bad_entry");
+        let id = ObjectId::new();
+        let taken = || Entry::Insert {
+            collection: String::from("c"),
+            doc: Document::from_pairs(vec![("_id", Value::ObjectId(id))]),
+        };
+
+        {
+            let (mut log, _) = Log::open(&path, SyncPolicy::Always).unwrap();
+            log.append(&taken()).unwrap();
+            log.append(&taken()).unwrap();
+        }
+
+        let error = Database::open(&path, SyncPolicy::Always).err().unwrap();
+        assert!(matches!(error, Error::Storage(_)));
+        assert!(error.message().contains("entry 2"), "{}", error);
+        assert!(error.message().contains("duplicate"), "{}", error);
         fs::remove_file(&path).unwrap();
     }
 }

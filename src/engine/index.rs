@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 use std::collections::{ BTreeMap, HashMap, HashSet };
 use std::ops::Bound;
 
+use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
@@ -83,8 +84,8 @@ fn by_id<'a>(ids: impl Iterator<Item = &'a ObjectId>) -> Vec<ObjectId> {
 // false when `visit` has had enough
 fn emit(
     ids: Vec<ObjectId>,
-    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, String>
-) -> Result<bool, String> {
+    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
+) -> Result<bool, Error> {
     for id in &ids {
         if !visit(id)? {
             return Ok(false);
@@ -135,7 +136,6 @@ impl Postings {
         Some(self.entries.get(&key).map_or_else(Vec::new, |ids| ids.iter().copied().collect()))
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.numbers.is_empty() && self.strings.is_empty()
     }
@@ -250,13 +250,13 @@ impl Index {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.whole.is_empty()
-            && self.elements.is_empty()
-            && self.missing.is_empty()
-            && self.nans.is_empty()
-            && self.documents.is_empty()
-            && self.arrays.is_empty()
-            && self.object_ids.is_empty()
+        self.whole.is_empty() &&
+            self.elements.is_empty() &&
+            self.missing.is_empty() &&
+            self.nans.is_empty() &&
+            self.documents.is_empty() &&
+            self.arrays.is_empty() &&
+            self.object_ids.is_empty()
     }
 
     // Hands the ids of every document to `visit` in the order a sort on this
@@ -266,8 +266,8 @@ impl Index {
         &self,
         docs: &HashMap<ObjectId, Document>,
         descending: bool,
-        visit: &mut dyn FnMut(&ObjectId) -> Result<bool, String>
-    ) -> Result<(), String> {
+        visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
+    ) -> Result<(), Error> {
         const GROUPS: [Group; 8] = [
             Group::Null,
             Group::Nan,
@@ -358,7 +358,9 @@ impl Index {
         descending: bool
     ) -> Vec<ObjectId> {
         let value = |id: &ObjectId| {
-            docs.get(id).and_then(|doc| doc.get_path(&self.field)).unwrap_or(&Value::Null)
+            docs.get(id)
+                .and_then(|doc| doc.get_path(&self.field))
+                .unwrap_or(&Value::Null)
         };
         let mut ids: Vec<ObjectId> = ids.iter().copied().collect();
         ids.sort_by(|a, b| {
@@ -407,33 +409,41 @@ impl Index {
                     return Some(Vec::new());
                 }
                 let (lo, hi) = (lower.and_then(number_order), upper.and_then(number_order));
-                let (element_lo, element_hi) = one_bound(lower.is_some(), lo, hi);
+                let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
+                // With no array anywhere on the path a document has one value, and it has to
+                // meet both bounds. Otherwise one document can have two (a number at a
+                // position, and the ones reached through the array), one for each bound.
+                let (whole_lo, whole_hi) = if self.elements.is_empty() {
+                    (lo, hi)
+                } else {
+                    (one_lo, one_hi)
+                };
                 Some(
                     merge(
-                        collect(&self.whole.numbers, lo, hi),
-                        collect(&self.elements.numbers, element_lo, element_hi)
+                        collect(&self.whole.numbers, whole_lo, whole_hi),
+                        collect(&self.elements.numbers, one_lo, one_hi)
                     )
                 )
             }
             Value::String(_) => {
                 let (lo, hi) = (text(lower), text(upper));
-                if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
-                    return Some(Vec::new());
-                }
-                let from = lo.map_or(Bound::Unbounded, Bound::Included);
-                let to = hi.map_or(Bound::Unbounded, Bound::Included);
-                let (element_lo, element_hi) = one_bound(lower.is_some(), lo, hi);
-                let element_from = element_lo.map_or(Bound::Unbounded, Bound::Included);
-                let element_to = element_hi.map_or(Bound::Unbounded, Bound::Included);
+                let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
+                let (whole_lo, whole_hi) = if self.elements.is_empty() {
+                    (lo, hi)
+                } else {
+                    (one_lo, one_hi)
+                };
                 Some(
                     merge(
-                        ids_in(self.whole.strings.range::<str, _>((from, to))),
-                        ids_in(self.elements.strings.range::<str, _>((element_from, element_to)))
+                        strings_in(&self.whole.strings, whole_lo, whole_hi),
+                        strings_in(&self.elements.strings, one_lo, one_hi)
                     )
                 )
             }
-            // nothing is above or below these
-            _ => Some(Vec::new()),
+            // booleans, ids, null, documents and arrays have no sorted map here, so a
+            // range over them can't be answered, and "nothing" would be wrong: $gte
+            // true finds true
+            _ => None,
         }
     }
 }
@@ -473,6 +483,20 @@ fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(
             map.remove(key);
         }
     }
+}
+
+// empty when the bounds can't both be met, not a panic: BTreeMap::range refuses them
+fn strings_in(
+    map: &BTreeMap<String, HashSet<ObjectId>>,
+    lo: Option<&str>,
+    hi: Option<&str>
+) -> Vec<ObjectId> {
+    if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
+        return Vec::new();
+    }
+    let from = lo.map_or(Bound::Unbounded, Bound::Included);
+    let to = hi.map_or(Bound::Unbounded, Bound::Included);
+    ids_in(map.range::<str, _>((from, to)))
 }
 
 fn collect(
@@ -594,8 +618,18 @@ mod tests {
         let index = numbers_index();
         assert_eq!(range_of(&index, vec![("$gt", Value::Int(4)), ("$lt", Value::Int(2))]), 0);
         assert_eq!(range_of(&index, vec![("$gt", Value::Float(f64::NAN))]), 0);
-        assert_eq!(range_of(&index, vec![("$gt", Value::Bool(false))]), 0);
-        assert_eq!(range_of(&index, vec![("$gt", Value::Null)]), 0);
+        // no sorted map for these, so the index can't answer and the caller has to scan:
+        // "nothing" would be wrong, since {"$gte": true} finds true
+        for bound in [
+            Value::Bool(false),
+            Value::Null,
+            Value::ObjectId(ObjectId::new()),
+            Value::Array(vec![]),
+            Value::Document(Document::new()),
+        ] {
+            assert!(index.range(&Document::from_pairs(vec![("$gt", bound.clone())])).is_none());
+            assert!(index.range(&Document::from_pairs(vec![("$gte", bound)])).is_none());
+        }
 
         let (a, b) = (Value::String(String::from("a")), Value::String(String::from("b")));
         assert_eq!(range_of(&index, vec![("$gt", b), ("$lt", a)]), 0);
@@ -649,7 +683,7 @@ mod tests {
             Some(Value::Bool(false)),
             Some(Value::Array(vec![Value::Int(1)])),
             Some(Value::Document(Document::new())),
-            Some(Value::ObjectId(ObjectId::new())),
+            Some(Value::ObjectId(ObjectId::new()))
         ]
     }
 
@@ -673,10 +707,16 @@ mod tests {
 
         for descending in [false, true] {
             let mut seen = Vec::new();
-            index.in_order(&docs, descending, &mut |id| {
-                seen.push(*id);
-                Ok(true)
-            }).unwrap();
+            index
+                .in_order(
+                    &docs,
+                    descending,
+                    &mut (|id| {
+                        seen.push(*id);
+                        Ok(true)
+                    })
+                )
+                .unwrap();
 
             let mut sorted = seen.clone();
             sorted.sort();
@@ -702,27 +742,46 @@ mod tests {
         }
 
         let mut count = 0;
-        index.in_order(&docs, false, &mut |_| {
-            count += 1;
-            Ok(count < 3)
-        }).unwrap();
+        index
+            .in_order(
+                &docs,
+                false,
+                &mut (|_| {
+                    count += 1;
+                    Ok(count < 3)
+                })
+            )
+            .unwrap();
         assert_eq!(count, 3);
 
-        let result = index.in_order(&docs, false, &mut |_| Err(String::from("stop")));
-        assert_eq!(result, Err(String::from("stop")));
+        let result = index.in_order(&docs, false, &mut (|_| Err(Error::invalid("stop"))));
+        assert_eq!(result, Err(Error::invalid("stop")));
     }
 
     #[test]
     fn unorder_undoes_order() {
-        for n in [0.0, 1.0, -1.0, 1e300, -1e300, 0.5, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE] {
+        for n in [
+            0.0,
+            1.0,
+            -1.0,
+            1e300,
+            -1e300,
+            0.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+        ] {
             assert_eq!(unorder(order(n)), n);
         }
     }
 
     #[test]
     fn elements_are_found_through_the_array_and_leave_with_the_document() {
-        let item = |price: i64| Value::Document(Document::from_pairs(vec![("price", Value::Int(price))]));
-        let a = Document::from_pairs(vec![("items", Value::Array(vec![item(5), item(7), item(5)]))]);
+        let item = |price: i64|
+            Value::Document(Document::from_pairs(vec![("price", Value::Int(price))]));
+        let a = Document::from_pairs(
+            vec![("items", Value::Array(vec![item(5), item(7), item(5)]))]
+        );
         let b = Document::from_pairs(vec![("items", Value::Array(vec![item(7)]))]);
         let (ida, idb) = (ObjectId::new(), ObjectId::new());
 
@@ -762,23 +821,33 @@ mod tests {
         docs.insert(id, list(vec![1, 2, 3]));
         docs.insert(scalar, doc(Value::Int(2)));
         let mut seen = Vec::new();
-        index.in_order(&docs, false, &mut |i| {
-            seen.push(*i);
-            Ok(true)
-        }).unwrap();
+        index
+            .in_order(
+                &docs,
+                false,
+                &mut (|i| {
+                    seen.push(*i);
+                    Ok(true)
+                })
+            )
+            .unwrap();
         assert!(seen == vec![scalar, id]);
     }
 
     #[test]
     fn a_document_found_two_ways_is_found_once() {
         // a number at a position, also reached by the documents in the array
-        let a = Document::from_pairs(vec![(
-            "list",
-            Value::Array(vec![
-                Value::Document(Document::from_pairs(vec![("0", Value::Int(5))])),
-                Value::Int(5),
-            ]),
-        )]);
+        let a = Document::from_pairs(
+            vec![(
+                "list",
+                Value::Array(
+                    vec![
+                        Value::Document(Document::from_pairs(vec![("0", Value::Int(5))])),
+                        Value::Int(5)
+                    ]
+                ),
+            )]
+        );
         let id = ObjectId::new();
         let mut index = Index::new("list.0");
         index.add(id, &a);

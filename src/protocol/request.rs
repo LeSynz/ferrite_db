@@ -1,3 +1,4 @@
+use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::json::{ from_json, to_json };
 use crate::document::object_id::ObjectId;
@@ -49,9 +50,9 @@ pub enum Request {
 }
 
 impl Request {
-    pub fn parse(line: &str) -> Result<Request, String> {
+    pub fn parse(line: &str) -> Result<Request, Error> {
         let Value::Document(msg) = from_json(line)? else {
-            return Err(String::from("request must be a document"));
+            return Err(Error::bad_request("request must be a document"));
         };
 
         let cmd = msg.text_field("cmd")?;
@@ -92,13 +93,14 @@ impl Request {
                             filter: msg.doc_field("filter")?,
                             limit: whole_number(&msg, "limit", 1)?,
                         }),
-                    (true, true) => Err(String::from("delete takes an id or a filter, not both")),
-                    (false, false) => Err(String::from("delete needs an id or a filter")),
+                    (true, true) =>
+                        Err(Error::bad_request("delete takes an id or a filter, not both")),
+                    (false, false) => Err(Error::bad_request("delete needs an id or a filter")),
                 }
             }
             "createIndex" =>
                 Ok(Request::CreateIndex { collection, field: msg.text_field("field")? }),
-            cmd => Err(format!("unknown command {}", cmd)),
+            cmd => Err(Error::bad_request(format!("unknown command {}", cmd))),
         }
     }
 
@@ -107,7 +109,7 @@ impl Request {
     }
 }
 
-fn optional_filter(msg: &Document) -> Result<Document, String> {
+fn optional_filter(msg: &Document) -> Result<Document, Error> {
     match msg.fields.get("filter") {
         Some(_) => msg.doc_field("filter"),
         None => Ok(Document::new()),
@@ -116,12 +118,12 @@ fn optional_filter(msg: &Document) -> Result<Document, String> {
 
 // {"sort": {"age": -1}}, or [["age", -1], ["name", 1]] for more than one field,
 // since the fields of a document have no order
-fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, String> {
+fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, Error> {
     let direction = |value: &Value| {
         match value {
             Value::Int(1) => Ok(Direction::Ascending),
             Value::Int(-1) => Ok(Direction::Descending),
-            _ => Err(String::from("a sort direction is 1 or -1")),
+            _ => Err(Error::bad_request("a sort direction is 1 or -1")),
         }
     };
 
@@ -135,7 +137,7 @@ fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, String> {
         }
         Some(Value::Document(_)) => {
             Err(
-                String::from(
+                Error::bad_request(
                     "sorting on several fields takes a list, [[\"age\", 1], [\"name\", -1]]"
                 )
             )
@@ -149,23 +151,27 @@ fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, String> {
                             match pair.as_slice() {
                                 [Value::String(name), value] =>
                                     Ok((name.clone(), direction(value)?)),
-                                _ => Err(String::from("each sort entry is [field, direction]")),
+                                _ =>
+                                    Err(
+                                        Error::bad_request("each sort entry is [field, direction]")
+                                    ),
                             }
-                        _ => Err(String::from("each sort entry is [field, direction]")),
+                        _ => Err(Error::bad_request("each sort entry is [field, direction]")),
                     }
                 })
                 .collect()
         }
-        Some(_) => Err(String::from("sort must be a document or a list")),
+        Some(_) => Err(Error::bad_request("sort must be a document or a list")),
     }
 }
 
 // None if the field is not there, an error if it is there and not a whole number of at least `min`
-fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, String> {
+fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, Error> {
     match msg.fields.get(name) {
         None => Ok(None),
         Some(Value::Int(n)) if *n >= min => Ok(Some(*n as usize)),
-        Some(_) => Err(format!("{} must be a whole number of at least {}", name, min)),
+        Some(_) =>
+            Err(Error::bad_request(format!("{} must be a whole number of at least {}", name, min))),
     }
 }
 
@@ -178,13 +184,13 @@ pub fn read(db: &Database, request: &Request) -> String {
                         .into_iter()
                         .map(|doc| Value::Document(doc.clone()))
                         .collect();
-                    ok("docs", Value::Array(docs))
+                    limited(ok("docs", Value::Array(docs)))
                 }
                 Err(e) => error(&e),
             }
         Request::Get { collection, id } =>
             match db.get(collection, id) {
-                Some(doc) => ok("doc", Value::Document(doc.clone())),
+                Some(doc) => limited(ok("doc", Value::Document(doc.clone()))),
                 None => ok("doc", Value::Null),
             }
         Request::Count { collection, filter } =>
@@ -192,8 +198,20 @@ pub fn read(db: &Database, request: &Request) -> String {
                 Ok(count) => ok("count", Value::Int(count as i64)),
                 Err(e) => error(&e),
             }
-        _ => error("not a read request"),
+        _ => error(&Error::bad_request("not a read request")),
     }
+}
+
+// no one reply is bigger than this, which a few big documents can come to
+const MAX_REPLY: usize = 64 << 20;
+
+fn limited(reply: String) -> String {
+    if reply.len() > MAX_REPLY {
+        return error(
+            &Error::limit("the reply would be too large, ask for fewer documents with limit")
+        );
+    }
+    reply
 }
 
 pub fn write(db: &mut Database, request: Request) -> String {
@@ -220,7 +238,7 @@ pub fn write(db: &mut Database, request: Request) -> String {
             db.create_index(&collection, &field).map(|created| ("created", Value::Bool(created)))
         }
         Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
-        _ => Err(String::from("not a write request")),
+        _ => Err(Error::bad_request("not a write request")),
     };
 
     match result {
@@ -238,9 +256,13 @@ pub fn authenticated() -> String {
     ok("authenticated", Value::Bool(true))
 }
 
-pub fn error(message: &str) -> String {
+pub fn error(error: &Error) -> String {
     let reply = Document::from_pairs(
-        vec![("ok", Value::Bool(false)), ("error", Value::String(message.to_string()))]
+        vec![
+            ("ok", Value::Bool(false)),
+            ("code", Value::String(error.code().to_string())),
+            ("error", Value::String(error.message().to_string()))
+        ]
     );
     to_json(&Value::Document(reply))
 }
@@ -668,8 +690,14 @@ mod tests {
     #[test]
     fn arrays_work_end_to_end() {
         let mut db = Database::new();
-        inserted_id(&mut db, r#"{"name":"a","tags":["red","blue"],"scores":[1,9],"items":[{"p":5,"q":1},{"p":20,"q":3}]}"#);
-        inserted_id(&mut db, r#"{"name":"b","tags":["green"],"scores":[5],"items":[{"p":7,"q":9}]}"#);
+        inserted_id(
+            &mut db,
+            r#"{"name":"a","tags":["red","blue"],"scores":[1,9],"items":[{"p":5,"q":1},{"p":20,"q":3}]}"#
+        );
+        inserted_id(
+            &mut db,
+            r#"{"name":"b","tags":["green"],"scores":[5],"items":[{"p":7,"q":9}]}"#
+        );
         inserted_id(&mut db, r#"{"name":"c","tags":"red"}"#);
 
         let count = |db: &mut Database, filter: &str| {
@@ -692,12 +720,14 @@ mod tests {
         checks(&mut db);
 
         for field in ["tags", "scores", "items.p"] {
-            let line = format!(r#"{{"cmd":"createIndex","collection":"users","field":"{}"}}"#, field);
+            let line =
+                format!(r#"{{"cmd":"createIndex","collection":"users","field":"{}"}}"#, field);
             assert!(succeeded(&run(&mut db, &line)));
         }
         checks(&mut db);
 
-        let update = r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.1":"purple","items.0.p":6},"$inc":{"scores.2":2}}}"#;
+        let update =
+            r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.1":"purple","items.0.p":6},"$inc":{"scores.2":2}}}"#;
         // $inc past the end adds the element
         assert_eq!(number(&run(&mut db, update), "count"), 1);
         assert_eq!(count(&mut db, r#"{"tags":"blue"}"#), 0);
@@ -705,7 +735,8 @@ mod tests {
         assert_eq!(count(&mut db, r#"{"items.p":{"$lt":7,"$gt":5}}"#), 1);
         assert_eq!(count(&mut db, r#"{"scores":{"$size":3}}"#), 1);
 
-        let too_far = r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.9":"x"}}}"#;
+        let too_far =
+            r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.9":"x"}}}"#;
         assert!(!succeeded(&run(&mut db, too_far)));
         assert_eq!(count(&mut db, r#"{"tags":"x"}"#), 0);
     }
@@ -724,5 +755,92 @@ mod tests {
             let line = format!(r#"{{"cmd":"find","collection":"users","filter":{}}}"#, filter);
             assert!(!succeeded(&run(&mut db, &line)), "{}", filter);
         }
+    }
+
+    fn code_of(db: &mut Database, line: &str) -> String {
+        let reply = run(db, line);
+        assert!(!succeeded(&reply), "{} should have failed", line);
+        let Some(Value::String(code)) = reply.fields.get("code") else {
+            panic!("no code in the reply to {}", line)
+        };
+        assert!(
+            matches!(reply.fields.get("error"), Some(Value::String(m)) if !m.is_empty()),
+            "{}",
+            line
+        );
+        code.clone()
+    }
+
+    #[test]
+    fn every_error_reply_has_a_code_that_says_whose_mistake_it_is() {
+        let mut db = Database::new();
+        let id = inserted_id(&mut db, r#"{"name":"a","n":5}"#);
+        let taken = format!(r#"{{"cmd":"insert","collection":"users","doc":{{"_id":{}}}}}"#, id);
+        let deep = format!(
+            r#"{{"cmd":"insert","collection":"users","doc":{{"a":{}}}}}"#,
+            "[".repeat(300)
+        );
+
+        let cases: Vec<(&str, String)> = vec![
+            // the request itself is wrong
+            ("bad_request", String::from("not json")),
+            ("bad_request", String::from("[]")),
+            ("bad_request", String::from(r#"{"collection":"users"}"#)),
+            ("bad_request", String::from(r#"{"cmd":"explode","collection":"users"}"#)),
+            ("bad_request", String::from(r#"{"cmd":"insert","collection":"users"}"#)),
+            ("bad_request", String::from(r#"{"cmd":"find","collection":"users","limit":0}"#)),
+            ("bad_request", String::from(r#"{"cmd":"find","collection":"users","sort":{"a":2}}"#)),
+            ("bad_request", String::from(r#"{"cmd":"delete","collection":"users"}"#)),
+            ("bad_request", String::from(r#"{"cmd":"get","collection":"users","id":"nope"}"#)),
+            // it is well formed but can't be done
+            (
+                "invalid",
+                String::from(r#"{"cmd":"find","collection":"users","filter":{"$nope":1}}"#),
+            ),
+            (
+                "invalid",
+                String::from(r#"{"cmd":"find","collection":"users","filter":{"n":{"$in":1}}}"#),
+            ),
+            ("invalid", String::from(r#"{"cmd":"insert","collection":"users","doc":{"a.b":1}}"#)),
+            ("invalid", String::from(r#"{"cmd":"insert","collection":"users","doc":{"_id":5}}"#)),
+            (
+                "invalid",
+                String::from(
+                    r#"{"cmd":"update","collection":"users","filter":{},"update":{"$inc":{"name":1}}}"#
+                ),
+            ),
+            (
+                "invalid",
+                String::from(
+                    r#"{"cmd":"update","collection":"users","filter":{},"update":{"$set":{"_id":1}}}"#
+                ),
+            ),
+            (
+                "invalid",
+                String::from(
+                    r#"{"cmd":"update","collection":"users","filter":{},"update":{"$nope":{"a":1}}}"#
+                ),
+            ),
+            ("invalid", String::from(r#"{"cmd":"createIndex","collection":"users","field":"$x"}"#)),
+            ("invalid", String::from(r#"{"cmd":"compact"}"#)),
+            // taken
+            ("duplicate", taken),
+            // too much
+            ("limit", deep)
+        ];
+        for (code, line) in cases {
+            assert_eq!(code_of(&mut db, &line), code, "{}", line);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_would_be_too_big_is_an_error_instead() {
+        let big = "x".repeat(MAX_REPLY + 1);
+        let reply = limited(big);
+        assert!(reply.len() < 200, "{}", reply.len());
+        assert!(reply.contains(r#""code":"limit""#), "{}", reply);
+
+        let fits = "x".repeat(MAX_REPLY);
+        assert_eq!(limited(fits.clone()).len(), fits.len());
     }
 }

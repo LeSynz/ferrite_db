@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use super::object_id::ObjectId;
 use super::value::Value;
 
+use crate::error::Error;
+use super::json::MAX_DOC_DEPTH;
+
 #[derive(Clone, PartialEq)]
 pub struct Document {
     pub fields: HashMap<String, Value>,
@@ -58,11 +61,18 @@ impl Document {
 
         for part in parts {
             match current {
-                Value::Document(doc) => match doc.fields.get(part) {
-                    Some(next) => current = next,
-                    None => return f(&[]),
-                },
-                _ => return f(&self.resolve(path)),
+                Value::Document(doc) =>
+                    match doc.fields.get(part) {
+                        Some(next) => {
+                            current = next;
+                        }
+                        None => {
+                            return f(&[]);
+                        }
+                    }
+                _ => {
+                    return f(&self.resolve(path));
+                }
             }
         }
         f(&[current])
@@ -71,47 +81,57 @@ impl Document {
     // Makes the documents on the way if they are not there. Fails if one of
     // them is something else, a number for instance. A number goes to that
     // position in an array, or adds to its end.
-    pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), String> {
-        if path.split('.').any(|part| part.is_empty() || part.starts_with('$')) {
-            return Err(format!("{:?} is not a field name", path));
+    pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), Error> {
+        if path.split('.').any(bad_field_name) {
+            return Err(Error::invalid(format!("{:?} is not a field name", path)));
         }
 
+        // the value ends up inside as many arrays and documents as the path has parts,
+        // so this is also what keeps the recursion below small
         let parts: Vec<&str> = path.split('.').collect();
+        if parts.len() + value.depth() > MAX_DOC_DEPTH {
+            return Err(Error::limit(format!("{:?} would nest the document too deeply", path)));
+        }
         set_in_document(self, &parts, value, path)
     }
 
     // Field names can't be empty, hold a dot or start with a $, at any depth.
     // A dot would clash with paths, and a $ with operators.
-    pub fn check_names(&self) -> Result<(), String> {
+    pub fn check_names(&self) -> Result<(), Error> {
         for (name, value) in &self.fields {
             if name.is_empty() || name.contains('.') || name.starts_with('$') {
-                return Err(format!("{:?} is not allowed as a field name", name));
+                return Err(Error::invalid(format!("{:?} is not allowed as a field name", name)));
             }
             value.check_names()?;
         }
         Ok(())
     }
 
-    pub fn text_field(&self, name: &str) -> Result<String, String> {
+    pub fn text_field(&self, name: &str) -> Result<String, Error> {
         match self.fields.get(name) {
             Some(Value::String(text)) => Ok(text.clone()),
-            _ => Err(format!("missing text field {}", name)),
+            _ => Err(Error::bad_request(format!("missing text field {}", name))),
         }
     }
 
-    pub fn doc_field(&self, name: &str) -> Result<Document, String> {
+    pub fn doc_field(&self, name: &str) -> Result<Document, Error> {
         match self.fields.get(name) {
             Some(Value::Document(doc)) => Ok(doc.clone()),
-            _ => Err(format!("missing document field {}", name)),
+            _ => Err(Error::bad_request(format!("missing document field {}", name))),
         }
     }
 
-    pub fn id_field(&self, name: &str) -> Result<ObjectId, String> {
+    pub fn id_field(&self, name: &str) -> Result<ObjectId, Error> {
         match self.fields.get(name) {
             Some(Value::ObjectId(id)) => Ok(*id),
-            _ => Err(format!("missing id field {}", name)),
+            _ => Err(Error::bad_request(format!("missing id field {}", name))),
         }
     }
+}
+
+// a part of a path that can't be a field name: empty, or an operator
+pub fn bad_field_name(part: &str) -> bool {
+    part.is_empty() || part.starts_with('$')
 }
 
 // "0", "12", not "", "01" or "+1"
@@ -154,7 +174,7 @@ fn set_in_document(
     parts: &[&str],
     value: Value,
     path: &str
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let Some((first, rest)) = parts.split_first() else {
         return Ok(());
     };
@@ -163,11 +183,13 @@ fn set_in_document(
         return Ok(());
     }
 
-    let next = doc.fields.entry(first.to_string()).or_insert_with(|| Value::Document(Document::new()));
+    let next = doc.fields
+        .entry(first.to_string())
+        .or_insert_with(|| Value::Document(Document::new()));
     set_in_value(next, rest, value, path)
 }
 
-fn set_in_value(target: &mut Value, parts: &[&str], value: Value, path: &str) -> Result<(), String> {
+fn set_in_value(target: &mut Value, parts: &[&str], value: Value, path: &str) -> Result<(), Error> {
     match target {
         Value::Document(doc) => set_in_document(doc, parts, value, path),
         Value::Array(items) => {
@@ -175,10 +197,18 @@ fn set_in_value(target: &mut Value, parts: &[&str], value: Value, path: &str) ->
                 return Ok(());
             };
             let Some(index) = array_index(first) else {
-                return Err(format!("cannot set {}, {} is not a position in an array", path, first));
+                return Err(
+                    Error::invalid(
+                        format!("cannot set {}, {} is not a position in an array", path, first)
+                    )
+                );
             };
             if index > items.len() {
-                return Err(format!("cannot set {}, {} is past the end of the array", path, index));
+                return Err(
+                    Error::invalid(
+                        format!("cannot set {}, {} is past the end of the array", path, index)
+                    )
+                );
             }
 
             let appended = index == items.len();
@@ -195,7 +225,12 @@ fn set_in_value(target: &mut Value, parts: &[&str], value: Value, path: &str) ->
             }
             set_in_value(slot, rest, value, path)
         }
-        _ => Err(format!("cannot set {}, it goes through something that is not a document or an array", path)),
+        _ =>
+            Err(
+                Error::invalid(
+                    format!("cannot set {}, it goes through something that is not a document or an array", path)
+                )
+            ),
     }
 }
 
@@ -346,13 +381,17 @@ mod tests {
 
     fn with_arrays() -> Document {
         let item = |name: &str, price: i64| {
-            Value::Document(Document::from_pairs(vec![("name", s(name)), ("price", Value::Int(price))]))
+            Value::Document(
+                Document::from_pairs(vec![("name", s(name)), ("price", Value::Int(price))])
+            )
         };
-        Document::from_pairs(vec![
-            ("scores", Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)])),
-            ("items", Value::Array(vec![item("a", 5), item("b", 7), Value::Int(1)])),
-            ("grid", Value::Array(vec![Value::Array(vec![Value::Int(1), Value::Int(2)])])),
-        ])
+        Document::from_pairs(
+            vec![
+                ("scores", Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)])),
+                ("items", Value::Array(vec![item("a", 5), item("b", 7), Value::Int(1)])),
+                ("grid", Value::Array(vec![Value::Array(vec![Value::Int(1), Value::Int(2)])]))
+            ]
+        )
     }
 
     #[test]
@@ -376,9 +415,11 @@ mod tests {
             let mut found: Vec<i64> = doc
                 .resolve(path)
                 .iter()
-                .filter_map(|v| match v {
-                    Value::Int(n) => Some(*n),
-                    _ => None,
+                .filter_map(|v| {
+                    match v {
+                        Value::Int(n) => Some(*n),
+                        _ => None,
+                    }
                 })
                 .collect();
             found.sort();
@@ -443,11 +484,35 @@ mod tests {
 
     #[test]
     fn with_values_gives_what_resolve_gives() {
-        let docs = [with_arrays(), nested(), Document::new(), Document::from_pairs(vec![("a", Value::Null)])];
+        let docs = [
+            with_arrays(),
+            nested(),
+            Document::new(),
+            Document::from_pairs(vec![("a", Value::Null)]),
+        ];
         let paths = [
-            "", "name", "nope", "address", "address.city", "address.city.zip", "address.nope.deeper",
-            "name.first", "scores", "scores.0", "scores.1", "scores.9", "scores.x", "items.price",
-            "items.0.price", "items.1.name", "items.2.price", "grid.0.1", "tags", "tags.0", "a", "a.b",
+            "",
+            "name",
+            "nope",
+            "address",
+            "address.city",
+            "address.city.zip",
+            "address.nope.deeper",
+            "name.first",
+            "scores",
+            "scores.0",
+            "scores.1",
+            "scores.9",
+            "scores.x",
+            "items.price",
+            "items.0.price",
+            "items.1.name",
+            "items.2.price",
+            "grid.0.1",
+            "tags",
+            "tags.0",
+            "a",
+            "a.b",
         ];
         for doc in &docs {
             for path in paths {
@@ -460,5 +525,41 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn set_path_refuses_what_would_nest_too_deep_and_does_not_overflow_the_stack() {
+        let path = |parts: usize| vec!["a"; parts].join(".");
+        let nest = |n: usize| (0..n).fold(Value::Int(1), |inner, _| Value::Array(vec![inner]));
+
+        let mut doc = Document::new();
+        doc.set_path(&path(MAX_DOC_DEPTH), Value::Int(1)).unwrap();
+        assert_eq!(Value::Document(doc.clone()).depth(), MAX_DOC_DEPTH);
+
+        for parts in [MAX_DOC_DEPTH + 1, 150, 5_000, 200_000] {
+            let mut doc = Document::new();
+            let error = doc.set_path(&path(parts), Value::Int(1)).unwrap_err();
+            assert!(matches!(error, Error::Limit(_)), "{} parts", parts);
+            assert!(doc.fields.is_empty());
+        }
+
+        // the value counts too: 5 parts and a value 94 deep is 99, one more is not
+        let mut doc = Document::new();
+        doc.set_path(&path(5), nest(MAX_DOC_DEPTH - 5)).unwrap();
+        assert_eq!(Value::Document(doc).depth(), MAX_DOC_DEPTH);
+        let mut doc = Document::new();
+        assert!(doc.set_path(&path(5), nest(MAX_DOC_DEPTH - 4)).is_err());
+        assert!(doc.set_path("a", nest(MAX_DOC_DEPTH)).is_err());
+        assert!(doc.set_path("a", nest(MAX_DOC_DEPTH - 1)).is_ok());
+    }
+
+    #[test]
+    fn an_array_position_counts_as_a_level_as_well() {
+        let mut doc = Document::from_pairs(vec![("a", Value::Array(vec![]))]);
+        let deep = vec!["a"; MAX_DOC_DEPTH - 1].join(".");
+        // a.0.a.a.a ...: the array, then documents
+        assert!(doc.set_path(&format!("a.0.{}", deep), Value::Int(1)).is_err());
+        assert!(doc.set_path("a.0.b", Value::Int(1)).is_ok());
+        assert_eq!(Value::Document(doc).depth(), 3);
     }
 }

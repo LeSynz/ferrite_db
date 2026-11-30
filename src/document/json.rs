@@ -2,6 +2,8 @@ use super::document::Document;
 use super::object_id::ObjectId;
 use super::value::Value;
 
+use crate::error::Error;
+
 // NaN and infinity become null
 pub fn to_json(value: &Value) -> String {
     let mut out = String::new();
@@ -82,8 +84,18 @@ fn write_document(out: &mut String, doc: &Document) {
 // Deeper than this and the parser's recursion could overflow the stack.
 pub const MAX_DEPTH: usize = 100;
 
-pub fn from_json(text: &str) -> Result<Value, String> {
-    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0, depth: 0 };
+// Every value takes memory, a 16 MiB line of [1,1,1,...] is eight million of them and
+// grew to over a gigabyte once parsed, copied for the log and written out. So the
+// count is limited as well as the length.
+pub const MAX_VALUES: usize = 1_000_000;
+
+// A stored document sits inside a log entry ({"doc": ...}), so it can be one level less
+// than the parser allows. A document that is deeper than this could be written to the
+// log and then not be read back.
+pub const MAX_DOC_DEPTH: usize = MAX_DEPTH - 1;
+
+pub fn from_json(text: &str) -> Result<Value, Error> {
+    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0, depth: 0, values: 0 };
     let value = parser.value()?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
@@ -97,11 +109,12 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    values: usize,
 }
 
 impl Parser<'_> {
-    fn error(&self, message: &str) -> String {
-        format!("{} at byte {}", message, self.pos)
+    fn error(&self, message: &str) -> Error {
+        Error::bad_request(format!("{} at byte {}", message, self.pos))
     }
 
     fn peek(&self) -> Option<u8> {
@@ -114,7 +127,7 @@ impl Parser<'_> {
         }
     }
 
-    fn expect(&mut self, byte: u8) -> Result<(), String> {
+    fn expect(&mut self, byte: u8) -> Result<(), Error> {
         if self.peek() == Some(byte) {
             self.pos += 1;
             Ok(())
@@ -123,7 +136,7 @@ impl Parser<'_> {
         }
     }
 
-    fn literal(&mut self, word: &str, value: Value) -> Result<Value, String> {
+    fn literal(&mut self, word: &str, value: Value) -> Result<Value, Error> {
         if self.bytes[self.pos..].starts_with(word.as_bytes()) {
             self.pos += word.len();
             Ok(value)
@@ -132,7 +145,11 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self) -> Result<Value, String> {
+    fn value(&mut self) -> Result<Value, Error> {
+        self.values += 1;
+        if self.values > MAX_VALUES {
+            return Err(Error::limit(format!("more than {} values", MAX_VALUES)));
+        }
         self.skip_whitespace();
         match self.peek() {
             Some(b'n') => self.literal("null", Value::Null),
@@ -146,17 +163,17 @@ impl Parser<'_> {
         }
     }
 
-    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, Error>) -> Result<Value, Error> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(self.error("nested too deeply"));
+            return Err(Error::limit(format!("nested too deeply at byte {}", self.pos)));
         }
         let result = parse(self);
         self.depth -= 1;
         result
     }
 
-    fn array(&mut self) -> Result<Value, String> {
+    fn array(&mut self) -> Result<Value, Error> {
         self.pos += 1;
         let mut items = Vec::new();
 
@@ -184,7 +201,7 @@ impl Parser<'_> {
         }
     }
 
-    fn document(&mut self) -> Result<Value, String> {
+    fn document(&mut self) -> Result<Value, Error> {
         self.pos += 1;
         let mut doc = Document::new();
 
@@ -218,7 +235,7 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    fn string(&mut self) -> Result<String, Error> {
         self.expect(b'"')?;
         let mut out = Vec::new();
 
@@ -241,7 +258,7 @@ impl Parser<'_> {
         }
     }
 
-    fn escape(&mut self) -> Result<char, String> {
+    fn escape(&mut self) -> Result<char, Error> {
         let byte = self.peek().ok_or_else(|| self.error("unterminated string"))?;
         self.pos += 1;
         match byte {
@@ -274,7 +291,7 @@ impl Parser<'_> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32, String> {
+    fn hex4(&mut self) -> Result<u32, Error> {
         let digits = self.bytes.get(self.pos..self.pos + 4);
         let digits = digits.ok_or_else(|| self.error("short unicode escape"))?;
         if !digits.iter().all(|b| b.is_ascii_hexdigit()) {
@@ -285,22 +302,63 @@ impl Parser<'_> {
         u32::from_str_radix(text, 16).map_err(|_| self.error("invalid unicode escape"))
     }
 
-    fn number(&mut self) -> Result<Value, String> {
+    // -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?, as JSON has it
+    fn number(&mut self) -> Result<Value, Error> {
         let start = self.pos;
-        while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        if self.peek() == Some(b'-') {
             self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => self.digits(),
+            _ => {
+                return Err(self.error("invalid number"));
+            }
+        }
+
+        let mut float = false;
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            self.some_digits()?;
+            float = true;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            self.some_digits()?;
+            float = true;
         }
 
         let text = &self.text[start..self.pos];
-        if text.contains(['.', 'e', 'E']) {
-            text.parse()
-                .map(Value::Float)
-                .map_err(|_| self.error("invalid number"))
+        if float {
+            match text.parse::<f64>() {
+                // 1e400 is infinity to Rust, and infinity can't be written down again
+                Ok(n) if n.is_finite() => Ok(Value::Float(n)),
+                _ => Err(self.error("number out of range")),
+            }
         } else {
             text.parse()
                 .map(Value::Int)
-                .map_err(|_| self.error("invalid number"))
+                .map_err(|_| self.error("number out of range"))
         }
+    }
+
+    fn digits(&mut self) {
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+    }
+
+    fn some_digits(&mut self) -> Result<(), Error> {
+        if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            return Err(self.error("invalid number"));
+        }
+        self.digits();
+        Ok(())
     }
 }
 
@@ -451,5 +509,100 @@ mod tests {
     fn siblings_do_not_count_as_depth() {
         let wide = format!("[{}]", vec!["[1]"; 1000].join(","));
         assert!(from_json(&wide).is_ok());
+    }
+
+    #[test]
+    fn numbers_follow_the_json_grammar() {
+        for good in [
+            "0",
+            "-0",
+            "7",
+            "-7",
+            "10",
+            "0.5",
+            "-0.5",
+            "1.25",
+            "1e5",
+            "1E5",
+            "1e+5",
+            "1e-5",
+            "-1.5e-3",
+            "0e0",
+            "123456789012",
+        ] {
+            assert!(from_json(good).is_ok(), "{}", good);
+        }
+        for bad in [
+            "01",
+            "-01",
+            "00",
+            "1.",
+            "-.5",
+            ".5",
+            "+1",
+            "1e",
+            "1e+",
+            "1e-",
+            "1.e5",
+            "-",
+            "--1",
+            "1-",
+            "0x10",
+            "1_000",
+            "1.5.2",
+            "e5",
+            "- 1",
+        ] {
+            assert!(from_json(bad).is_err(), "{}", bad);
+        }
+        assert!(matches!(from_json("-0"), Ok(Value::Int(0))));
+        assert!(matches!(from_json("0e0"), Ok(Value::Float(n)) if n == 0.0));
+    }
+
+    #[test]
+    fn numbers_that_would_be_infinite_are_refused() {
+        for bad in [
+            "1e400",
+            "-1e400",
+            "1e999",
+            "1.7976931348623159e308",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert!(from_json(bad).is_err(), "{}", bad);
+        }
+        assert!(from_json("1.7976931348623157e308").is_ok());
+        assert!(matches!(from_json("9223372036854775807"), Ok(Value::Int(i64::MAX))));
+        assert!(matches!(from_json("-9223372036854775808"), Ok(Value::Int(i64::MIN))));
+        // 1e-400 is zero, which is a number
+        assert!(matches!(from_json("1e-400"), Ok(Value::Float(n)) if n == 0.0));
+        // and inside a document, an array
+        assert!(from_json(r#"{"x":1e400}"#).is_err());
+        assert!(from_json("[1, 2, 1e400]").is_err());
+    }
+
+    #[test]
+    fn a_stored_document_depth_is_one_less_than_the_parser_allows() {
+        let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let entry = |doc: &str| format!(r#"{{"doc":{}}}"#, doc);
+        assert!(from_json(&entry(&nest(MAX_DOC_DEPTH))).is_ok());
+        assert!(from_json(&entry(&nest(MAX_DOC_DEPTH + 1))).is_err());
+    }
+
+    #[test]
+    fn a_request_can_only_hold_so_many_values() {
+        let many = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+        // the array is a value too
+        assert!(from_json(&many(MAX_VALUES - 1)).is_ok());
+        let error = from_json(&many(MAX_VALUES)).err().unwrap();
+        assert!(matches!(error, Error::Limit(_)));
+        assert!(from_json(&many(MAX_VALUES + 1000)).is_err());
+
+        // documents count their values, and the keys come with them
+        let fields: Vec<String> = (0..MAX_VALUES).map(|i| format!("\"k{}\":1", i)).collect();
+        assert!(from_json(&format!("{{{}}}", fields.join(","))).is_err());
+        // nested ones count together
+        let half = vec!["1"; MAX_VALUES / 2].join(",");
+        assert!(from_json(&format!("[[{}],[{}],[{}]]", half, half, half)).is_err());
     }
 }

@@ -22,7 +22,7 @@ It runs as a TCP server. Each request and each response is one line of JSON.
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`
 - Update operators: `$set` and `$inc`
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
-- An append-only log that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
+- An append-only log, with a checksum on every line, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
 
 ## Try it
 
@@ -47,7 +47,7 @@ Then type one request per line:
 
 - **Filters:** equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`. A filter key can be a path into nested documents, like `"address.city"`.
 - **Arrays:** `{"tags": "red"}` finds `["red", "blue"]`, and `{"scores": {"$gt": 5}}` finds `[1, 9]`, since it is enough for one element to match. `$all`, `$size` and `$elemMatch` are there for arrays. A path goes into an array at a position, `"scores.0"`, and `"items.price"` is the price of every item. `$ne` means no element matches.
-- **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through, and `"scores.2"` sets that position of an array, or adds to its end if it is the next one.
+- **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through, and `"scores.2"` sets that position of an array, or adds to its end if it is the next one. Two targets can't overlap (`a` and `a.b`, or `a` under both `$set` and `$inc`), since the result would depend on which went first. An update is checked even if nothing matches it.
 - **`sort` with a `limit`** on an indexed field is read straight off the index.
 - **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
 - **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. Equal values go by id, so `skip` and `limit` pages never overlap.
@@ -66,6 +66,19 @@ The second argument sets how the log reaches the disk:
 cargo run -- 127.0.0.1:7878 group
 ```
 
+## Errors
+
+A failed request gets `{"ok":false,"code":"...","error":"..."}`. The code says whose mistake it is, so a client doesn't have to read the message:
+
+| code | meaning |
+|---|---|
+| `bad_request` | not valid JSON, or not shaped like a request: a missing field, an unknown command |
+| `invalid` | well formed but can't be done: a bad operator, a field name with a `.`, `$inc` on a string |
+| `duplicate` | an `_id` that is already taken |
+| `unauthorized` | not logged in, or the wrong token |
+| `limit` | too long, too deeply nested, or too many connections |
+| `storage` | the disk or the log, not the client's doing |
+
 ## Login
 
 By default there is no login and the server only accepts connections on a loopback address (`127.0.0.1`). To listen on anything else, set a token. It has to be at least 16 characters, and a random one is best:
@@ -81,17 +94,40 @@ The server refuses to start on a non-loopback address without a token. The token
 {"cmd":"auth","token":"<your token>"}
 ```
 
-A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. The token is sent as plain text, so on an open network use an SSH tunnel or a VPN. There is no TLS yet.
+A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. Without TLS the token is sent as plain text, see below.
+
+## TLS
+
+Set a certificate and its key, both PEM files, and every connection has to use TLS:
+
+```
+export FERRITE_TLS_CERT=cert.pem
+export FERRITE_TLS_KEY=key.pem
+cargo run -- 0.0.0.0:7878
+```
+
+The key can't have a passphrase. Both variables have to be set together. TLS 1.2 and 1.3 work, and a plain-text client gets an error from the TLS handshake and nothing else. Clients check the certificate as usual, so it has to be for the name they connect to. To try it with a self-signed one:
+
+```
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+openssl s_client -connect localhost:7878 -CAfile cert.pem -quiet
+```
+
+The server prints a warning when a token is set, the address isn't a loopback one and there is no TLS, since the token then travels as plain text. Clients are not asked for certificates of their own.
 
 ## Limits
 
-A request line can be at most 16 MiB and JSON can nest at most 100 levels. The server takes at most 1000 connections at a time and drops a client that is silent for 60 seconds. Anything over a limit gets an error reply, and for a line that is too long the connection is closed.
+A request line can be at most 16 MiB, hold at most a million values, and nest at most 100 levels. A reply can be at most 64 MiB. The server takes at most 1000 connections at a time.
+
+Time limits are deadlines, not timeouts that start over with every byte: a request has to arrive whole within 60 seconds of the last one being answered, and with a token the login has 10 seconds in all, however many lines or bytes are sent in them. Blank lines don't count as a request. A client that is too slow, or sends a line that is too long, is cut off. Anything else over a limit gets an error reply.
+
+The first line on a connection has to start with `{`, or the connection is closed. That keeps a web page that is made to send HTTP to the port from having the body of its request run as commands.
 
 ## Planned
 
 A BSON wire format.
 
-No dependencies so far. The JSON parser and the log are written by hand.
+One dependency, `rustls` (with the `ring` crypto), for TLS. The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
 
 ## Development
 
