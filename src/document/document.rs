@@ -13,13 +13,11 @@ impl Document {
         Document { fields: HashMap::new() }
     }
 
-    // Only top-level documents get an _id.
     pub fn ensure_id(&mut self) {
         self.fields.entry(String::from("_id")).or_insert_with(|| Value::ObjectId(ObjectId::new()));
     }
 }
 
-#[cfg(test)]
 impl Document {
     pub fn from_pairs(pairs: Vec<(&str, Value)>) -> Self {
         let mut doc = Document::new();

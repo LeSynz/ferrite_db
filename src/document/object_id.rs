@@ -22,6 +22,18 @@ impl ObjectId {
         bytes[8..12].copy_from_slice(&count.to_be_bytes());
         ObjectId(bytes)
     }
+
+    pub fn from_hex(hex: &str) -> Option<ObjectId> {
+        if hex.len() != 24 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let mut bytes = [0u8; 12];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(ObjectId(bytes))
+    }
 }
 
 impl fmt::Display for ObjectId {

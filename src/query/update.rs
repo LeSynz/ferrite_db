@@ -1,7 +1,7 @@
 use crate::document::document::Document;
 use crate::document::value::Value;
 
-// On Err the document may be half changed, so apply to a copy.
+// can leave doc half changed on Err, so callers pass a copy
 pub fn apply_update(doc: &mut Document, update: &Document) -> Result<(), String> {
     for (op, arg) in &update.fields {
         let Value::Document(targets) = arg else {

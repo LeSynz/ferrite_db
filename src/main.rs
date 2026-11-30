@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::document::document::Document;
 use crate::document::value::{ Value, print_value };
 use crate::engine::database::Database;
@@ -5,6 +7,7 @@ use crate::engine::database::Database;
 mod document;
 mod engine;
 mod query;
+mod storage;
 
 fn main() {
     let mut address = Document::new();
@@ -31,23 +34,25 @@ fn main() {
         print_value(value);
     }
 
-    let mut db = Database::new();
-    let id = db.collection("users").insert(user).unwrap();
+    let mut db = Database::open(Path::new("ferrite.log")).unwrap();
+    println!("users already stored: {}", db.find("users", &Document::new()).unwrap().len());
+
+    let id = db.insert("users", user).unwrap();
     println!("inserted {}", id);
-    println!("found: {}", db.collection("users").get(&id).is_some());
-    println!("in other collection: {}", db.collection("admins").get(&id).is_some());
+    println!("found: {}", db.get("users", &id).is_some());
+
     let mut over_18 = Document::new();
     over_18.fields.insert(String::from("$gt"), Value::Int(18));
     let mut filter = Document::new();
     filter.fields.insert(String::from("age"), Value::Document(over_18));
-    println!("age > 18: {}", db.collection("users").find(&filter).unwrap().len());
+    println!("age > 18: {}", db.find("users", &filter).unwrap().len());
 
     let mut add_one = Document::new();
     add_one.fields.insert(String::from("age"), Value::Int(1));
     let mut update = Document::new();
     update.fields.insert(String::from("$inc"), Value::Document(add_one));
-    println!("updated: {}", db.collection("users").update(&filter, &update).unwrap());
+    println!("updated: {}", db.update("users", &filter, &update).unwrap());
 
-    db.collection("users").delete(&id);
-    println!("found after delete: {}", db.collection("users").get(&id).is_some());
+    db.delete("users", &id).unwrap();
+    println!("found after delete: {}", db.get("users", &id).is_some());
 }

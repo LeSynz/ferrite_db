@@ -91,7 +91,6 @@ fn apply_operator(op: &str, field: Option<&Value>, arg: &Value) -> Result<bool, 
     }
 }
 
-// Missing fields and unorderable values never match.
 fn compare_is(field: Option<&Value>, arg: &Value, test: fn(Ordering) -> bool) -> bool {
     field.and_then(|value| value.compare(arg)).is_some_and(test)
 }

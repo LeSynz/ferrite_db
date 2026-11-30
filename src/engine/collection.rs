@@ -41,7 +41,6 @@ impl Collection {
         self.docs.remove(id)
     }
 
-    // Order is random (HashMap).
     pub fn find(&self, filter: &Document) -> Result<Vec<&Document>, String> {
         let mut found = Vec::new();
         for doc in self.docs.values() {
@@ -52,7 +51,6 @@ impl Collection {
         Ok(found)
     }
 
-    // All or nothing: no document changes if any one fails.
     pub fn update(&mut self, filter: &Document, update: &Document) -> Result<usize, String> {
         let mut changed = Vec::new();
         for (id, doc) in &self.docs {

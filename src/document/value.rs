@@ -16,7 +16,6 @@ pub enum Value {
 }
 
 impl Value {
-    // Int and Float compare as numbers. Other mixed types have no order.
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
@@ -28,7 +27,7 @@ impl Value {
         }
     }
 
-    // Unlike ==, Int(1) equals Float(1.0).
+    // unlike ==, Int(1) equals Float(1.0)
     pub fn equals(&self, other: &Value) -> bool {
         match self.compare(other) {
             Some(order) => order == Ordering::Equal,
