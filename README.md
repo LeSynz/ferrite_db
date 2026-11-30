@@ -3,10 +3,9 @@
 [![CI](https://github.com/LeSynz/ferrite_db/actions/workflows/ci.yml/badge.svg)](https://github.com/LeSynz/ferrite_db/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/ferrite_db)](https://crates.io/crates/ferrite_db)
 [![Downloads](https://img.shields.io/crates/d/ferrite_db)](https://crates.io/crates/ferrite_db)
-[![docs.rs](https://img.shields.io/docsrs/ferrite_db)](https://docs.rs/ferrite_db)
 [![Rust 2024](https://img.shields.io/badge/rust-2024-orange)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![License](https://img.shields.io/crates/l/ferrite_db)](https://crates.io/crates/ferrite_db)
 [![Last commit](https://img.shields.io/github/last-commit/LeSynz/ferrite_db)](https://github.com/LeSynz/ferrite_db/commits/main)
+[![License](https://img.shields.io/crates/l/ferrite_db)](https://crates.io/crates/ferrite_db)
 
 A MongoDB-style document database server, written in Rust as a way to learn the language. It is a work in progress.
 
