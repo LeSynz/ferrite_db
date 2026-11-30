@@ -45,11 +45,23 @@ Then type one request per line:
 
 Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`.
 
-The second argument is how often the log is fsynced, in milliseconds. The default is 100. `0` syncs on every write, which is the safest and about 100x slower: `cargo run -- 127.0.0.1:7878 0`. With the default, a crash of the process loses nothing, but a power cut can lose the last 100 ms of writes.
+The second argument sets how the log reaches the disk:
+
+- A number of milliseconds between fsyncs, 100 by default. A crash of the process loses nothing, but a power cut can lose the last 100 ms of writes.
+- `group`: a write is only answered once it is on disk, and writes from different clients share one fsync. No acknowledged write is lost, and it gets faster the more clients write at once.
+- `0`: fsync on every write. The same guarantee as `group`, but about 1.7k writes a second however many clients there are.
+
+```
+cargo run -- 127.0.0.1:7878 group
+```
+
+## Limits
+
+A request line can be at most 16 MiB and JSON can nest at most 100 levels. The server takes at most 1000 connections at a time and drops a client that is silent for 60 seconds. Anything over a limit gets an error reply, and for a line that is too long the connection is closed.
 
 ## Planned
 
-Group commit, and later a BSON wire format.
+A BSON wire format.
 
 No dependencies so far. The JSON parser and the log are written by hand.
 

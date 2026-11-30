@@ -4,7 +4,7 @@ use std::path::Path;
 use super::collection::Collection;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
-use crate::storage::log::{ Entry, Log, SyncPolicy };
+use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
 
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
@@ -52,6 +52,10 @@ impl Database {
             }
         }
         Ok(())
+    }
+
+    pub fn durable(&self) -> Option<Durable> {
+        self.log.as_ref().and_then(|log| log.durable())
     }
 
     // apply first, log after, so failed changes never reach the log
@@ -474,6 +478,100 @@ mod tests {
         db.compact_min = 10;
         db.maybe_compact();
         assert_eq!(db.log.as_ref().unwrap().len(), 1);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_group_commit_has_a_durable_handle() {
+        let path = temp_log("durable_none");
+        assert!(Database::new().durable().is_none());
+        assert!(Database::open(&path, SyncPolicy::Always).unwrap().durable().is_none());
+        assert!(Database::open(&path, SyncPolicy::Group).unwrap().durable().is_some());
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn group_commit_waits_for_the_sync_and_replays() {
+        let path = temp_log("group");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Group).unwrap();
+            let durable = db.durable().unwrap();
+            assert_eq!(durable.appended(), 0);
+            durable.wait(0).unwrap();
+
+            for n in 0..3 {
+                db.insert("users", person(n)).unwrap();
+            }
+            assert_eq!(durable.appended(), 3);
+            durable.wait(3).unwrap();
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(count(&db, "users"), 3);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn group_commit_survives_compaction() {
+        let path = temp_log("group_compact");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Group).unwrap();
+            let durable = db.durable().unwrap();
+            db.insert("users", person(1)).unwrap();
+            churn(&mut db, 5);
+
+            db.compact().unwrap();
+            durable.wait(durable.appended()).unwrap();
+
+            db.insert("users", person(2)).unwrap();
+            durable.wait(durable.appended()).unwrap();
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(count(&db, "users"), 2);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn many_threads_can_wait_on_the_same_sync() {
+        use std::sync::{ Arc, Mutex };
+        use std::thread;
+
+        let path = temp_log("group_threads");
+
+        {
+            let db = Database::open(&path, SyncPolicy::Group).unwrap();
+            let durable = db.durable().unwrap();
+            let db = Arc::new(Mutex::new(db));
+
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let (db, durable) = (Arc::clone(&db), durable.clone());
+                    thread::spawn(move || {
+                        for n in 0..25 {
+                            let ticket = {
+                                let mut db = db.lock().unwrap();
+                                db.insert("users", person(t * 100 + n)).unwrap();
+                                durable.appended()
+                            };
+                            durable.wait(ticket).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(durable.appended(), 200);
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(count(&db, "users"), 200);
 
         fs::remove_file(&path).unwrap();
     }

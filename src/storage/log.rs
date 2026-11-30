@@ -1,7 +1,7 @@
 use std::fs::{ self, File, OpenOptions };
 use std::io::{ BufWriter, Read, Write };
 use std::path::{ Path, PathBuf };
-use std::sync::Arc;
+use std::sync::{ Arc, Condvar, Mutex };
 use std::sync::atomic::{ AtomicBool, Ordering };
 use std::sync::mpsc::{ self, Receiver, RecvTimeoutError, Sender };
 use std::thread::{ self, JoinHandle };
@@ -99,9 +99,47 @@ impl Entry {
 pub enum SyncPolicy {
     Always,
     Every(Duration),
+    Group,
 }
 
 type Syncer = (Sender<()>, JoinHandle<()>);
+
+struct State {
+    appended: u64,
+    durable: u64,
+    failed: Option<String>,
+    stop: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    // wakes the sync thread
+    work: Condvar,
+    // wakes the writers waiting on it
+    synced: Condvar,
+}
+
+// Lets a connection wait until its write is on disk, after letting go of the
+// database lock so that other writers can add to the same sync.
+#[derive(Clone)]
+pub struct Durable(Arc<Shared>);
+
+impl Durable {
+    pub fn appended(&self) -> u64 {
+        self.0.state.lock().unwrap().appended
+    }
+
+    pub fn wait(&self, upto: u64) -> Result<(), String> {
+        let mut state = self.0.state.lock().unwrap();
+        while state.durable < upto {
+            if let Some(e) = &state.failed {
+                return Err(e.clone());
+            }
+            state = self.0.synced.wait(state).unwrap();
+        }
+        Ok(())
+    }
+}
 
 pub struct Log {
     path: PathBuf,
@@ -109,6 +147,8 @@ pub struct Log {
     policy: SyncPolicy,
     dirty: Arc<AtomicBool>,
     syncer: Option<Syncer>,
+    shared: Option<Arc<Shared>>,
+    group_thread: Option<JoinHandle<()>>,
     entries: usize,
 }
 
@@ -141,7 +181,22 @@ impl Log {
 
         let dirty = Arc::new(AtomicBool::new(false));
         let syncer = start_syncer(&file, policy, &dirty)?;
-        let log = Log { path: path.to_path_buf(), file, policy, dirty, syncer, entries: entries.len() };
+        let shared = matches!(policy, SyncPolicy::Group).then(|| {
+            let state = State { appended: 0, durable: 0, failed: None, stop: false };
+            Arc::new(Shared { state: Mutex::new(state), work: Condvar::new(), synced: Condvar::new() })
+        });
+
+        let mut log = Log {
+            path: path.to_path_buf(),
+            file,
+            policy,
+            dirty,
+            syncer,
+            shared,
+            group_thread: None,
+            entries: entries.len(),
+        };
+        log.start_group()?;
         Ok((log, entries))
     }
 
@@ -150,7 +205,17 @@ impl Log {
         self.entries
     }
 
+    pub fn durable(&self) -> Option<Durable> {
+        self.shared.clone().map(Durable)
+    }
+
     pub fn append(&mut self, entry: &Entry) -> Result<(), String> {
+        if let Some(shared) = &self.shared {
+            if let Some(e) = &shared.state.lock().unwrap().failed {
+                return Err(e.clone());
+            }
+        }
+
         let mut line = entry.to_line();
         line.push('\n');
 
@@ -160,6 +225,13 @@ impl Log {
         match self.policy {
             SyncPolicy::Every(_) if self.syncer.is_some() => {
                 self.dirty.store(true, Ordering::Release);
+                Ok(())
+            }
+            SyncPolicy::Group if self.shared.is_some() => {
+                if let Some(shared) = &self.shared {
+                    shared.state.lock().unwrap().appended += 1;
+                    shared.work.notify_one();
+                }
                 Ok(())
             }
             _ => self.file.sync_data().map_err(|e| format!("cannot sync log: {}", e)),
@@ -187,6 +259,7 @@ impl Log {
         if let Err(e) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             self.syncer = start_syncer(&self.file, self.policy, &self.dirty)?;
+            self.start_group()?;
             return Err(format!("cannot replace {}: {}", self.path.display(), e));
         }
 
@@ -194,13 +267,44 @@ impl Log {
         self.entries = count;
         self.dirty.store(false, Ordering::Release);
         self.syncer = start_syncer(&self.file, self.policy, &self.dirty)?;
+
+        // everything is in the new file, which is already synced
+        if let Some(shared) = &self.shared {
+            let mut state = shared.state.lock().unwrap();
+            if state.failed.is_none() {
+                state.durable = state.appended;
+            }
+            shared.synced.notify_all();
+        }
+        self.start_group()?;
         sync_dir(&self.path)
+    }
+
+    fn start_group(&mut self) -> Result<(), String> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+
+        shared.state.lock().unwrap().stop = false;
+        let file = self.file.try_clone().map_err(|e| format!("cannot start log sync: {}", e))?;
+        let shared = Arc::clone(shared);
+        self.group_thread = Some(thread::spawn(move || group_loop(file, shared)));
+        Ok(())
     }
 
     fn stop_syncer(&mut self) {
         // closing the channel makes the sync thread do a last sync and exit
         if let Some((stop, handle)) = self.syncer.take() {
             drop(stop);
+            let _ = handle.join();
+        }
+
+        // the same for the group sync thread, after it syncs what is left
+        if let Some(shared) = &self.shared {
+            shared.state.lock().unwrap().stop = true;
+            shared.work.notify_one();
+        }
+        if let Some(handle) = self.group_thread.take() {
             let _ = handle.join();
         }
     }
@@ -261,6 +365,33 @@ fn start_syncer(
     let dirty = Arc::clone(dirty);
     let handle = thread::spawn(move || sync_loop(file, interval, dirty, stopped));
     Ok(Some((stop, handle)))
+}
+
+// One sync covers every write that arrived while the last one was running.
+fn group_loop(file: File, shared: Arc<Shared>) {
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        while state.appended == state.durable && !state.stop {
+            state = shared.work.wait(state).unwrap();
+        }
+        if state.appended == state.durable {
+            return;
+        }
+
+        let target = state.appended;
+        drop(state);
+        let result = file.sync_data();
+
+        state = shared.state.lock().unwrap();
+        match result {
+            Ok(()) => state.durable = target,
+            Err(e) => state.failed = Some(format!("cannot sync log: {}", e)),
+        }
+        shared.synced.notify_all();
+        if state.failed.is_some() {
+            return;
+        }
+    }
 }
 
 fn sync_loop(file: File, interval: Duration, dirty: Arc<AtomicBool>, stopped: Receiver<()>) {

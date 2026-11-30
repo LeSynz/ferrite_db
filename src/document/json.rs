@@ -79,8 +79,11 @@ fn write_document(out: &mut String, doc: &Document) {
     out.push('}');
 }
 
+// Deeper than this and the parser's recursion could overflow the stack.
+pub const MAX_DEPTH: usize = 100;
+
 pub fn from_json(text: &str) -> Result<Value, String> {
-    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0 };
+    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0, depth: 0 };
     let value = parser.value()?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
@@ -93,6 +96,7 @@ struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -135,11 +139,21 @@ impl Parser<'_> {
             Some(b't') => self.literal("true", Value::Bool(true)),
             Some(b'f') => self.literal("false", Value::Bool(false)),
             Some(b'"') => Ok(Value::String(self.string()?)),
-            Some(b'[') => self.array(),
-            Some(b'{') => self.document(),
+            Some(b'[') => self.nested(Parser::array),
+            Some(b'{') => self.nested(Parser::document),
             Some(b'-' | b'0'..=b'9') => self.number(),
             _ => Err(self.error("expected a value")),
         }
+    }
+
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("nested too deeply"));
+        }
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
 
     fn array(&mut self) -> Result<Value, String> {
@@ -416,5 +430,26 @@ mod tests {
         ] {
             assert!(from_json(text).is_err(), "should reject {:?}", text);
         }
+    }
+
+    #[test]
+    fn nesting_has_a_limit() {
+        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(from_json(&nested(MAX_DEPTH)).is_ok());
+        assert!(from_json(&nested(MAX_DEPTH + 1)).is_err());
+
+        let docs = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        assert!(from_json(&docs(MAX_DEPTH)).is_ok());
+        assert!(from_json(&docs(MAX_DEPTH + 1)).is_err());
+
+        // would overflow the stack without a limit
+        assert!(from_json(&"[".repeat(1_000_000)).is_err());
+        assert!(from_json(&"{\"a\":".repeat(1_000_000)).is_err());
+    }
+
+    #[test]
+    fn siblings_do_not_count_as_depth() {
+        let wide = format!("[{}]", vec!["[1]"; 1000].join(","));
+        assert!(from_json(&wide).is_ok());
     }
 }
