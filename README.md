@@ -47,6 +47,7 @@ Then type one request per line:
 
 - **Filters:** equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`. A filter key can be a path into nested documents, like `"address.city"`.
 - **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through.
+- **`sort` with a `limit`** on an indexed field is read straight off the index.
 - **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
 - **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. Equal values go by id, so `skip` and `limit` pages never overlap.
 - **Field names** can't be empty, contain a `.`, or start with `$`.

@@ -45,6 +45,38 @@ fn order(n: f64) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Group {
+    Null,
+    Nan,
+    Numbers,
+    Strings,
+    Documents,
+    Arrays,
+    ObjectIds,
+    Bools,
+}
+
+// Equal values go by id, whichever way the sort runs.
+fn by_id<'a>(ids: impl Iterator<Item = &'a ObjectId>) -> Vec<ObjectId> {
+    let mut ids: Vec<ObjectId> = ids.copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
+// false when `visit` has had enough
+fn emit(
+    ids: Vec<ObjectId>,
+    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, String>
+) -> Result<bool, String> {
+    for id in &ids {
+        if !visit(id)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn number_order(value: &Value) -> Option<u64> {
     match value {
         Value::Int(n) => Some(order(*n as f64)),
@@ -53,11 +85,28 @@ fn number_order(value: &Value) -> Option<u64> {
     }
 }
 
+// Past this a number can share its key with a different one, 2^53 + 1 and 2^53
+const EXACT_ABOVE: f64 = 9007199254740992.0;
+
+// the other way from `order`
+fn unorder(key: u64) -> f64 {
+    if (key >> 63) == 1 { f64::from_bits(key ^ (1 << 63)) } else { f64::from_bits(!key) }
+}
+
+// Every document is in the index exactly once, under the part of the sort order
+// its value belongs to, so the index can hand out all of them in order.
 pub struct Index {
     field: String,
     entries: HashMap<Key, HashSet<ObjectId>>,
     numbers: BTreeMap<u64, HashSet<ObjectId>>,
     strings: BTreeMap<String, HashSet<ObjectId>>,
+    // these sort as null
+    missing: HashSet<ObjectId>,
+    nans: HashSet<ObjectId>,
+    // values that are not in the lookup maps, or are but are not all equal
+    documents: HashSet<ObjectId>,
+    arrays: HashSet<ObjectId>,
+    object_ids: HashSet<ObjectId>,
 }
 
 impl Index {
@@ -67,26 +116,51 @@ impl Index {
             entries: HashMap::new(),
             numbers: BTreeMap::new(),
             strings: BTreeMap::new(),
+            missing: HashSet::new(),
+            nans: HashSet::new(),
+            documents: HashSet::new(),
+            arrays: HashSet::new(),
+            object_ids: HashSet::new(),
         }
     }
 
     pub fn add(&mut self, id: ObjectId, doc: &Document) {
         let Some(value) = doc.get_path(&self.field) else {
+            self.missing.insert(id);
             return;
         };
 
         if let Some(key) = key(value) {
             self.entries.entry(key).or_default().insert(id);
         }
-        if let Some(n) = number_order(value) {
-            self.numbers.entry(n).or_default().insert(id);
-        } else if let Value::String(s) = value {
-            self.strings.entry(s.clone()).or_default().insert(id);
+        match value {
+            Value::Int(_) | Value::Float(_) => match number_order(value) {
+                Some(n) => {
+                    self.numbers.entry(n).or_default().insert(id);
+                }
+                None => {
+                    self.nans.insert(id);
+                }
+            },
+            Value::String(s) => {
+                self.strings.entry(s.clone()).or_default().insert(id);
+            }
+            Value::Document(_) => {
+                self.documents.insert(id);
+            }
+            Value::Array(_) => {
+                self.arrays.insert(id);
+            }
+            Value::ObjectId(_) => {
+                self.object_ids.insert(id);
+            }
+            Value::Null | Value::Bool(_) => {}
         }
     }
 
     pub fn remove(&mut self, id: &ObjectId, doc: &Document) {
         let Some(value) = doc.get_path(&self.field) else {
+            self.missing.remove(id);
             return;
         };
 
@@ -98,11 +172,149 @@ impl Index {
                 }
             }
         }
-        if let Some(n) = number_order(value) {
-            forget(&mut self.numbers, &n, id);
-        } else if let Value::String(s) = value {
-            forget(&mut self.strings, s, id);
+        match value {
+            Value::Int(_) | Value::Float(_) => match number_order(value) {
+                Some(n) => forget(&mut self.numbers, &n, id),
+                None => {
+                    self.nans.remove(id);
+                }
+            },
+            Value::String(s) => forget(&mut self.strings, s, id),
+            Value::Document(_) => {
+                self.documents.remove(id);
+            }
+            Value::Array(_) => {
+                self.arrays.remove(id);
+            }
+            Value::ObjectId(_) => {
+                self.object_ids.remove(id);
+            }
+            Value::Null | Value::Bool(_) => {}
         }
+    }
+
+    // Hands the ids of every document to `visit` in the order a sort on this
+    // field gives, the same as `arrange` does, and stops when it says false.
+    // `docs` is only read for values that are not alike inside one slot.
+    pub fn in_order(
+        &self,
+        docs: &HashMap<ObjectId, Document>,
+        descending: bool,
+        visit: &mut dyn FnMut(&ObjectId) -> Result<bool, String>
+    ) -> Result<(), String> {
+        const GROUPS: [Group; 8] = [
+            Group::Null,
+            Group::Nan,
+            Group::Numbers,
+            Group::Strings,
+            Group::Documents,
+            Group::Arrays,
+            Group::ObjectIds,
+            Group::Bools,
+        ];
+        let mut groups = GROUPS.to_vec();
+        if descending {
+            groups.reverse();
+        }
+
+        for group in groups {
+            let go_on = match group {
+                Group::Null => {
+                    let both = self.missing.iter().chain(self.entries.get(&Key::Null).into_iter().flatten());
+                    emit(by_id(both), visit)?
+                }
+                Group::Nan => emit(by_id(self.nans.iter()), visit)?,
+                Group::Numbers => {
+                    let slots: Box<dyn Iterator<Item = _>> = if descending {
+                        Box::new(self.numbers.iter().rev())
+                    } else {
+                        Box::new(self.numbers.iter())
+                    };
+                    let mut go_on = true;
+                    for (key, ids) in slots {
+                        // above 2^53 one key can hold numbers that are not equal
+                        let ids = if unorder(*key).abs() >= EXACT_ABOVE {
+                            self.by_value(ids, docs, descending)
+                        } else {
+                            by_id(ids.iter())
+                        };
+                        if !emit(ids, visit)? {
+                            go_on = false;
+                            break;
+                        }
+                    }
+                    go_on
+                }
+                Group::Strings => {
+                    let slots: Box<dyn Iterator<Item = _>> = if descending {
+                        Box::new(self.strings.values().rev())
+                    } else {
+                        Box::new(self.strings.values())
+                    };
+                    let mut go_on = true;
+                    for ids in slots {
+                        if !emit(by_id(ids.iter()), visit)? {
+                            go_on = false;
+                            break;
+                        }
+                    }
+                    go_on
+                }
+                Group::Documents => emit(self.by_value(&self.documents, docs, descending), visit)?,
+                Group::Arrays => emit(self.by_value(&self.arrays, docs, descending), visit)?,
+                Group::ObjectIds => emit(self.by_value(&self.object_ids, docs, descending), visit)?,
+                Group::Bools => {
+                    let (no, yes) = (Key::Bool(false), Key::Bool(true));
+                    let order = if descending { [&yes, &no] } else { [&no, &yes] };
+                    let mut go_on = true;
+                    for key in order {
+                        if !emit(by_id(self.entries.get(key).into_iter().flatten()), visit)? {
+                            go_on = false;
+                            break;
+                        }
+                    }
+                    go_on
+                }
+            };
+            if !go_on {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    // for a slot whose values are not all equal: by value, then by id
+    fn by_value(
+        &self,
+        ids: &HashSet<ObjectId>,
+        docs: &HashMap<ObjectId, Document>,
+        descending: bool
+    ) -> Vec<ObjectId> {
+        let value = |id: &ObjectId| {
+            docs.get(id).and_then(|doc| doc.get_path(&self.field)).unwrap_or(&Value::Null)
+        };
+        let mut ids: Vec<ObjectId> = ids.iter().copied().collect();
+        ids.sort_by(|a, b| {
+            let order = if descending {
+                value(b).sort_cmp(value(a))
+            } else {
+                value(a).sort_cmp(value(b))
+            };
+            order.then_with(|| a.cmp(b))
+        });
+        ids
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+            && self.numbers.is_empty()
+            && self.strings.is_empty()
+            && self.missing.is_empty()
+            && self.nans.is_empty()
+            && self.documents.is_empty()
+            && self.arrays.is_empty()
+            && self.object_ids.is_empty()
     }
 
     // None if the value can't be looked up, then the caller has to scan.
@@ -340,5 +552,88 @@ mod tests {
         );
         assert_eq!(range_of(&index, vec![("$lt", Value::Float(-1.0))]), 1);
         assert_eq!(range_of(&index, vec![("$gt", Value::Float(1.0))]), 1);
+    }
+
+    fn every_kind() -> Vec<Option<Value>> {
+        vec![
+            None,
+            Some(Value::Null),
+            Some(Value::Int(1)),
+            Some(Value::Float(1.0)),
+            Some(Value::Float(f64::NAN)),
+            Some(Value::Int(i64::MAX)),
+            Some(Value::String(String::from("a"))),
+            Some(Value::Bool(true)),
+            Some(Value::Bool(false)),
+            Some(Value::Array(vec![Value::Int(1)])),
+            Some(Value::Document(Document::new())),
+            Some(Value::ObjectId(ObjectId::new())),
+        ]
+    }
+
+    fn doc_with(value: &Option<Value>) -> Document {
+        match value {
+            Some(value) => doc(value.clone()),
+            None => Document::new(),
+        }
+    }
+
+    #[test]
+    fn every_document_is_in_the_order_exactly_once_and_leaves_cleanly() {
+        let values = every_kind();
+        let mut docs = HashMap::new();
+        let mut index = Index::new("x");
+        for value in &values {
+            let (id, d) = (ObjectId::new(), doc_with(value));
+            index.add(id, &d);
+            docs.insert(id, d);
+        }
+
+        for descending in [false, true] {
+            let mut seen = Vec::new();
+            index.in_order(&docs, descending, &mut |id| {
+                seen.push(*id);
+                Ok(true)
+            }).unwrap();
+
+            let mut sorted = seen.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), values.len());
+            assert_eq!(seen.len(), values.len());
+        }
+
+        for (id, d) in &docs {
+            index.remove(id, d);
+        }
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn the_walk_stops_when_told_to_and_passes_errors_on() {
+        let mut docs = HashMap::new();
+        let mut index = Index::new("x");
+        for n in 0..10 {
+            let (id, d) = (ObjectId::new(), doc(Value::Int(n)));
+            index.add(id, &d);
+            docs.insert(id, d);
+        }
+
+        let mut count = 0;
+        index.in_order(&docs, false, &mut |_| {
+            count += 1;
+            Ok(count < 3)
+        }).unwrap();
+        assert_eq!(count, 3);
+
+        let result = index.in_order(&docs, false, &mut |_| Err(String::from("stop")));
+        assert_eq!(result, Err(String::from("stop")));
+    }
+
+    #[test]
+    fn unorder_undoes_order() {
+        for n in [0.0, 1.0, -1.0, 1e300, -1e300, 0.5, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE] {
+            assert_eq!(unorder(order(n)), n);
+        }
     }
 }

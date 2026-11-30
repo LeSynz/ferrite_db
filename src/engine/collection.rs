@@ -5,7 +5,7 @@ use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::query::filter::{ is_operator_doc, matches, validate };
-use crate::query::find::{ FindOptions, arrange };
+use crate::query::find::{ Direction, FindOptions, arrange };
 use crate::query::update::apply_update;
 
 pub struct Collection {
@@ -87,8 +87,51 @@ impl Collection {
         filter: &Document,
         options: &FindOptions
     ) -> Result<Vec<&Document>, String> {
+        if let Some(found) = self.find_in_index_order(filter, options)? {
+            return Ok(found);
+        }
+
         let found = self.matching(filter, options.needed())?;
         Ok(arrange(found, options))
+    }
+
+    // A sort on one indexed field with a limit can read the documents off the
+    // index in order and stop after skip + limit matches, instead of finding every
+    // match and sorting them. Not worth it when another index can already pick
+    // out the candidates, those are usually few.
+    fn find_in_index_order(
+        &self,
+        filter: &Document,
+        options: &FindOptions
+    ) -> Result<Option<Vec<&Document>>, String> {
+        let ([(field, direction)], Some(limit)) = (options.sort.as_slice(), options.limit) else {
+            return Ok(None);
+        };
+        let Some(index) = self.indexes.get(field) else {
+            return Ok(None);
+        };
+        if self.candidates(filter).is_some() {
+            return Ok(None);
+        }
+
+        validate(filter)?;
+        let mut skip = options.skip;
+        let mut found = Vec::new();
+        index.in_order(&self.docs, *direction == Direction::Descending, &mut |id| {
+            let Some(doc) = self.docs.get(id) else {
+                return Ok(true);
+            };
+            if !matches(doc, filter)? {
+                return Ok(true);
+            }
+            if skip > 0 {
+                skip -= 1;
+                return Ok(true);
+            }
+            found.push(doc);
+            Ok(found.len() < limit)
+        })?;
+        Ok(Some(found))
     }
 
     pub fn count(&self, filter: &Document) -> Result<usize, String> {
@@ -763,5 +806,204 @@ mod tests {
         let over = eq("address.zip", Value::Document(eq("$gt", Value::Int(15))));
         assert_eq!(c.find(&over, &FindOptions::default()).unwrap().len(), 1);
         assert!(c.candidates(&over).is_some());
+    }
+
+    const TWO_53: i64 = 9007199254740992;
+
+    fn values_of_every_kind() -> Vec<Value> {
+        let doc = |n: i64| Value::Document(eq("a", Value::Int(n)));
+        vec![
+            Value::Null,
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Int(2),
+            Value::Float(2.5),
+            Value::Float(f64::NAN),
+            Value::Float(f64::NAN),
+            Value::Float(-0.0),
+            Value::Int(0),
+            Value::Int(-7),
+            Value::Float(1e300),
+            Value::Int(i64::MAX),
+            Value::Int(TWO_53),
+            Value::Int(TWO_53 + 1),
+            Value::Float(TWO_53 as f64),
+            Value::Float(f64::NEG_INFINITY),
+            s("a"),
+            s("a"),
+            s("b"),
+            s(""),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Array(vec![Value::Int(1)]),
+            Value::Array(vec![]),
+            doc(1),
+            doc(2),
+            Value::Document(Document::new()),
+            Value::ObjectId(ObjectId::new()),
+            Value::ObjectId(ObjectId::new()),
+        ]
+    }
+
+    fn in_order(c: &Collection, filter: &Document, options: &FindOptions) -> Vec<String> {
+        c.find(filter, options)
+            .unwrap()
+            .iter()
+            .map(|doc| doc.id_field("_id").unwrap().to_string())
+            .collect()
+    }
+
+    // the same documents with the same ids, one with an index and one without
+    fn pair() -> (Collection, Collection) {
+        let (mut plain, mut indexed) = (Collection::new(), Collection::new());
+        indexed.create_index("v");
+
+        let mut docs: Vec<Document> = values_of_every_kind()
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| Document::from_pairs(vec![("v", v), ("g", Value::Int(i as i64 % 3))]))
+            .collect();
+        // two copies of some, and some without the field
+        docs.push(Document::from_pairs(vec![("v", Value::Int(1)), ("g", Value::Int(0))]));
+        docs.push(Document::from_pairs(vec![("v", s("a")), ("g", Value::Int(1))]));
+        docs.push(Document::from_pairs(vec![("g", Value::Int(2))]));
+        docs.push(Document::from_pairs(vec![("g", Value::Int(0))]));
+        docs.push(Document::new());
+
+        for mut doc in docs {
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        (plain, indexed)
+    }
+
+    fn same_answers(plain: &Collection, indexed: &Collection) {
+        let group = |n: i64| eq("g", Value::Int(n));
+        let filters = vec![
+            Document::new(),
+            group(1),
+            eq("g", Value::Document(eq("$gt", Value::Int(0)))),
+            Document::from_pairs(vec![(
+                "$or",
+                Value::Array(vec![Value::Document(group(0)), Value::Document(group(2))]),
+            )]),
+            eq("v", Value::Int(1)),
+            eq("v", Value::Document(eq("$gte", Value::Int(1)))),
+            eq("g", Value::Int(99)),
+        ];
+
+        for filter in &filters {
+            for direction in [Direction::Ascending, Direction::Descending] {
+                for skip in [0, 1, 3, 10, 100] {
+                    for limit in [1, 2, 5, 17, 1000] {
+                        let options = FindOptions {
+                            sort: vec![(String::from("v"), direction)],
+                            skip,
+                            limit: Some(limit),
+                        };
+                        assert_eq!(
+                            in_order(plain, filter, &options),
+                            in_order(indexed, filter, &options),
+                            "{:?} skip {} limit {}",
+                            direction,
+                            skip,
+                            limit
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sorting_through_an_index_gives_the_same_answer_as_sorting() {
+        let (plain, indexed) = pair();
+        same_answers(&plain, &indexed);
+
+        let options = FindOptions {
+            sort: vec![(String::from("v"), Direction::Ascending)],
+            limit: Some(5),
+            ..FindOptions::default()
+        };
+        assert!(indexed.find_in_index_order(&Document::new(), &options).unwrap().is_some());
+        assert!(plain.find_in_index_order(&Document::new(), &options).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_index_stays_right_through_updates_and_deletes() {
+        let (mut plain, mut indexed) = pair();
+
+        let set_v = |value: Value| {
+            Document::from_pairs(vec![(
+                "$set",
+                Value::Document(Document::from_pairs(vec![("v", value)])),
+            )])
+        };
+        let group = |n: i64| eq("g", Value::Int(n));
+
+        let numbers_in_group_0 = Document::from_pairs(vec![
+            ("g", Value::Int(0)),
+            ("v", Value::Document(eq("$gt", Value::Int(0)))),
+        ]);
+        // no limits here, which documents a limit picks differs between the two
+        for collection in [&mut plain, &mut indexed] {
+            // documents without a v get one, the rest change kind
+            collection.update(&group(2), &set_v(s("changed")), None).unwrap();
+            collection.update(&numbers_in_group_0, &set_v(Value::Float(f64::NAN)), None).unwrap();
+            collection.delete_many(&eq("v", s("a")), None).unwrap();
+        }
+        // update has no way to take a field away, so the other direction is a delete and insert
+        same_answers(&plain, &indexed);
+
+        let mut again = eq("g", Value::Int(7));
+        again.ensure_id();
+        plain.insert(again.clone()).unwrap();
+        indexed.insert(again).unwrap();
+        same_answers(&plain, &indexed);
+    }
+
+    #[test]
+    fn a_sort_that_is_not_indexed_or_has_no_limit_does_not_use_the_index() {
+        let (_, indexed) = pair();
+        let none = Document::new();
+
+        let by = |field: &str, limit: Option<usize>| FindOptions {
+            sort: vec![(field.to_string(), Direction::Ascending)],
+            limit,
+            ..FindOptions::default()
+        };
+        assert!(indexed.find_in_index_order(&none, &by("g", Some(3))).unwrap().is_none());
+        assert!(indexed.find_in_index_order(&none, &by("v", None)).unwrap().is_none());
+        assert!(indexed.find_in_index_order(&none, &FindOptions::default()).unwrap().is_none());
+
+        let two = FindOptions {
+            sort: vec![(String::from("v"), Direction::Ascending), (String::from("g"), Direction::Ascending)],
+            limit: Some(3),
+            ..FindOptions::default()
+        };
+        assert!(indexed.find_in_index_order(&none, &two).unwrap().is_none());
+
+        // another index picks the documents, so the sort is left to `arrange`
+        let mut c = indexed;
+        c.create_index("g");
+        assert!(c.find_in_index_order(&group_filter(), &by("v", Some(3))).unwrap().is_none());
+    }
+
+    fn group_filter() -> Document {
+        eq("g", Value::Int(1))
+    }
+
+    #[test]
+    fn a_bad_filter_is_an_error_through_the_index_too() {
+        let (_, indexed) = pair();
+        let options = FindOptions {
+            sort: vec![(String::from("v"), Direction::Ascending)],
+            limit: Some(3),
+            ..FindOptions::default()
+        };
+        assert!(indexed.find(&eq("$nope", Value::Int(1)), &options).is_err());
+        assert!(indexed.find(&eq("g", Value::Document(eq("$in", Value::Int(1)))), &options).is_err());
     }
 }

@@ -174,7 +174,7 @@ impl Database {
     }
 
     pub fn create_index(&mut self, collection: &str, field: &str) -> Result<bool, String> {
-        if field.split('.').any(|part| (part.is_empty() || part.starts_with('$'))) {
+        if field.split('.').any(|part| part.is_empty() || part.starts_with('$')) {
             return Err(String::from("bad index field"));
         }
         if !self.collection(collection).create_index(field) {

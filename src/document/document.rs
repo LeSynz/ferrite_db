@@ -33,7 +33,7 @@ impl Document {
     // Makes the documents on the way if they are not there. Fails if one of
     // them is something else, a number for instance.
     pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), String> {
-        if path.split('.').any(|part| (part.is_empty() || part.starts_with('$'))) {
+        if path.split('.').any(|part| part.is_empty() || part.starts_with('$')) {
             return Err(format!("{:?} is not a field name", path));
         }
 
