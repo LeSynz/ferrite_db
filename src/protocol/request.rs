@@ -30,6 +30,8 @@ pub enum Request {
         filter: Document,
         update: Document,
         limit: Option<usize>,
+        // insert a document if nothing matches
+        upsert: bool,
     },
     Delete {
         collection: String,
@@ -130,13 +132,30 @@ impl Request {
             }
             "count" => Ok(Request::Count { collection, filter: optional_filter(&msg)? }),
             "get" => Ok(Request::Get { collection, id: msg.id_field("id")? }),
-            "update" =>
+            "update" => {
+                let mut update = msg.doc_field("update")?;
+                // the array filters travel inside the update, so that the log keeps them
+                if let Some(filters) = msg.fields.get("arrayFilters") {
+                    if update.fields.contains_key("$arrayFilters") {
+                        return Err(Error::bad_request("arrayFilters is given twice"));
+                    }
+                    update.fields.insert("$arrayFilters", filters.clone());
+                }
+                let upsert = match msg.fields.get("upsert") {
+                    None => false,
+                    Some(Value::Bool(upsert)) => *upsert,
+                    Some(_) => {
+                        return Err(Error::bad_request("upsert must be true or false"));
+                    }
+                };
                 Ok(Request::Update {
                     collection,
                     filter: msg.doc_field("filter")?,
-                    update: msg.doc_field("update")?,
+                    update,
                     limit: whole_number(&msg, "limit", 1)?,
-                }),
+                    upsert,
+                })
+            }
             // by id, or by filter for all matches or the first `limit` of them
             "delete" => {
                 match (msg.fields.contains_key("id"), msg.fields.contains_key("filter")) {
@@ -312,11 +331,21 @@ pub fn write(db: &mut Database, request: Request) -> String {
         Request::Insert { collection, doc } => {
             db.insert(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
         }
-        Request::Update { collection, filter, update, limit } => {
-            db.update(&collection, &filter, &update, limit).map(|count| (
-                "count",
-                Value::Int(count as i64),
-            ))
+        Request::Update { collection, filter, update, limit, upsert } => {
+            return match db.update(&collection, &filter, &update, limit) {
+                Ok(0) if upsert => {
+                    match db.upsert(&collection, &filter, &update) {
+                        Ok(id) => {
+                            ok_all(
+                                vec![("count", Value::Int(1)), ("upserted", Value::ObjectId(id))]
+                            )
+                        }
+                        Err(e) => error(&e),
+                    }
+                }
+                Ok(count) => ok("count", Value::Int(count as i64)),
+                Err(e) => error(&e),
+            };
         }
         Request::Delete { collection, id } => {
             db.delete(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
@@ -355,8 +384,12 @@ pub fn write(db: &mut Database, request: Request) -> String {
 }
 
 fn ok(name: &str, value: Value) -> String {
-    let reply = Document::from_pairs(vec![("ok", Value::Bool(true)), (name, value)]);
-    to_json(&Value::Document(reply))
+    ok_all(vec![(name, value)])
+}
+
+fn ok_all(mut pairs: Vec<(&str, Value)>) -> String {
+    pairs.insert(0, ("ok", Value::Bool(true)));
+    to_json(&Value::Document(Document::from_pairs(pairs)))
 }
 
 pub fn authenticated() -> String {
@@ -1055,5 +1088,138 @@ mod tests {
             assert_eq!(needs(line), Role::Admin, "{}", line);
         }
         assert!(Role::Read < Role::ReadWrite && Role::ReadWrite < Role::Admin);
+    }
+
+    #[test]
+    fn array_filters_come_with_the_update_and_are_checked() {
+        let mut db = Database::new();
+        run(&mut db, r#"{"cmd":"insert","collection":"c","doc":{"n":1,"g":[1,5,9]}}"#);
+        let changed = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{"n":1},"update":{"$set":{"g.$[big]":0}},"arrayFilters":[{"big":{"$gte":5}}]}"#
+        );
+        assert!(succeeded(&changed), "{}", to_json(&Value::Document(changed)));
+        let found = run(&mut db, r#"{"cmd":"find","collection":"c","filter":{"g":[1,0,0]}}"#);
+        assert!(matches!(found.fields.get("docs"), Some(Value::Array(docs)) if docs.len() == 1));
+
+        let by_position = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{"g":0},"update":{"$inc":{"g.$":7}}}"#
+        );
+        assert!(succeeded(&by_position));
+        let found = run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"g":[1,7,0]}}"#);
+        assert!(matches!(found.fields.get("count"), Some(Value::Int(1))));
+
+        for line in [
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}}}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":[]}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":{"x":1}}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":[5]}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g":0}},"arrayFilters":[{"x":1}]}"#,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0},"$arrayFilters":[{"x":1}]},"arrayFilters":[{"x":1}]}"#,
+        ] {
+            let reply = run(&mut db, line);
+            assert!(!succeeded(&reply), "{}", line);
+        }
+        // and nothing was changed by the refused ones
+        let found = run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"g":[1,7,0]}}"#);
+        assert!(matches!(found.fields.get("count"), Some(Value::Int(1))));
+    }
+
+    fn reply_code(reply: &Document) -> String {
+        match reply.fields.get("code") {
+            Some(Value::String(code)) => code.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn an_update_with_upsert_makes_a_document_when_nothing_matches() {
+        let mut db = Database::new();
+        let made = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{"name":"a","n":{"$gt":0}},"update":{"$inc":{"visits":1},"$setOnInsert":{"born":true}},"upsert":true}"#
+        );
+        assert!(succeeded(&made));
+        assert!(matches!(made.fields.get("count"), Some(Value::Int(1))));
+        let Some(Value::ObjectId(id)) = made.fields.get("upserted") else { panic!("no id") };
+
+        let found = run(&mut db, r#"{"cmd":"find","collection":"c"}"#);
+        let Some(Value::Array(docs)) = found.fields.get("docs") else { panic!("no docs") };
+        assert_eq!(docs.len(), 1);
+        let Value::Document(doc) = &docs[0] else { panic!("not a document") };
+        assert_eq!(
+            to_json(&Value::Document(doc.clone())),
+            format!(r#"{{"_id":{{"$oid":"{}"}},"born":true,"name":"a","visits":1}}"#, id)
+        );
+
+        // the same again finds the document, changes it, and keeps $setOnInsert out of it
+        let again = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{"name":"a"},"update":{"$inc":{"visits":1},"$setOnInsert":{"born":false}},"upsert":true}"#
+        );
+        assert!(succeeded(&again));
+        assert!(matches!(again.fields.get("count"), Some(Value::Int(1))));
+        assert!(!again.fields.contains_key("upserted"));
+        let count = run(
+            &mut db,
+            r#"{"cmd":"count","collection":"c","filter":{"visits":2,"born":true}}"#
+        );
+        assert!(matches!(count.fields.get("count"), Some(Value::Int(1))));
+        let count = run(&mut db, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(matches!(count.fields.get("count"), Some(Value::Int(1))));
+    }
+
+    #[test]
+    fn without_upsert_nothing_is_made_and_a_filter_that_cannot_be_a_document_is_an_error() {
+        let mut db = Database::new();
+        for line in [
+            r#"{"cmd":"update","collection":"c","filter":{"a":1},"update":{"$set":{"b":1}}}"#,
+            r#"{"cmd":"update","collection":"c","filter":{"a":1},"update":{"$set":{"b":1}},"upsert":false}"#,
+        ] {
+            let reply = run(&mut db, line);
+            assert!(matches!(reply.fields.get("count"), Some(Value::Int(0))));
+        }
+        let count = run(&mut db, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(matches!(count.fields.get("count"), Some(Value::Int(0))));
+
+        for line in [
+            r#"{"cmd":"update","collection":"c","filter":{"a":1,"a.b":2},"update":{"$set":{"b":1}},"upsert":true}"#,
+            r#"{"cmd":"update","collection":"c","filter":{"a":{"$bad":1}},"update":{"$set":{"b":1}},"upsert":true}"#,
+            r#"{"cmd":"update","collection":"c","filter":{"a":1},"update":{"$push":{"a.$":1}},"upsert":true}"#,
+            r#"{"cmd":"update","collection":"c","filter":{"_id":5},"update":{"$set":{"b":1}},"upsert":true}"#,
+            r#"{"cmd":"update","collection":"c","filter":{"a":1},"update":{"$set":{"b.$[x]":1}},"upsert":true}"#,
+        ] {
+            let reply = run(&mut db, line);
+            assert!(!succeeded(&reply), "{}", line);
+        }
+        let count = run(&mut db, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(matches!(count.fields.get("count"), Some(Value::Int(0))));
+
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"a":1}},"upsert":"yes"}"#
+        );
+        assert_eq!(reply_code(&reply), "bad_request");
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"a":1}},"upsert":1}"#
+        );
+        assert_eq!(reply_code(&reply), "bad_request");
+    }
+
+    #[test]
+    fn an_upsert_can_name_the_id() {
+        let mut db = Database::new();
+        let id = "0123456789abcdef01234567";
+        let line =
+            format!(r#"{{"cmd":"update","collection":"c","filter":{{"_id":{{"$oid":"{}"}}}},"update":{{"$set":{{"x":1}}}},"upsert":true}}"#, id);
+        let made = run(&mut db, &line);
+        assert!(
+            matches!(made.fields.get("upserted"), Some(Value::ObjectId(found)) if found.to_string() == id)
+        );
+        let again = run(&mut db, &line);
+        assert!(!again.fields.contains_key("upserted"));
+        assert!(matches!(again.fields.get("count"), Some(Value::Int(1))));
     }
 }

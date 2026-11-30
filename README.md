@@ -16,11 +16,11 @@ A MongoDB-style document database server, written in Rust as a way to learn the 
 
 It runs as a TCP server. Each request and each response is one line of JSON.
 
-- Documents with nested values: null, bool, int, float, string, array, document, and an ObjectId `_id`
+- Documents with nested values: null, bool, int, float, string, array, document, a date (`{"$date": milliseconds}`), and an ObjectId `_id`
 - Databases with named collections, created on first use
 - Insert, get by id, find, update and delete
-- MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`
-- Update operators: `$set` and `$inc`
+- MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$exists`, `$not`, `$mod`, `$type`, `$regex` (with `$options` of `i`, `m`, `s`, `x`, also as an item of `$in` and `$nin`), `$and`, `$or`, and for arrays `$all`, `$size`, `$elemMatch`
+- Update operators: `$set`, `$inc`, `$mul`, `$min`, `$max`, `$unset`, `$rename`, `$push` (with `$each`, `$position`, `$sort` and `$slice`), `$addToSet`, `$pop`, `$pull`, `$pullAll`, `$bit` and `$currentDate`. `$setOnInsert`, and `"upsert": true` on an update, which inserts a document built from the equalities of the filter when nothing matches. Paths can use the positional `$`, `$[]` and `$[name]` with `arrayFilters` (which can have `$and` and `$or`), as in MongoDB
 - Users with roles, logging in with SCRAM-SHA-256, and a token for an admin
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
 - An append-only log, in a compact binary format with a checksum on every record, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
@@ -152,7 +152,7 @@ The first line on a connection has to start with `{`, or the connection is close
 
 A BSON wire format.
 
-Two dependencies, `rustls` for TLS and `ring` for its crypto, which SCRAM also uses. The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
+Three dependencies: `rustls` for TLS, `ring` for its crypto, which SCRAM also uses, and `regex` for `$regex`, which matches in time proportional to the text so no pattern can hang the server (patterns are limited to 4096 bytes and a compiled size of 1 MiB). The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
 
 ## Development
 

@@ -14,6 +14,7 @@ const STRING: u8 = 5;
 const ID: u8 = 6;
 const ARRAY: u8 = 7;
 const DOCUMENT: u8 = 8;
+const DATE: u8 = 9;
 
 // Numbers are little endian. A string is its length as a u32 and then its bytes, an
 // array or a document is its count as a u32 and then the items, and a document item
@@ -59,6 +60,10 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
         Value::ObjectId(id) => {
             out.push(ID);
             put_id(out, id);
+        }
+        Value::Date(ms) => {
+            out.push(DATE);
+            out.extend_from_slice(&ms.to_le_bytes());
         }
         Value::Array(items) => {
             out.push(ARRAY);
@@ -166,6 +171,10 @@ impl<'a> Reader<'a> {
             }
             STRING => Ok(Value::String(self.string()?)),
             ID => Ok(Value::ObjectId(self.id()?)),
+            DATE => {
+                let bytes = self.take(8)?;
+                Ok(Value::Date(i64::from_le_bytes(bytes.try_into().unwrap())))
+            }
             ARRAY => {
                 if depth + 1 > MAX_DEPTH {
                     return Err(Error::storage("values are nested too deep"));
@@ -240,6 +249,8 @@ mod tests {
                 ("text", Value::String(String::from("héllo 日本 😀 \"q\" \t \n \0"))),
                 ("empty", Value::String(String::new())),
                 ("id", Value::ObjectId(id)),
+                ("when", Value::Date(1_700_000_000_123)),
+                ("before", Value::Date(-62_135_596_800_000)),
                 (
                     "list",
                     Value::Array(

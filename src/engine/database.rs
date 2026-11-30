@@ -8,7 +8,14 @@ use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::query::filter::validate;
 use crate::query::find::FindOptions;
-use crate::query::update::validate_update;
+use crate::query::update::{
+    apply_validated,
+    now as now_ms,
+    stamp_time,
+    uses_filter,
+    validate_update,
+};
+use crate::query::upsert::{ for_insert, seed };
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
 use crate::users::{ check_name, Role, User };
 
@@ -227,6 +234,9 @@ impl Database {
         limit: Option<usize>
     ) -> Result<usize, Error> {
         self.writable()?;
+        // the time is decided here, so that the log has it and a replay gets the same
+        let stamped = stamp_time(update, now_ms())?;
+        let update = stamped.as_ref().unwrap_or(update);
         // a collection that is not there is not made for this, but a bad request is still one
         let Some(target) = self.collections.get_mut(collection) else {
             validate(filter)?;
@@ -236,7 +246,11 @@ impl Database {
         let ids = target.update(filter, update, limit)?;
         if !ids.is_empty() {
             // which documents a limit picks is not repeatable, so a replay gets the ids
-            let filter = if limit.is_some() { ids_filter(&ids) } else { filter.clone() };
+            let filter = if limit.is_some() {
+                logged_filter(&ids, filter, uses_filter(update))
+            } else {
+                filter.clone()
+            };
             self.log(Entry::Update {
                 collection: collection.to_string(),
                 filter,
@@ -244,6 +258,24 @@ impl Database {
             })?;
         }
         Ok(ids.len())
+    }
+
+    // The document an update makes when nothing matched, from the equalities in the filter
+    // and then the update, with $setOnInsert. It is inserted, and that is what is logged,
+    // so a replay needs neither the filter nor the update.
+    pub fn upsert(
+        &mut self,
+        collection: &str,
+        filter: &Document,
+        update: &Document
+    ) -> Result<ObjectId, Error> {
+        self.writable()?;
+        validate(filter)?;
+        validate_update(update)?;
+        let mut doc = seed(filter)?;
+        let for_new = for_insert(update);
+        apply_validated(&mut doc, for_new.as_ref().unwrap_or(update), filter)?;
+        self.insert(collection, doc)
     }
 
     pub fn delete(&mut self, collection: &str, id: &ObjectId) -> Result<bool, Error> {
@@ -313,6 +345,28 @@ impl Database {
             None => validate(filter).map(|_| Vec::new()),
         }
     }
+}
+
+// What is logged for an update with a limit: the ids, since which documents a limit picks
+// is not repeatable. With the positional $ the filter is needed as well, for it says which
+// element is meant, so it is kept next to the ids.
+fn logged_filter(ids: &[ObjectId], filter: &Document, with_filter: bool) -> Document {
+    let mut logged = ids_filter(ids);
+    if !with_filter {
+        return logged;
+    }
+    if filter.fields.contains_key("_id") {
+        return Document::from_pairs(
+            vec![(
+                "$and",
+                Value::Array(vec![Value::Document(logged), Value::Document(filter.clone())]),
+            )]
+        );
+    }
+    for (name, condition) in &filter.fields {
+        logged.fields.insert(name, condition.clone());
+    }
+    logged
 }
 
 // {"_id": {"$in": [ids]}}
@@ -1257,6 +1311,221 @@ mod tests {
         }
         let bytes = fs::read(&path).unwrap();
         assert!(!bytes.windows(7).any(|w| w == b"hunter2"));
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_new_update_operators_are_the_same_after_a_restart() {
+        let json = |text: &str| {
+            let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+                panic!("not a document")
+            };
+            doc
+        };
+        let everything = |db: &Database| {
+            let options = FindOptions::default();
+            let mut docs: Vec<String> = db
+                .find("c", &Document::new(), &options)
+                .unwrap()
+                .into_iter()
+                .map(|doc| crate::document::json::to_json(&Value::Document(doc.clone())))
+                .collect();
+            docs.sort();
+            docs
+        };
+
+        let path = temp_log("new_updates");
+        let before = {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            for text in [
+                r#"{"n":1,"tags":["a","b"],"k":{"x":1,"y":2}}"#,
+                r#"{"n":2,"tags":["b","c","b"],"k":{"x":3}}"#,
+                r#"{"n":3}"#,
+            ] {
+                db.insert("c", json(text)).unwrap();
+            }
+            db.create_index("c", "tags").unwrap();
+            let all = Document::new();
+            let updates = [
+                (all.clone(), r#"{"$mul":{"n":10},"$unset":{"k.x":""}}"#, None),
+                (json(r#"{"tags":"b"}"#), r#"{"$pull":{"tags":"b"},"$push":{"seen":1}}"#, None),
+                (all.clone(), r#"{"$push":{"log":{"$each":[1,2]}}}"#, Some(2)),
+                (json(r#"{"n":{"$mod":[20,0]}}"#), r#"{"$push":{"tags":"new"}}"#, None),
+                (all.clone(), r#"{"$addToSet":{"tags":{"$each":["b","extra"]}}}"#, None),
+                (all.clone(), r#"{"$min":{"n":15},"$rename":{"seen":"watched"}}"#, None),
+                (
+                    json(r#"{"tags":{"$regex":"^ex"}}"#),
+                    r#"{"$push":{"tags":{"$each":["z"],"$sort":-1,"$slice":3}},"$pop":{"log":-1}}"#,
+                    Some(2),
+                ),
+            ];
+            for (filter, update, limit) in updates {
+                db.update("c", &filter, &json(update), limit).unwrap();
+            }
+            everything(&db)
+        };
+        assert!(before.iter().any(|doc| doc.contains(r#""watched":[1]"#)));
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(everything(&db), before);
+        let by_tag = json(r#"{"tags":"new"}"#);
+        assert_eq!(db.count("c", &by_tag).unwrap(), 1);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_time_from_current_date_is_the_same_after_a_restart() {
+        let json = |text: &str| {
+            let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+                panic!("not a document")
+            };
+            doc
+        };
+        let seen = |db: &Database| {
+            let docs = db.find("c", &json(r#"{"a":1}"#), &FindOptions::default()).unwrap();
+            match docs[0].get_path("seen") {
+                Some(Value::Date(ms)) => *ms,
+                _ => panic!("no date"),
+            }
+        };
+
+        let path = temp_log("current_date");
+        let (first, second) = {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.insert("c", json(r#"{"a":1}"#)).unwrap();
+            db.insert("c", json(r#"{"a":2}"#)).unwrap();
+            db.create_index("c", "seen").unwrap();
+            db.update(
+                "c",
+                &json(r#"{"a":1}"#),
+                &json(r#"{"$currentDate":{"seen":true}}"#),
+                None
+            ).unwrap();
+            let first = seen(&db);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            db.update(
+                "c",
+                &json(r#"{"a":2}"#),
+                &json(r#"{"$currentDate":{"seen":true},"$inc":{"n":1}}"#),
+                None
+            ).unwrap();
+            (
+                first,
+                db
+                    .find("c", &json(r#"{"a":2}"#), &FindOptions::default())
+                    .unwrap()[0]
+                    .get_path("seen")
+                    .cloned(),
+            )
+        };
+        assert!(matches!(second, Some(Value::Date(ms)) if ms >= first + 20));
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(seen(&db), first);
+        // and it can be looked up and sorted, by the index
+        let by_date = json(&format!(r#"{{"seen":{{"$date":{}}}}}"#, first));
+        assert_eq!(db.count("c", &by_date).unwrap(), 1);
+        let mut options = FindOptions::default();
+        options.sort = vec![(String::from("seen"), crate::query::find::Direction::Descending)];
+        let docs = db.find("c", &Document::new(), &options).unwrap();
+        assert!(matches!(docs[0].get_path("a"), Some(Value::Int(2))));
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn positional_updates_are_the_same_after_a_restart() {
+        let json = |text: &str| {
+            let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+                panic!("not a document")
+            };
+            doc
+        };
+        let everything = |db: &Database| {
+            let mut docs: Vec<String> = db
+                .find("c", &Document::new(), &FindOptions::default())
+                .unwrap()
+                .into_iter()
+                .map(|doc| crate::document::json::to_json(&Value::Document(doc.clone())))
+                .collect();
+            docs.sort();
+            docs
+        };
+
+        let path = temp_log("positional");
+        let before = {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            for text in [
+                r#"{"n":1,"g":[10,20,30],"s":[{"k":1},{"k":2}]}"#,
+                r#"{"n":2,"g":[20,5],"s":[{"k":2}]}"#,
+                r#"{"n":3,"g":[20,20],"s":[]}"#,
+                r#"{"n":4,"g":[7]}"#,
+            ] {
+                db.insert("c", json(text)).unwrap();
+            }
+            db.create_index("c", "g").unwrap();
+
+            let all = Document::new();
+            let steps = [
+                (json(r#"{"g":20}"#), r#"{"$set":{"g.$":99}}"#, None),
+                // a limit logs the ids, and the filter next to them for the element
+                (json(r#"{"g":{"$gt":0}}"#), r#"{"$inc":{"g.$":1}}"#, Some(2)),
+                (json(r#"{"s.k":2}"#), r#"{"$set":{"s.$.found":true}}"#, Some(1)),
+                (json(r#"{"_id":{"$exists":true}}"#), r#"{"$inc":{"g.$":1}}"#, Some(1)),
+                (
+                    all.clone(),
+                    r#"{"$inc":{"g.$[big]":1000},"$arrayFilters":[{"big":{"$gt":50}}]}"#,
+                    None,
+                ),
+                (all.clone(), r#"{"$set":{"s.$[].seen":1}}"#, None),
+            ];
+            for (filter, update, limit) in steps {
+                // the last two can't be done to a document without the array, which is the test
+                let _ = db.update("c", &filter, &json(update), limit);
+            }
+            everything(&db)
+        };
+        assert!(before.iter().any(|doc| doc.contains(r#""found":true"#)));
+        let raised = |doc: &String| { doc.contains("1099") || doc.contains("1100") };
+        assert!(before.iter().any(raised));
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(everything(&db), before);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_upserted_document_is_the_same_after_a_restart_and_is_found_by_the_index() {
+        let json = |text: &str| {
+            let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+                panic!("not a document")
+            };
+            doc
+        };
+        let path = temp_log("upsert");
+        let (id, stamp) = {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            db.create_index("c", "name").unwrap();
+            let update = json(
+                r#"{"$inc":{"n":1},"$setOnInsert":{"first":true},"$currentDate":{"made":true}}"#
+            );
+            let filter = json(r#"{"name":"a","tags":[1,2]}"#);
+            assert_eq!(db.update("c", &filter, &update, None).unwrap(), 0);
+            let id = db.upsert("c", &filter, &update).unwrap();
+            let found = db.find("c", &json(r#"{"name":"a"}"#), &FindOptions::default()).unwrap();
+            assert_eq!(found.len(), 1);
+            let stamp = found[0].get_path("made").cloned();
+            assert!(matches!(stamp, Some(Value::Date(_))));
+            (id, stamp)
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        let doc = db.get("c", &id).unwrap();
+        assert!(doc.get_path("made") == stamp.as_ref());
+        assert!(matches!(doc.get_path("n"), Some(Value::Int(1))));
+        assert!(matches!(doc.get_path("first"), Some(Value::Bool(true))));
+        assert_eq!(db.count("c", &json(r#"{"name":"a"}"#)).unwrap(), 1);
         fs::remove_file(&path).unwrap();
     }
 }

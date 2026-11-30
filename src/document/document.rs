@@ -38,6 +38,42 @@ impl Document {
         Some(current)
     }
 
+    // like get_path, to change what it finds
+    pub fn get_path_mut(&mut self, path: &str) -> Option<&mut Value> {
+        let mut parts = path.split('.');
+        let mut current = self.fields.get_mut(parts.next()?)?;
+        for part in parts {
+            current = match current {
+                Value::Document(doc) => doc.fields.get_mut(part)?,
+                Value::Array(items) => items.get_mut(array_index(part)?)?,
+                _ => {
+                    return None;
+                }
+            };
+        }
+        Some(current)
+    }
+
+    // Takes a field away, if it is there. A position in an array becomes null instead,
+    // as in MongoDB, so that the others stay where they are.
+    pub fn remove_path(&mut self, path: &str) {
+        let Some((parent, last)) = path.rsplit_once('.') else {
+            self.fields.remove(path);
+            return;
+        };
+        match self.get_path_mut(parent) {
+            Some(Value::Document(doc)) => {
+                doc.fields.remove(last);
+            }
+            Some(Value::Array(items)) => {
+                if let Some(slot) = array_index(last).and_then(|i| items.get_mut(i)) {
+                    *slot = Value::Null;
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Every value a path leads to, for filters. Where the path goes into an
     // array it follows the position, if the part is a number, and also every
     // element that is a document: "items.price" is the price of every item.
@@ -136,7 +172,7 @@ pub fn bad_field_name(part: &str) -> bool {
 }
 
 // "0", "12", not "", "01" or "+1"
-fn array_index(part: &str) -> Option<usize> {
+pub fn array_index(part: &str) -> Option<usize> {
     let plain = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if !plain || (part.len() > 1 && part.starts_with('0')) {
         return None;

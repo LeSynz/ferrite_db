@@ -3,6 +3,11 @@ use std::cmp::Ordering;
 use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::value::Value;
+use std::sync::Arc;
+
+use regex::Regex;
+
+use super::pattern;
 
 pub fn matches(doc: &Document, filter: &Document) -> Result<bool, Error> {
     for (key, condition) in &filter.fields {
@@ -69,9 +74,47 @@ fn validate_operators(ops: &Document) -> Result<(), Error> {
     for (op, arg) in &ops.fields {
         match (op, arg) {
             ("$gt" | "$gte" | "$lt" | "$lte" | "$ne", _) => {}
-            ("$in" | "$all", Value::Array(_)) => {}
-            ("$in" | "$all", _) => {
+            ("$in" | "$nin", Value::Array(items)) => {
+                for item in items {
+                    regex_item(item)?;
+                }
+            }
+            ("$all", Value::Array(_)) => {}
+            ("$in" | "$nin" | "$all", _) => {
                 return Err(Error::invalid(format!("{} needs an array", op)));
+            }
+            ("$exists", Value::Bool(_)) => {}
+            ("$exists", _) => {
+                return Err(Error::invalid("$exists needs true or false"));
+            }
+            ("$not", Value::Document(inner)) if is_operator_doc(inner) => {
+                validate_operators(inner)?;
+            }
+            ("$not", _) => {
+                return Err(Error::invalid("$not needs a document of operators"));
+            }
+            ("$mod", Value::Array(pair)) if
+                matches!(pair.as_slice(), [Value::Int(d), Value::Int(_)] if *d != 0)
+            => {}
+            ("$mod", _) => {
+                return Err(
+                    Error::invalid("$mod needs [divisor, remainder], whole numbers, divisor not 0")
+                );
+            }
+            ("$type", names) => {
+                type_names(names)?;
+            }
+            ("$regex", Value::String(pattern)) => {
+                pattern::compile(pattern, regex_options(ops)?)?;
+            }
+            ("$regex", _) => {
+                return Err(Error::invalid("$regex needs a string"));
+            }
+            ("$options", _) if !ops.fields.contains_key("$regex") => {
+                return Err(Error::invalid("$options is for $regex"));
+            }
+            ("$options", _) => {
+                regex_options(ops)?;
             }
             ("$size", Value::Int(n)) if *n >= 0 => {}
             ("$size", _) => {
@@ -129,11 +172,37 @@ fn field_matches(values: &[&Value], condition: &Value) -> Result<bool, Error> {
 // $elemMatch it is not: the elements are looked at one at a time, not the ones in them.
 fn all_operators(values: &[&Value], ops: &Document, expand: bool) -> Result<bool, Error> {
     for (op, arg) in &ops.fields {
-        if !apply_operator(op, values, arg, expand)? {
+        let ok = match (op, arg) {
+            // $options is read with the $regex it belongs to
+            ("$options", _) => true,
+            ("$regex", Value::String(pattern)) => {
+                let re = pattern::compile(pattern, regex_options(ops)?)?;
+                any_value(values, expand, |value| {
+                    matches!(value, Value::String(text) if re.is_match(text))
+                })
+            }
+            ("$regex", _) => {
+                return Err(Error::invalid("$regex needs a string"));
+            }
+            _ => apply_operator(op, values, arg, expand)?,
+        };
+        if !ok {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+// the $options that go with a $regex, or none
+fn regex_options(ops: &Document) -> Result<&str, Error> {
+    match ops.fields.get("$options") {
+        None => Ok(""),
+        Some(Value::String(options)) => {
+            pattern::check_options(options)?;
+            Ok(options)
+        }
+        Some(_) => Err(Error::invalid("$options needs a string")),
+    }
 }
 
 // `expanded(values).any(test)`, without the iterator for the usual single plain value
@@ -169,16 +238,58 @@ fn apply_operator(op: &str, values: &[&Value], arg: &Value, expand: bool) -> Res
         "$ne" => Ok(!any_value(values, expand, |value| value.equals(arg))),
         "$in" =>
             match arg {
-                Value::Array(items) => {
-                    Ok(
-                        any_value(values, expand, |value|
-                            items.iter().any(|item| value.equals(item))
-                        )
-                    )
-                }
+                Value::Array(items) => in_list(values, expand, items),
                 _ => Err(Error::invalid("$in needs an array")),
             }
         // an empty list matches nothing, as in MongoDB
+        "$nin" =>
+            match arg {
+                Value::Array(items) => Ok(!in_list(values, expand, items)?),
+                _ => Err(Error::invalid("$nin needs an array")),
+            }
+        "$exists" =>
+            match arg {
+                Value::Bool(wanted) => Ok(values.is_empty() != *wanted),
+                _ => Err(Error::invalid("$exists needs true or false")),
+            }
+        "$not" =>
+            match arg {
+                Value::Document(ops) if is_operator_doc(ops) => {
+                    Ok(!all_operators(values, ops, expand)?)
+                }
+                _ => Err(Error::invalid("$not needs a document of operators")),
+            }
+        "$mod" =>
+            match arg {
+                Value::Array(pair) =>
+                    match pair.as_slice() {
+                        [Value::Int(divisor), Value::Int(remainder)] if *divisor != 0 => {
+                            Ok(
+                                any_value(values, expand, |value|
+                                    whole_part(value).is_some_and(
+                                        |n| n.checked_rem(*divisor).unwrap_or(0) == *remainder
+                                    )
+                                )
+                            )
+                        }
+                        _ =>
+                            Err(
+                                Error::invalid(
+                                    "$mod needs [divisor, remainder], whole numbers, divisor not 0"
+                                )
+                            ),
+                    }
+                _ =>
+                    Err(
+                        Error::invalid(
+                            "$mod needs [divisor, remainder], whole numbers, divisor not 0"
+                        )
+                    ),
+            }
+        "$type" => {
+            let names = type_names(arg)?;
+            Ok(any_value(values, expand, |value| names.iter().any(|name| is_type(value, name))))
+        }
         "$all" =>
             match arg {
                 Value::Array(items) if items.is_empty() => Ok(false),
@@ -211,6 +322,178 @@ fn apply_operator(op: &str, values: &[&Value], arg: &Value, expand: bool) -> Res
                 _ => Err(Error::invalid("$elemMatch needs a document")),
             }
         _ => Err(Error::invalid(format!("unknown operator {}", op))),
+    }
+}
+
+// An item of $in or $nin that is {"$regex": ..., "$options": ...} is a pattern to match,
+// as in MongoDB where it is a regular expression. Any other document is a value.
+fn regex_item(item: &Value) -> Result<Option<Arc<Regex>>, Error> {
+    let Value::Document(doc) = item else {
+        return Ok(None);
+    };
+    let Some(Value::String(pattern)) = doc.fields.get("$regex") else {
+        return Ok(None);
+    };
+    if doc.fields.keys().any(|key| key != "$regex" && key != "$options") {
+        return Ok(None);
+    }
+    pattern::compile(pattern, regex_options(doc)?).map(Some)
+}
+
+// whether any of the values is in the list, where an item that is a pattern is
+// matched and any other is compared
+fn in_list(values: &[&Value], expand: bool, items: &[Value]) -> Result<bool, Error> {
+    let mut patterns = Vec::new();
+    for item in items {
+        patterns.push(regex_item(item)?);
+    }
+    Ok(
+        any_value(values, expand, |value| {
+            items
+                .iter()
+                .zip(&patterns)
+                .any(|(item, pattern)| {
+                    match pattern {
+                        Some(re) => matches!(value, Value::String(text) if re.is_match(text)),
+                        None => value.equals(item),
+                    }
+                })
+        })
+    )
+}
+
+// The integer part of a number, for $mod. None for anything else, and for a float
+// that is not a number or doesn't fit.
+fn whole_part(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(n) => Some(*n),
+        Value::Float(n) if n.abs() < 9.2e18 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+const TYPE_NAMES: [&str; 10] = [
+    "null",
+    "bool",
+    "int",
+    "double",
+    "number",
+    "string",
+    "objectId",
+    "date",
+    "array",
+    "object",
+];
+
+// $type takes a name or a list of them
+fn type_names(arg: &Value) -> Result<Vec<&str>, Error> {
+    match arg {
+        Value::Array(names) if !names.is_empty() => names.iter().map(type_name).collect(),
+        other => Ok(vec![type_name(other)?]),
+    }
+}
+
+fn type_name(value: &Value) -> Result<&str, Error> {
+    match value {
+        Value::String(name) if TYPE_NAMES.contains(&name.as_str()) => Ok(name),
+        _ =>
+            Err(
+                Error::invalid(
+                    format!("$type needs one of {}, or a list of them", TYPE_NAMES.join(", "))
+                )
+            ),
+    }
+}
+
+fn is_type(value: &Value, name: &str) -> bool {
+    match (value, name) {
+        (Value::Null, "null") | (Value::Bool(_), "bool") | (Value::Int(_), "int") => true,
+        (Value::Float(_), "double") | (Value::String(_), "string") => true,
+        (Value::Int(_) | Value::Float(_), "number") => true,
+        (Value::ObjectId(_), "objectId") | (Value::Array(_), "array") => true,
+        (Value::Date(_), "date") => true,
+        (Value::Document(_), "object") => true,
+        _ => false,
+    }
+}
+
+// For the positional operators: whether an element meets a condition on the array it is
+// in. Operators are met by the element, and any other value is what it has to equal,
+// a document too (unlike $pull, where a document is a filter).
+pub fn element_test(item: &Value, condition: &Value) -> Result<bool, Error> {
+    match condition {
+        Value::Document(ops) if is_operator_doc(ops) => all_operators(&[item], ops, false),
+        _ => Ok(item.equals(condition)),
+    }
+}
+
+// The first element of an array that a condition on the array is about: for
+// {"grades": {"$gte": 8}} the first one that is 8 or more, and for $elemMatch the first
+// that meets all of it.
+pub fn first_element(items: &[Value], condition: &Value) -> Result<Option<usize>, Error> {
+    let elem_match = match condition {
+        Value::Document(ops) if is_operator_doc(ops) =>
+            match ops.fields.get("$elemMatch") {
+                Some(Value::Document(inner)) => Some(inner),
+                _ => None,
+            }
+        _ => None,
+    };
+    for (i, item) in items.iter().enumerate() {
+        let hit = match elem_match {
+            Some(inner) if is_operator_doc(inner) => all_operators(&[item], inner, false)?,
+            Some(inner) =>
+                match item {
+                    Value::Document(doc) => matches(doc, inner)?,
+                    _ => false,
+                }
+            None => element_test(item, condition)?,
+        };
+        if hit {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+// The same for a condition on a field of the elements: {"items.price": {"$gt": 5}}
+pub fn first_element_with(
+    items: &[Value],
+    field: &str,
+    condition: &Value
+) -> Result<Option<usize>, Error> {
+    let filter = Document::from_pairs(vec![(field, condition.clone())]);
+    for (i, item) in items.iter().enumerate() {
+        if let Value::Document(doc) = item {
+            if matches(doc, &filter)? {
+                return Ok(Some(i));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// For $pull: whether one element of an array is what a condition says. A value is
+// equal to it, a document of operators is met by it, and any other document is a
+// filter that an element that is a document has to match.
+pub fn element_matches(item: &Value, condition: &Value) -> Result<bool, Error> {
+    match condition {
+        Value::Document(ops) if is_operator_doc(ops) => all_operators(&[item], ops, false),
+        Value::Document(filter) =>
+            match item {
+                Value::Document(doc) => matches(doc, filter),
+                _ => Ok(false),
+            }
+        _ => Ok(item.equals(condition)),
+    }
+}
+
+// the same checks as for the filter, without an element
+pub fn validate_condition(condition: &Value) -> Result<(), Error> {
+    match condition {
+        Value::Document(ops) if is_operator_doc(ops) => validate_operators(ops),
+        Value::Document(filter) => validate(filter),
+        _ => Ok(()),
     }
 }
 
@@ -787,5 +1070,258 @@ mod tests {
         }
         let one = list(vec![Value::Document(Document::from_pairs(vec![("name", s("Dylan"))]))]);
         assert!(validate(&Document::from_pairs(vec![("$and", one)])).is_ok());
+    }
+
+    fn json(text: &str) -> Document {
+        let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+            panic!("not a document: {}", text)
+        };
+        doc
+    }
+
+    fn hit(doc: &str, filter: &str) -> bool {
+        matches(&json(doc), &json(filter)).unwrap()
+    }
+
+    #[test]
+    fn exists_is_about_the_field_being_there_whatever_it_holds() {
+        let doc = r#"{"a":1,"n":null,"x":{"y":2},"items":[{"price":5},{"name":"b"}]}"#;
+        assert!(hit(doc, r#"{"a":{"$exists":true}}"#));
+        assert!(!hit(doc, r#"{"a":{"$exists":false}}"#));
+        assert!(hit(doc, r#"{"b":{"$exists":false}}"#));
+        assert!(!hit(doc, r#"{"b":{"$exists":true}}"#));
+        // null is a value
+        assert!(hit(doc, r#"{"n":{"$exists":true}}"#));
+        assert!(hit(doc, r#"{"x.y":{"$exists":true}}"#));
+        assert!(hit(doc, r#"{"x.z":{"$exists":false}}"#));
+        assert!(hit(doc, r#"{"items.price":{"$exists":true}}"#));
+        assert!(hit(doc, r#"{"items.0.price":{"$exists":true}}"#));
+        assert!(hit(doc, r#"{"items.1.price":{"$exists":false}}"#));
+        assert!(hit(doc, r#"{"b":{"$exists":false},"a":{"$exists":true}}"#));
+    }
+
+    #[test]
+    fn nin_is_not_in_and_includes_documents_without_the_field() {
+        let doc = r#"{"a":1,"tags":["x","y"]}"#;
+        assert!(hit(doc, r#"{"a":{"$nin":[2,3]}}"#));
+        assert!(!hit(doc, r#"{"a":{"$nin":[3,1]}}"#));
+        assert!(hit(doc, r#"{"a":{"$nin":[]}}"#));
+        assert!(hit(doc, r#"{"b":{"$nin":[1]}}"#));
+        // 1.0 is 1
+        assert!(!hit(doc, r#"{"a":{"$nin":[1.0]}}"#));
+        // an array is out if any element is in
+        assert!(!hit(doc, r#"{"tags":{"$nin":["y","z"]}}"#));
+        assert!(hit(doc, r#"{"tags":{"$nin":["z"]}}"#));
+    }
+
+    #[test]
+    fn not_turns_a_set_of_operators_around() {
+        let doc = r#"{"a":10,"tags":[1,9]}"#;
+        assert!(hit(doc, r#"{"a":{"$not":{"$gt":50}}}"#));
+        assert!(!hit(doc, r#"{"a":{"$not":{"$gt":5}}}"#));
+        // all of them have to hold for the not to be false
+        assert!(hit(doc, r#"{"a":{"$not":{"$gt":5,"$lt":8}}}"#));
+        assert!(!hit(doc, r#"{"a":{"$not":{"$gt":5,"$lt":50}}}"#));
+        assert!(hit(doc, r#"{"missing":{"$not":{"$gt":5}}}"#));
+        assert!(hit(doc, r#"{"a":{"$not":{"$in":[1,2]}}}"#));
+        assert!(!hit(doc, r#"{"a":{"$not":{"$exists":true}}}"#));
+        assert!(hit(doc, r#"{"a":{"$not":{"$not":{"$gt":5}}}}"#));
+        // an array has an element above 5, so it is not "not above 5"
+        assert!(!hit(doc, r#"{"tags":{"$not":{"$gt":5}}}"#));
+        assert!(hit(doc, r#"{"tags":{"$not":{"$gt":50}}}"#));
+    }
+
+    #[test]
+    fn mod_takes_the_remainder_of_the_whole_part() {
+        let doc = r#"{"a":10,"f":10.7,"neg":-7,"s":"10","big":-9223372036854775808,"tags":[4,9]}"#;
+        assert!(hit(doc, r#"{"a":{"$mod":[3,1]}}"#));
+        assert!(!hit(doc, r#"{"a":{"$mod":[3,0]}}"#));
+        assert!(hit(doc, r#"{"a":{"$mod":[5,0]}}"#));
+        assert!(hit(doc, r#"{"f":{"$mod":[3,1]}}"#));
+        // the sign follows the number, as in MongoDB
+        assert!(hit(doc, r#"{"neg":{"$mod":[3,-1]}}"#));
+        assert!(!hit(doc, r#"{"neg":{"$mod":[3,2]}}"#));
+        assert!(!hit(doc, r#"{"s":{"$mod":[1,0]}}"#));
+        assert!(hit(doc, r#"{"tags":{"$mod":[5,4]}}"#));
+        // this one overflows in a plain %
+        assert!(hit(doc, r#"{"big":{"$mod":[-1,0]}}"#));
+        assert!(!hit(doc, r#"{"missing":{"$mod":[2,0]}}"#));
+    }
+
+    #[test]
+    fn type_matches_the_names_of_what_a_value_is() {
+        let doc =
+            r#"{"n":null,"b":true,"i":1,"d":1.5,"s":"x","o":{"$oid":"000000000000000000000001"},"l":["a",1],"x":{"k":1}}"#;
+        for (field, name) in [
+            ("n", "null"),
+            ("b", "bool"),
+            ("i", "int"),
+            ("d", "double"),
+            ("s", "string"),
+            ("o", "objectId"),
+            ("l", "array"),
+            ("x", "object"),
+            ("i", "number"),
+            ("d", "number"),
+        ] {
+            let yes = format!(r#"{{"{}":{{"$type":"{}"}}}}"#, field, name);
+            assert!(hit(doc, &yes), "{}", yes);
+        }
+        assert!(!hit(doc, r#"{"i":{"$type":"double"}}"#));
+        assert!(!hit(doc, r#"{"d":{"$type":"int"}}"#));
+        assert!(!hit(doc, r#"{"s":{"$type":"number"}}"#));
+        assert!(hit(doc, r#"{"s":{"$type":["int","string"]}}"#));
+        assert!(!hit(doc, r#"{"s":{"$type":["int","bool"]}}"#));
+        // the elements of an array count too
+        assert!(hit(doc, r#"{"l":{"$type":"string"}}"#));
+        assert!(hit(doc, r#"{"l":{"$type":"int"}}"#));
+        assert!(!hit(doc, r#"{"l":{"$type":"object"}}"#));
+        assert!(!hit(doc, r#"{"missing":{"$type":"null"}}"#));
+    }
+
+    #[test]
+    fn the_new_operators_work_inside_elem_match_and_with_each_other() {
+        let doc = r#"{"scores":[3,8,11],"a":5}"#;
+        assert!(hit(doc, r#"{"scores":{"$elemMatch":{"$mod":[2,0],"$gt":5}}}"#));
+        assert!(!hit(doc, r#"{"scores":{"$elemMatch":{"$mod":[2,0],"$gt":9}}}"#));
+        assert!(hit(doc, r#"{"scores":{"$elemMatch":{"$not":{"$lt":10}}}}"#));
+        assert!(hit(doc, r#"{"a":{"$exists":true,"$type":"int","$nin":[1],"$mod":[5,0]}}"#));
+        assert!(hit(doc, r#"{"$or":[{"a":{"$exists":false}},{"a":{"$not":{"$gt":9}}}]}"#));
+    }
+
+    #[test]
+    fn badly_shaped_new_operators_are_errors_even_when_nothing_could_match() {
+        for filter in [
+            r#"{"a":{"$exists":1}}"#,
+            r#"{"a":{"$exists":"yes"}}"#,
+            r#"{"a":{"$not":5}}"#,
+            r#"{"a":{"$not":{"b":1}}}"#,
+            r#"{"a":{"$not":{"$nope":1}}}"#,
+            r#"{"a":{"$not":{}}}"#,
+            r#"{"a":{"$nin":5}}"#,
+            r#"{"a":{"$mod":5}}"#,
+            r#"{"a":{"$mod":[3]}}"#,
+            r#"{"a":{"$mod":[3,1,0]}}"#,
+            r#"{"a":{"$mod":[0,1]}}"#,
+            r#"{"a":{"$mod":[1.5,0]}}"#,
+            r#"{"a":{"$mod":["3",0]}}"#,
+            r#"{"a":{"$type":"integer"}}"#,
+            r#"{"a":{"$type":5}}"#,
+            r#"{"a":{"$type":[]}}"#,
+            r#"{"a":{"$type":["int","nope"]}}"#,
+        ] {
+            assert!(validate(&json(filter)).is_err(), "{}", filter);
+            assert!(matches(&json(r#"{"a":1}"#), &json(filter)).is_err(), "{}", filter);
+        }
+        // inside $elemMatch, which only looks at arrays, so only validate sees it
+        assert!(validate(&json(r#"{"a":{"$elemMatch":{"$mod":[0,1]}}}"#)).is_err());
+        assert!(
+            validate(
+                &json(
+                    r#"{"a":{"$exists":true,"$not":{"$gt":1},"$type":["int"],"$mod":[2,1],"$nin":[1]}}"#
+                )
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn regex_matches_strings_anywhere_in_them_and_looks_at_array_elements() {
+        let doc =
+            r#"{"name":"Dylan Smith","n":5,"tags":["red","Blue"],"none":null,"x":{"y":"deep"}}"#;
+        assert!(hit(doc, r#"{"name":{"$regex":"Smith"}}"#));
+        assert!(hit(doc, r#"{"name":{"$regex":"^Dylan"}}"#));
+        assert!(!hit(doc, r#"{"name":{"$regex":"^Smith"}}"#));
+        assert!(hit(doc, r#"{"name":{"$regex":"S.ith$"}}"#));
+        assert!(hit(doc, r#"{"name":{"$regex":"\\s"}}"#));
+        assert!(!hit(doc, r#"{"name":{"$regex":"smith"}}"#));
+        assert!(hit(doc, r#"{"name":{"$regex":"smith","$options":"i"}}"#));
+        assert!(hit(doc, r#"{"x.y":{"$regex":"^dee"}}"#));
+        // an array matches if one element does
+        assert!(hit(doc, r#"{"tags":{"$regex":"^bl","$options":"i"}}"#));
+        assert!(!hit(doc, r#"{"tags":{"$regex":"^green"}}"#));
+        // what is not text is not matched, and neither is what is not there
+        assert!(!hit(doc, r#"{"n":{"$regex":"5"}}"#));
+        assert!(!hit(doc, r#"{"none":{"$regex":""}}"#));
+        assert!(!hit(doc, r#"{"missing":{"$regex":""}}"#));
+        assert!(hit(doc, r#"{"name":{"$regex":""}}"#));
+    }
+
+    #[test]
+    fn regex_goes_with_the_other_operators() {
+        let doc = r#"{"name":"Dylan","tags":["red","blue"]}"#;
+        assert!(hit(doc, r#"{"name":{"$not":{"$regex":"^S"}}}"#));
+        assert!(!hit(doc, r#"{"name":{"$not":{"$regex":"^D"}}}"#));
+        assert!(
+            hit(doc, r#"{"name":{"$regex":"yl","$exists":true,"$ne":"Sam","$type":"string"}}"#)
+        );
+        assert!(hit(doc, r#"{"missing":{"$not":{"$regex":"x"}}}"#));
+        assert!(hit(doc, r#"{"tags":{"$elemMatch":{"$regex":"^b","$options":"i"}}}"#));
+        assert!(!hit(doc, r#"{"tags":{"$elemMatch":{"$regex":"^g"}}}"#));
+        assert!(hit(doc, r#"{"$or":[{"name":{"$regex":"^S"}},{"tags":{"$regex":"ed$"}}]}"#));
+        // $options on its own is nothing, $regex without it is fine
+        assert!(hit(doc, r#"{"name":{"$regex":"Dylan","$options":""}}"#));
+    }
+
+    #[test]
+    fn a_bad_regex_is_an_error_even_when_nothing_could_match() {
+        for filter in [
+            r#"{"a":{"$regex":"("}}"#,
+            r#"{"a":{"$regex":5}}"#,
+            r#"{"a":{"$regex":null}}"#,
+            r#"{"a":{"$regex":"a","$options":"g"}}"#,
+            r#"{"a":{"$regex":"a","$options":5}}"#,
+            r#"{"a":{"$options":"i"}}"#,
+            r#"{"a":{"$not":{"$regex":"["}}}"#,
+            r#"{"a":{"$elemMatch":{"$regex":"("}}}"#,
+            r#"{"$or":[{"a":{"$regex":"("}}]}"#,
+        ] {
+            assert!(validate(&json(filter)).is_err(), "{}", filter);
+        }
+        for filter in [r#"{"a":{"$regex":"("}}"#, r#"{"a":{"$regex":"a","$options":"g"}}"#] {
+            assert!(matches(&json(r#"{"a":"x"}"#), &json(filter)).is_err(), "{}", filter);
+        }
+        assert!(validate(&json(r#"{"a":{"$regex":"^a.*b$","$options":"imsx"}}"#)).is_ok());
+    }
+
+    #[test]
+    fn dates_are_compared_with_dates_and_have_a_type() {
+        let doc = r#"{"d":{"$date":1000},"n":1000,"list":[{"$date":5},{"$date":2000}]}"#;
+        assert!(hit(doc, r#"{"d":{"$date":1000}}"#));
+        assert!(!hit(doc, r#"{"d":{"$date":1001}}"#));
+        assert!(hit(doc, r#"{"d":{"$gt":{"$date":999}}}"#));
+        assert!(!hit(doc, r#"{"d":{"$gt":{"$date":1000}}}"#));
+        assert!(hit(doc, r#"{"d":{"$gte":{"$date":1000},"$lt":{"$date":1001}}}"#));
+        assert!(hit(doc, r#"{"d":{"$in":[{"$date":1},{"$date":1000}]}}"#));
+        assert!(hit(doc, r#"{"list":{"$gt":{"$date":1999}}}"#));
+        assert!(hit(doc, r#"{"d":{"$type":"date"}}"#));
+        assert!(hit(doc, r#"{"list":{"$type":"date"}}"#));
+        assert!(!hit(doc, r#"{"n":{"$type":"date"}}"#));
+        // a number is not a date, whatever it holds
+        assert!(!hit(doc, r#"{"d":1000}"#));
+        assert!(!hit(doc, r#"{"n":{"$date":1000}}"#));
+        assert!(!hit(doc, r#"{"d":{"$gt":0}}"#));
+        assert!(!hit(doc, r#"{"n":{"$gt":{"$date":0}}}"#));
+    }
+
+    #[test]
+    fn regex_items_in_in_and_nin_are_patterns() {
+        let doc = r#"{"name":"Dylan","tags":["red","blue"],"n":5}"#;
+        assert!(hit(doc, r#"{"name":{"$in":[{"$regex":"^Dy"},"Sam"]}}"#));
+        assert!(hit(doc, r#"{"name":{"$in":["Dylan",{"$regex":"^X"}]}}"#));
+        assert!(!hit(doc, r#"{"name":{"$in":[{"$regex":"^X"},"Sam"]}}"#));
+        assert!(hit(doc, r#"{"name":{"$in":[{"$regex":"^dylan$","$options":"i"}]}}"#));
+        assert!(hit(doc, r#"{"tags":{"$in":[{"$regex":"^bl"}]}}"#));
+        assert!(!hit(doc, r#"{"name":{"$nin":[{"$regex":"^Dy"}]}}"#));
+        assert!(hit(doc, r#"{"name":{"$nin":[{"$regex":"^X"},"Sam"]}}"#));
+        assert!(hit(doc, r#"{"missing":{"$nin":[{"$regex":"^X"}]}}"#));
+        assert!(!hit(doc, r#"{"n":{"$in":[{"$regex":"5"}]}}"#));
+        // a document that has other things in it is a value
+        assert!(!hit(doc, r#"{"name":{"$in":[{"$regex":"^Dy","x":1}]}}"#));
+        assert!(
+            hit(r#"{"v":{"$regex":"^Dy","x":1}}"#, r#"{"v":{"$in":[{"$regex":"^Dy","x":1}]}}"#)
+        );
+        assert!(validate(&json(r#"{"a":{"$in":[{"$regex":"("}]}}"#)).is_err());
+        assert!(validate(&json(r#"{"a":{"$nin":[{"$regex":"a","$options":"g"}]}}"#)).is_err());
+        assert!(validate(&json(r#"{"a":{"$in":[{"$regex":"a"},1,"x"]}}"#)).is_ok());
     }
 }

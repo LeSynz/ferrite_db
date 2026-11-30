@@ -1,7 +1,31 @@
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::time::{ SystemTime, UNIX_EPOCH };
+
 use crate::error::Error;
 use crate::document::json::MAX_DOC_DEPTH;
-use crate::document::document::{ Document, bad_field_name };
+use crate::document::document::{ Document, array_index, bad_field_name };
 use crate::document::value::Value;
+use crate::query::filter::{ element_matches, validate_condition };
+use crate::query::positional::{ self, ArrayFilters, Context };
+
+const UPDATE_OPS: [&str; 15] = [
+    "$set",
+    "$setOnInsert",
+    "$inc",
+    "$mul",
+    "$min",
+    "$max",
+    "$unset",
+    "$rename",
+    "$currentDate",
+    "$bit",
+    "$push",
+    "$addToSet",
+    "$pop",
+    "$pull",
+    "$pullAll",
+];
 
 // Checks an update without a document, so a bad one is an error even when nothing
 // matches, and so that the order the operators and fields happen to be in can't
@@ -10,39 +34,109 @@ use crate::document::value::Value;
 // and a replay of the log might not do the same as the original, so they are refused.
 pub fn validate_update(update: &Document) -> Result<(), Error> {
     let mut paths: Vec<Vec<&str>> = Vec::new();
+    let filters = ArrayFilters::parse(update)?;
+    let mut used: HashSet<&str> = HashSet::new();
+    let mut positional = false;
 
     for (op, arg) in &update.fields {
+        if op == positional::FILTERS {
+            continue;
+        }
         let Value::Document(targets) = arg else {
             return Err(Error::invalid(format!("{} needs a document", op)));
         };
-        if op != "$set" && op != "$inc" {
+        if !UPDATE_OPS.contains(&op) {
             return Err(Error::invalid(format!("unknown operator {}", op)));
         }
 
         for (name, value) in &targets.fields {
             let parts: Vec<&str> = name.split('.').collect();
-            if parts.iter().copied().any(bad_field_name) {
-                return Err(Error::invalid(format!("{:?} is not a field name", name)));
+            let info = positional::check_path(name, &parts)?;
+            if info.positional && op == "$rename" {
+                return Err(Error::invalid("$rename can't use a positional operator"));
             }
+            positional |= info.positional;
+            used.extend(info.identifiers);
             if parts[0] == "_id" {
                 return Err(Error::invalid("_id cannot be changed"));
             }
 
             // the value ends up that many arrays and documents down
             let depth = match op {
-                "$set" => {
+                "$set" | "$setOnInsert" | "$min" | "$max" => {
                     value.check_names()?;
                     value.depth()
                 }
+                "$unset" => 0,
+                "$pull" => {
+                    validate_condition(value)?;
+                    0
+                }
+                "$currentDate" => {
+                    current_date(value)?;
+                    0
+                }
+                "$bit" => {
+                    bit_operation(value)?;
+                    0
+                }
+                "$pullAll" => {
+                    if !matches!(value, Value::Array(_)) {
+                        return Err(Error::invalid(format!("$pullAll needs an array for {}", name)));
+                    }
+                    0
+                }
+                "$pop" => {
+                    if !matches!(value, Value::Int(1 | -1)) {
+                        return Err(Error::invalid(format!("$pop needs 1 or -1 for {}", name)));
+                    }
+                    0
+                }
+                "$rename" => {
+                    // the value that moves has a depth that only a document can tell, and
+                    // set_path checks it when it is put down
+                    paths.push(rename_target(name, &parts, value)?);
+                    0
+                }
+                // the values go into an array, one level down
+                "$push" | "$addToSet" => {
+                    let mut deepest = 0;
+                    for item in push_spec(value, op)?.values {
+                        item.check_names()?;
+                        deepest = deepest.max(item.depth());
+                    }
+                    deepest + 1
+                }
                 _ if matches!(value, Value::Int(_) | Value::Float(_)) => 0,
                 _ => {
-                    return Err(Error::invalid(format!("$inc needs a number for {}", name)));
+                    return Err(Error::invalid(format!("{} needs a number for {}", op, name)));
                 }
             };
             if parts.len() + depth > MAX_DOC_DEPTH {
                 return Err(Error::limit(format!("{:?} would nest the document too deeply", name)));
             }
             paths.push(parts);
+        }
+    }
+
+    let known = filters.identifiers();
+    if let Some(id) = used.iter().find(|id| !known.contains(**id)) {
+        return Err(Error::invalid(format!("there is no array filter for {}", id)));
+    }
+    if let Some(id) = known.iter().find(|id| !used.contains(**id)) {
+        return Err(Error::invalid(format!("the array filter for {} is not used", id)));
+    }
+
+    // With a positional operator one path can be about many elements, so a position and a
+    // positional part are taken to be the same, for the check below, and a few updates
+    // that don't clash are refused too: items.0.a with items.1.b.
+    if positional {
+        for path in &mut paths {
+            for part in path.iter_mut() {
+                if positional::is_positional(part) || array_index(part).is_some() {
+                    *part = "*";
+                }
+            }
         }
     }
 
@@ -68,24 +162,97 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
 #[cfg(test)]
 pub fn apply_update(doc: &mut Document, update: &Document) -> Result<(), Error> {
     validate_update(update)?;
-    apply_validated(doc, update)
+    apply_validated(doc, update, &Document::new())
 }
 
-// For a caller that has already run validate_update, once for many documents.
-pub fn apply_validated(doc: &mut Document, update: &Document) -> Result<(), Error> {
+// whether an update has a path with the positional $, which is worked out from the filter
+// that found the document, so a log that replays it needs that filter
+pub fn uses_filter(update: &Document) -> bool {
+    update.fields
+        .iter()
+        .any(|(op, targets)| {
+            op != positional::FILTERS &&
+                matches!(targets, Value::Document(targets) if targets.fields.keys().any(|name| name.split('.').any(|part| part == "$")))
+        })
+}
+
+// For a caller that has already run validate_update, once for many documents. `filter`
+// is the one that found the document, for the positional $.
+pub fn apply_validated(
+    doc: &mut Document,
+    update: &Document,
+    filter: &Document
+) -> Result<(), Error> {
+    let has_positional = update.fields
+        .iter()
+        .any(|(op, targets)| {
+            op != positional::FILTERS &&
+                matches!(targets, Value::Document(targets) if targets.fields.keys().any(|name| name.split('.').any(positional::is_positional)))
+        });
+
+    if !has_positional {
+        for (op, arg) in &update.fields {
+            let Value::Document(targets) = arg else {
+                return Err(Error::invalid(format!("{} needs a document", op)));
+            };
+            for (name, value) in &targets.fields {
+                apply_one(doc, op, name, value)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // All the paths are worked out first, against the document as it is, so that what
+    // one target does can't change which elements another is about.
+    let filters = ArrayFilters::parse(update)?;
+    let context = Context { filter, array_filters: &filters };
+    let mut work: Vec<(&str, String, &Value)> = Vec::new();
     for (op, arg) in &update.fields {
+        if op == positional::FILTERS {
+            continue;
+        }
         let Value::Document(targets) = arg else {
             return Err(Error::invalid(format!("{} needs a document", op)));
         };
-
         for (name, value) in &targets.fields {
-            match op {
-                "$set" => doc.set_path(name, value.clone())?,
-                "$inc" => increment(doc, name, value)?,
-                _ => {
-                    return Err(Error::invalid(format!("unknown operator {}", op)));
+            if name.split('.').any(positional::is_positional) {
+                for path in positional::expand(doc, name, &context)? {
+                    work.push((op, path, value));
                 }
+            } else {
+                work.push((op, name.to_string(), value));
             }
+        }
+    }
+    for (op, path, value) in work {
+        apply_one(doc, op, &path, value)?;
+    }
+    Ok(())
+}
+
+fn apply_one(doc: &mut Document, op: &str, name: &str, value: &Value) -> Result<(), Error> {
+    match op {
+        "$set" => doc.set_path(name, value.clone())?,
+        // only when an upsert makes a document, where it is a $set, see upsert.rs
+        "$setOnInsert" => {}
+        "$inc" => increment(doc, name, value)?,
+        "$mul" => multiply(doc, name, value)?,
+        "$unset" => doc.remove_path(name),
+        "$push" => push(doc, name, value, false)?,
+        "$addToSet" => push(doc, name, value, true)?,
+        "$pull" => pull(doc, name, value)?,
+        "$pullAll" => pull_all(doc, name, value)?,
+        "$currentDate" => {
+            current_date(value)?;
+            doc.set_path(name, Value::Date(now()))?;
+        }
+        "$bit" => bit(doc, name, value)?,
+        "$pop" => pop(doc, name, value)?,
+        "$min" => keep(doc, name, value, Ordering::Less)?,
+        "$max" => keep(doc, name, value, Ordering::Greater)?,
+        "$rename" => rename(doc, name, value)?,
+        _ => {
+            return Err(Error::invalid(format!("unknown operator {}", op)));
         }
     }
     Ok(())
@@ -109,6 +276,353 @@ fn increment(doc: &mut Document, name: &str, amount: &Value) -> Result<(), Error
         return Err(Error::invalid(format!("$inc on {} is out of range", name)));
     }
     doc.set_path(name, new_value)
+}
+
+// the numbers a $mul makes have to be numbers
+fn multiply(doc: &mut Document, name: &str, factor: &Value) -> Result<(), Error> {
+    let new_value = match (doc.get_path(name), factor) {
+        // as in MongoDB, a missing field is 0 of the factor's kind
+        (None, Value::Int(_)) => Value::Int(0),
+        (None, Value::Float(_)) => Value::Float(0.0),
+        (Some(Value::Int(a)), Value::Int(b)) => {
+            Value::Int(a.checked_mul(*b).ok_or_else(|| Error::invalid("integer overflow"))?)
+        }
+        (Some(Value::Int(a)), Value::Float(b)) => Value::Float((*a as f64) * b),
+        (Some(Value::Float(a)), Value::Int(b)) => Value::Float(a * (*b as f64)),
+        (Some(Value::Float(a)), Value::Float(b)) => Value::Float(a * b),
+        _ => {
+            return Err(Error::invalid(format!("cannot $mul field {}", name)));
+        }
+    };
+
+    if matches!(new_value, Value::Float(n) if !n.is_finite()) {
+        return Err(Error::invalid(format!("$mul on {} is out of range", name)));
+    }
+    doc.set_path(name, new_value)
+}
+
+// What $push and $addToSet add, and what else to do to the array.
+struct Push<'a> {
+    values: Vec<&'a Value>,
+    position: Option<i64>,
+    slice: Option<i64>,
+    // true for ascending, and the field of the elements to sort by
+    sort: Option<(bool, Option<&'a str>)>,
+}
+
+// The value to add, or {"$each": [...]} with modifiers next to it. $addToSet has $each
+// and no more. A document with names that start with a $ has to be $each, or the value
+// pushed would be one that can't be stored.
+fn push_spec<'a>(arg: &'a Value, op: &str) -> Result<Push<'a>, Error> {
+    let mut spec = Push { values: Vec::new(), position: None, slice: None, sort: None };
+    let Value::Document(modifiers) = arg else {
+        spec.values.push(arg);
+        return Ok(spec);
+    };
+    let Some(each) = modifiers.fields.get("$each") else {
+        spec.values.push(arg);
+        return Ok(spec);
+    };
+
+    let Value::Array(items) = each else {
+        return Err(Error::invalid("$each needs an array"));
+    };
+    spec.values = items.iter().collect();
+
+    for (name, value) in &modifiers.fields {
+        match (name, value) {
+            ("$each", _) => {}
+            ("$position" | "$slice" | "$sort", _) if op == "$addToSet" => {
+                return Err(Error::invalid(format!("$addToSet takes $each and no {}", name)));
+            }
+            ("$position", Value::Int(n)) => {
+                spec.position = Some(*n);
+            }
+            ("$slice", Value::Int(n)) => {
+                spec.slice = Some(*n);
+            }
+            ("$sort", Value::Int(direction @ (1 | -1))) => {
+                spec.sort = Some((*direction == 1, None));
+            }
+            ("$sort", Value::Document(by)) if by.fields.len() == 1 => {
+                // one field, since a document has no order of its fields to sort by
+                if let Some((field, Value::Int(direction @ (1 | -1)))) = by.fields.iter().next() {
+                    spec.sort = Some((*direction == 1, Some(field)));
+                } else {
+                    return Err(Error::invalid("$sort takes 1, -1 or {field: 1 or -1}"));
+                }
+            }
+            ("$position" | "$slice", _) => {
+                return Err(Error::invalid(format!("{} needs a whole number", name)));
+            }
+            ("$sort", _) => {
+                return Err(Error::invalid("$sort takes 1, -1 or {field: 1 or -1}, one field"));
+            }
+            _ => {
+                return Err(Error::invalid(format!("{} is not a modifier of {}", name, op)));
+            }
+        }
+    }
+    Ok(spec)
+}
+
+fn push(doc: &mut Document, name: &str, arg: &Value, unique: bool) -> Result<(), Error> {
+    let spec = push_spec(arg, if unique { "$addToSet" } else { "$push" })?;
+    match doc.get_path_mut(name) {
+        Some(Value::Array(items)) => {
+            add(items, &spec, unique);
+            Ok(())
+        }
+        Some(_) => {
+            let op = if unique { "$addToSet" } else { "$push" };
+            Err(Error::invalid(format!("cannot {} to field {}, it is not an array", op, name)))
+        }
+        None => {
+            let mut items = Vec::new();
+            add(&mut items, &spec, unique);
+            doc.set_path(name, Value::Array(items))
+        }
+    }
+}
+
+// Puts in the values, then sorts, then cuts, in that order, as MongoDB does. Sorting
+// goes by the order of values that sorting a `find` has, which is total, so the same
+// array comes out of it every time, which a replay of the log needs.
+fn add(items: &mut Vec<Value>, spec: &Push, unique: bool) {
+    if unique {
+        for value in &spec.values {
+            if !items.iter().any(|item| item.equals(value)) {
+                items.push((*value).clone());
+            }
+        }
+        return;
+    }
+
+    let at = match spec.position {
+        None => items.len(),
+        Some(n) if n >= 0 => (n as usize).min(items.len()),
+        Some(n) => items.len().saturating_sub(n.unsigned_abs() as usize),
+    };
+    items.splice(
+        at..at,
+        spec.values.iter().map(|value| (*value).clone())
+    );
+
+    if let Some((ascending, field)) = spec.sort {
+        let key = |value: &Value| {
+            match (field, value) {
+                (Some(field), Value::Document(doc)) =>
+                    doc.get_path(field).cloned().unwrap_or(Value::Null),
+                (Some(_), _) => Value::Null,
+                (None, value) => value.clone(),
+            }
+        };
+        items.sort_by(|a, b| {
+            let order = key(a).sort_cmp(&key(b));
+            if ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+    }
+
+    match spec.slice {
+        Some(n) if n >= 0 => items.truncate(n as usize),
+        Some(n) => {
+            let drop = items.len().saturating_sub(n.unsigned_abs() as usize);
+            items.drain(..drop);
+        }
+        None => {}
+    }
+}
+
+// milliseconds since 1970
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+// true, or {"$type": "date"}, the only kind of time there is
+fn current_date(arg: &Value) -> Result<(), Error> {
+    let date_type = |spec: &Document| {
+        spec.fields.len() == 1 &&
+            matches!(spec.fields.get("$type"), Some(Value::String(kind)) if kind == "date")
+    };
+    match arg {
+        Value::Bool(true) => Ok(()),
+        Value::Document(spec) if date_type(spec) => Ok(()),
+        _ => Err(Error::invalid("$currentDate needs true or {\"$type\": \"date\"}")),
+    }
+}
+
+// Makes an update that has $currentDate fit to be logged. A log is replayed later, and
+// then now is another time, so the time is put in before the update is applied, as a
+// $set of one date, and the same is in the log. None if there is nothing to change.
+pub fn stamp_time(update: &Document, at: i64) -> Result<Option<Document>, Error> {
+    let Some(Value::Document(targets)) = update.fields.get("$currentDate") else {
+        return Ok(None);
+    };
+    let mut set = match update.fields.get("$set") {
+        None => Document::new(),
+        Some(Value::Document(set)) => set.clone(),
+        // validate_update names what is wrong with it
+        Some(_) => {
+            return Ok(None);
+        }
+    };
+    for (name, arg) in &targets.fields {
+        current_date(arg)?;
+        set.fields.insert(name, Value::Date(at));
+    }
+
+    let mut stamped = update.clone();
+    stamped.fields.remove("$currentDate");
+    stamped.fields.insert("$set", Value::Document(set));
+    Ok(Some(stamped))
+}
+
+fn pull_all(doc: &mut Document, name: &str, wanted: &Value) -> Result<(), Error> {
+    let Value::Array(wanted) = wanted else {
+        return Err(Error::invalid("$pullAll needs an array"));
+    };
+    match doc.get_path_mut(name) {
+        Some(Value::Array(items)) => {
+            items.retain(|item| !wanted.iter().any(|value| item.equals(value)));
+            Ok(())
+        }
+        Some(_) =>
+            Err(Error::invalid(format!("cannot $pullAll from field {}, it is not an array", name))),
+        None => Ok(()),
+    }
+}
+
+// {"and": n}, {"or": n} or {"xor": n}. One only, since the fields of a document have
+// no order to say which comes first.
+fn bit_operation(arg: &Value) -> Result<(&str, i64), Error> {
+    if let Value::Document(spec) = arg {
+        if let (1, Some((name, Value::Int(n)))) = (spec.fields.len(), spec.fields.iter().next()) {
+            if matches!(name, "and" | "or" | "xor") {
+                return Ok((name, *n));
+            }
+        }
+    }
+    Err(Error::invalid("$bit needs {\"and\": n}, {\"or\": n} or {\"xor\": n}, with a whole number"))
+}
+
+// a missing field is 0, as in MongoDB
+fn bit(doc: &mut Document, name: &str, arg: &Value) -> Result<(), Error> {
+    let (how, n) = bit_operation(arg)?;
+    let current = match doc.get_path(name) {
+        None => 0,
+        Some(Value::Int(current)) => *current,
+        Some(_) => {
+            return Err(
+                Error::invalid(format!("cannot $bit field {}, it is not a whole number", name))
+            );
+        }
+    };
+    let result = match how {
+        "and" => current & n,
+        "or" => current | n,
+        _ => current ^ n,
+    };
+    doc.set_path(name, Value::Int(result))
+}
+
+fn pop(doc: &mut Document, name: &str, which: &Value) -> Result<(), Error> {
+    match doc.get_path_mut(name) {
+        Some(Value::Array(items)) => {
+            if !items.is_empty() {
+                if matches!(which, Value::Int(1)) {
+                    items.pop();
+                } else {
+                    items.remove(0);
+                }
+            }
+            Ok(())
+        }
+        Some(_) =>
+            Err(Error::invalid(format!("cannot $pop from field {}, it is not an array", name))),
+        None => Ok(()),
+    }
+}
+
+// $min and $max: the value goes in if there is none, or if it is the one that comes
+// first (last) in the order of sorting, so any two values can be compared.
+fn keep(doc: &mut Document, name: &str, value: &Value, replaces: Ordering) -> Result<(), Error> {
+    match doc.get_path(name) {
+        Some(current) if value.sort_cmp(current) != replaces => Ok(()),
+        _ => doc.set_path(name, value.clone()),
+    }
+}
+
+// A name that is a number could be a position in an array, which can't be renamed.
+fn rename_target<'a>(name: &str, parts: &[&str], target: &'a Value) -> Result<Vec<&'a str>, Error> {
+    let Value::String(new) = target else {
+        return Err(Error::invalid(format!("$rename needs the new name of {} as a string", name)));
+    };
+    let new_parts: Vec<&str> = new.split('.').collect();
+    let position = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if new_parts.iter().copied().any(bad_field_name) {
+        return Err(Error::invalid(format!("{:?} is not a field name", new)));
+    }
+    if new_parts[0] == "_id" {
+        return Err(Error::invalid("_id cannot be changed"));
+    }
+    if parts.iter().any(position) || new_parts.iter().any(position) {
+        return Err(Error::invalid("a position in an array can't be renamed"));
+    }
+    if name == new {
+        return Err(Error::invalid(format!("$rename of {} to the same name", name)));
+    }
+    Ok(new_parts)
+}
+
+// Moves the value, and overwrites what the new name had. A field that isn't there is
+// left alone. It doesn't go through arrays, since which element is meant is not clear.
+fn rename(doc: &mut Document, name: &str, target: &Value) -> Result<(), Error> {
+    let Value::String(new) = target else {
+        return Err(Error::invalid("$rename needs a string"));
+    };
+    match take(doc, name)? {
+        Some(value) => doc.set_path(new, value),
+        None => Ok(()),
+    }
+}
+
+fn take(doc: &mut Document, path: &str) -> Result<Option<Value>, Error> {
+    let Some((first, rest)) = path.split_once('.') else {
+        return Ok(doc.fields.remove(path));
+    };
+    match doc.fields.get_mut(first) {
+        Some(Value::Document(inner)) => take(inner, rest),
+        Some(Value::Array(_)) =>
+            Err(Error::invalid(format!("cannot $rename {}, it goes through an array", path))),
+        _ => Ok(None),
+    }
+}
+
+fn pull(doc: &mut Document, name: &str, condition: &Value) -> Result<(), Error> {
+    match doc.get_path_mut(name) {
+        Some(Value::Array(items)) => {
+            let mut failure = None;
+            items.retain(|item| {
+                match element_matches(item, condition) {
+                    Ok(hit) => !hit,
+                    Err(e) => {
+                        failure = Some(e);
+                        true
+                    }
+                }
+            });
+            failure.map_or(Ok(()), Err)
+        }
+        Some(_) =>
+            Err(Error::invalid(format!("cannot $pull from field {}, it is not an array", name))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -490,5 +1004,818 @@ mod tests {
         assert!(
             apply_update(&mut doc, &update("$inc", vec![("x", Value::Float(f64::MAX))])).is_err()
         );
+    }
+
+    fn json(text: &str) -> Document {
+        let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+            panic!("not a document: {}", text)
+        };
+        doc
+    }
+
+    // the document after the update, as JSON with the names in order
+    fn after(doc: &str, change: &str) -> String {
+        let mut doc = json(doc);
+        apply_update(&mut doc, &json(change)).unwrap();
+        crate::document::json::to_json(&Value::Document(doc))
+    }
+
+    fn refused(doc: &str, change: &str) -> bool {
+        let mut doc = json(doc);
+        apply_update(&mut doc, &json(change)).is_err()
+    }
+
+    #[test]
+    fn unset_takes_a_field_away_and_leaves_missing_ones_alone() {
+        assert_eq!(after(r#"{"a":1,"b":2}"#, r#"{"$unset":{"a":""}}"#), r#"{"b":2}"#);
+        assert_eq!(after(r#"{"a":1,"b":2}"#, r#"{"$unset":{"a":1,"b":true}}"#), "{}");
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$unset":{"zzz":""}}"#), r#"{"a":1}"#);
+        assert_eq!(after(r#"{"a":{"b":1,"c":2}}"#, r#"{"$unset":{"a.b":""}}"#), r#"{"a":{"c":2}}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$unset":{"x.y.z":""}}"#), r#"{"a":1}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$unset":{"a.b":""}}"#), r#"{"a":1}"#);
+        // a position in an array becomes null, so the others stay where they are
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$unset":{"a.1":""}}"#), r#"{"a":[1,null,3]}"#);
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$unset":{"a.7":""}}"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(
+            after(r#"{"a":[{"b":1,"c":2}]}"#, r#"{"$unset":{"a.0.b":""}}"#),
+            r#"{"a":[{"c":2}]}"#
+        );
+        assert!(refused(r#"{"a":1}"#, r#"{"$unset":{"_id":""}}"#));
+        assert!(refused(r#"{"a":1}"#, r#"{"$unset":{"a":"","a.b":""}}"#));
+        assert!(refused(r#"{"a":1}"#, r#"{"$unset":5}"#));
+    }
+
+    #[test]
+    fn mul_multiplies_and_a_missing_field_becomes_zero() {
+        assert_eq!(after(r#"{"a":4}"#, r#"{"$mul":{"a":3}}"#), r#"{"a":12}"#);
+        assert_eq!(after(r#"{"a":4}"#, r#"{"$mul":{"a":0.5}}"#), r#"{"a":2.0}"#);
+        assert_eq!(after(r#"{"a":1.5}"#, r#"{"$mul":{"a":2}}"#), r#"{"a":3.0}"#);
+        assert_eq!(after(r#"{"a":-2}"#, r#"{"$mul":{"a":-3}}"#), r#"{"a":6}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$mul":{"b":5}}"#), r#"{"a":1,"b":0}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$mul":{"b":5.5}}"#), r#"{"a":1,"b":0.0}"#);
+        assert_eq!(after(r#"{"a":{"n":2}}"#, r#"{"$mul":{"a.n":5}}"#), r#"{"a":{"n":10}}"#);
+        assert!(refused(r#"{"a":9223372036854775807}"#, r#"{"$mul":{"a":2}}"#));
+        assert!(refused(r#"{"a":1e308}"#, r#"{"$mul":{"a":10}}"#));
+        assert!(refused(r#"{"a":"x"}"#, r#"{"$mul":{"a":2}}"#));
+        assert!(refused(r#"{"a":2}"#, r#"{"$mul":{"a":"x"}}"#));
+        assert!(refused(r#"{"a":2}"#, r#"{"$mul":{"a":null}}"#));
+        assert!(refused(r#"{"a":2}"#, r#"{"$mul":{"a":1,"a.b":1}}"#));
+    }
+
+    #[test]
+    fn push_adds_to_the_end_of_an_array_and_makes_one_if_there_is_none() {
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":2}}"#), r#"{"a":[1,2]}"#);
+        assert_eq!(after(r#"{"a":[]}"#, r#"{"$push":{"a":[1,2]}}"#), r#"{"a":[[1,2]]}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$push":{"b":"x"}}"#), r#"{"a":1,"b":["x"]}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":{"k":1}}}"#), r#"{"a":[1,{"k":1}]}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":null}}"#), r#"{"a":[1,null]}"#);
+        assert_eq!(after(r#"{"a":{"b":[1]}}"#, r#"{"$push":{"a.b":2}}"#), r#"{"a":{"b":[1,2]}}"#);
+        assert_eq!(after(r#"{"a":[[1],[2]]}"#, r#"{"$push":{"a.1":3}}"#), r#"{"a":[[1],[2,3]]}"#);
+        assert_eq!(after(r#"{}"#, r#"{"$push":{"a.b.c":1}}"#), r#"{"a":{"b":{"c":[1]}}}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":[2,3]}}}"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":[]}}}"#), r#"{"a":[1]}"#);
+        assert_eq!(after(r#"{}"#, r#"{"$push":{"a":{"$each":[]}}}"#), r#"{"a":[]}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":[[5]]}}}"#), r#"{"a":[1,[5]]}"#);
+
+        assert!(refused(r#"{"a":1}"#, r#"{"$push":{"a":2}}"#));
+        assert!(refused(r#"{"a":{"b":1}}"#, r#"{"$push":{"a":2}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":5}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":[1],"$nope":1}}}"#));
+        // a name that starts with a $ in what is pushed, which would be an operator
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$gt":1}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":{"a":{"$each":[{"$x":1}]}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":{"a":2,"a.0":3}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$push":5}"#));
+    }
+
+    #[test]
+    fn push_is_kept_to_the_depth_a_document_can_have() {
+        let push = |levels: usize| {
+            let value = (0..levels).fold(Value::Int(1), |inner, _| Value::Array(vec![inner]));
+            let targets = Document::from_pairs(vec![("a", value)]);
+            Document::from_pairs(vec![("$push", Value::Document(targets))])
+        };
+        // the array it goes into is one level, and so is the document around it
+        assert!(validate_update(&push(MAX_DOC_DEPTH - 2)).is_ok());
+        assert!(validate_update(&push(MAX_DOC_DEPTH - 1)).is_err());
+        assert!(validate_update(&push(MAX_DOC_DEPTH + 5)).is_err());
+    }
+
+    #[test]
+    fn pull_takes_out_every_element_that_matches() {
+        assert_eq!(after(r#"{"a":[1,2,1,3]}"#, r#"{"$pull":{"a":1}}"#), r#"{"a":[2,3]}"#);
+        assert_eq!(after(r#"{"a":[1,2,1.0]}"#, r#"{"$pull":{"a":1}}"#), r#"{"a":[2]}"#);
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$pull":{"a":5}}"#), r#"{"a":[1,2]}"#);
+        assert_eq!(after(r#"{"a":[1,1]}"#, r#"{"$pull":{"a":1}}"#), r#"{"a":[]}"#);
+        assert_eq!(
+            after(r#"{"a":["x","y",null]}"#, r#"{"$pull":{"a":null}}"#),
+            r#"{"a":["x","y"]}"#
+        );
+        assert_eq!(after(r#"{"a":[1,5,9,12]}"#, r#"{"$pull":{"a":{"$gte":9}}}"#), r#"{"a":[1,5]}"#);
+        assert_eq!(
+            after(r#"{"a":[1,5,9,12]}"#, r#"{"$pull":{"a":{"$gt":1,"$lt":10}}}"#),
+            r#"{"a":[1,12]}"#
+        );
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pull":{"a":{"$in":[1,3]}}}"#), r#"{"a":[2]}"#);
+        assert_eq!(
+            after(r#"{"a":[1,2,3]}"#, r#"{"$pull":{"a":{"$not":{"$gt":1}}}}"#),
+            r#"{"a":[2,3]}"#
+        );
+        // a document is a filter for the elements that are documents
+        assert_eq!(
+            after(r#"{"a":[{"k":1,"v":"x"},{"k":2,"v":"y"},3]}"#, r#"{"$pull":{"a":{"k":2}}}"#),
+            r#"{"a":[{"k":1,"v":"x"},3]}"#
+        );
+        assert_eq!(
+            after(r#"{"a":[{"k":1},{"k":5}]}"#, r#"{"$pull":{"a":{"k":{"$gt":2}}}}"#),
+            r#"{"a":[{"k":1}]}"#
+        );
+        assert_eq!(after(r#"{"a":{"b":[1,2]}}"#, r#"{"$pull":{"a.b":2}}"#), r#"{"a":{"b":[1]}}"#);
+        assert_eq!(after(r#"{"a":[[1,2],[3]]}"#, r#"{"$pull":{"a":[3]}}"#), r#"{"a":[[1,2]]}"#);
+        // a field that is not there is left alone
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$pull":{"b":1}}"#), r#"{"a":1}"#);
+
+        assert!(refused(r#"{"a":1}"#, r#"{"$pull":{"a":1}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$pull":{"a":{"$nope":1}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$pull":{"a":{"$mod":[0,1]}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$pull":5}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$pull":{"a":1},"$push":{"a":2}}"#));
+    }
+
+    #[test]
+    fn a_bad_pull_or_push_is_an_error_whether_or_not_anything_matches() {
+        for change in [
+            r#"{"$pull":{"a":{"$nope":1}}}"#,
+            r#"{"$pull":{"a":{"$mod":[0,1]}}}"#,
+            r#"{"$push":{"a":{"$each":5}}}"#,
+            r#"{"$push":{"a":{"$gt":1}}}"#,
+            r#"{"$mul":{"a":"x"}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_err(), "{}", change);
+        }
+        for change in [
+            r#"{"$unset":{"a":""},"$push":{"b":1},"$pull":{"c":2},"$mul":{"d":2},"$set":{"e":1},"$inc":{"f":1}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_ok(), "{}", change);
+        }
+    }
+
+    #[test]
+    fn add_to_set_adds_what_is_not_there_yet() {
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":3}}"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":2}}"#), r#"{"a":[1,2]}"#);
+        // 2.0 is 2
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":2.0}}"#), r#"{"a":[1,2]}"#);
+        assert_eq!(after(r#"{}"#, r#"{"$addToSet":{"a":"x"}}"#), r#"{"a":["x"]}"#);
+        assert_eq!(
+            after(r#"{"a":[1]}"#, r#"{"$addToSet":{"a":{"$each":[1,2,2,3,1]}}}"#),
+            r#"{"a":[1,2,3]}"#
+        );
+        assert_eq!(after(r#"{}"#, r#"{"$addToSet":{"a":{"$each":[5,5]}}}"#), r#"{"a":[5]}"#);
+        assert_eq!(
+            after(r#"{"a":[{"k":1}]}"#, r#"{"$addToSet":{"a":{"k":1}}}"#),
+            r#"{"a":[{"k":1}]}"#
+        );
+        assert_eq!(
+            after(r#"{"a":[{"k":1}]}"#, r#"{"$addToSet":{"a":{"k":2}}}"#),
+            r#"{"a":[{"k":1},{"k":2}]}"#
+        );
+        assert_eq!(after(r#"{"a":[[1]]}"#, r#"{"$addToSet":{"a":[1]}}"#), r#"{"a":[[1]]}"#);
+
+        assert!(refused(r#"{"a":1}"#, r#"{"$addToSet":{"a":2}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$addToSet":{"a":{"$each":[1],"$slice":1}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$addToSet":{"a":{"$each":[1],"$position":0}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$addToSet":{"a":{"$each":[1],"$sort":1}}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$addToSet":{"a":{"$gt":1}}}"#));
+    }
+
+    #[test]
+    fn push_takes_position_sort_and_slice_in_that_order() {
+        let push = |doc: &str, spec: &str| {
+            after(doc, &format!(r#"{{"$push":{{"a":{{"$each":{}}}}}}}"#, spec))
+        };
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[8,9],"$position":1"#), r#"{"a":[1,8,9,2,3]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[8],"$position":0"#), r#"{"a":[8,1,2,3]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[8],"$position":99"#), r#"{"a":[1,2,3,8]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[8],"$position":-1"#), r#"{"a":[1,2,8,3]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[8],"$position":-99"#), r#"{"a":[8,1,2,3]}"#);
+
+        assert_eq!(push(r#"{"a":[3,1]}"#, r#"[2],"$sort":1"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(push(r#"{"a":[3,1]}"#, r#"[2],"$sort":-1"#), r#"{"a":[3,2,1]}"#);
+        assert_eq!(push(r#"{"a":["b","a"]}"#, r#"["c"],"$sort":1"#), r#"{"a":["a","b","c"]}"#);
+        // by a field of documents
+        assert_eq!(
+            push(r#"{"a":[{"k":3},{"k":1}]}"#, r#"[{"k":2}],"$sort":{"k":1}"#),
+            r#"{"a":[{"k":1},{"k":2},{"k":3}]}"#
+        );
+        assert_eq!(
+            push(r#"{"a":[{"k":3},{"k":1}]}"#, r#"[{"k":2}],"$sort":{"k":-1}"#),
+            r#"{"a":[{"k":3},{"k":2},{"k":1}]}"#
+        );
+
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[4,5],"$slice":3"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[4,5],"$slice":-3"#), r#"{"a":[3,4,5]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[4],"$slice":0"#), r#"{"a":[]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[4],"$slice":99"#), r#"{"a":[1,2,3,4]}"#);
+        assert_eq!(push(r#"{"a":[1,2,3]}"#, r#"[4],"$slice":-99"#), r#"{"a":[1,2,3,4]}"#);
+
+        // the biggest five, the usual use
+        assert_eq!(
+            push(r#"{"a":[10,50,30]}"#, r#"[20,40,60],"$sort":-1,"$slice":5"#),
+            r#"{"a":[60,50,40,30,20]}"#
+        );
+        assert_eq!(
+            push(r#"{"a":[5,1]}"#, r#"[3],"$position":0,"$sort":1,"$slice":-2"#),
+            r#"{"a":[3,5]}"#
+        );
+        assert_eq!(push(r#"{}"#, r#"[2,1],"$sort":1"#), r#"{"a":[1,2]}"#);
+
+        for bad in [
+            r#"[1],"$slice":"x""#,
+            r#"[1],"$slice":1.5"#,
+            r#"[1],"$position":"x""#,
+            r#"[1],"$sort":2"#,
+            r#"[1],"$sort":{"a":1,"b":1}"#,
+            r#"[1],"$sort":{"a":2}"#,
+            r#"[1],"$sort":{}"#,
+            r#"[1],"$nope":1"#,
+        ] {
+            assert!(
+                refused(r#"{"a":[]}"#, &format!(r#"{{"$push":{{"a":{{"$each":{}}}}}}}"#, bad)),
+                "{}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn pop_takes_the_last_or_the_first() {
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pop":{"a":1}}"#), r#"{"a":[1,2]}"#);
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pop":{"a":-1}}"#), r#"{"a":[2,3]}"#);
+        assert_eq!(after(r#"{"a":[]}"#, r#"{"$pop":{"a":1}}"#), r#"{"a":[]}"#);
+        assert_eq!(after(r#"{"a":[1]}"#, r#"{"$pop":{"a":-1}}"#), r#"{"a":[]}"#);
+        assert_eq!(after(r#"{"b":1}"#, r#"{"$pop":{"a":1}}"#), r#"{"b":1}"#);
+        assert_eq!(after(r#"{"a":{"b":[1,2]}}"#, r#"{"$pop":{"a.b":1}}"#), r#"{"a":{"b":[1]}}"#);
+        assert!(refused(r#"{"a":1}"#, r#"{"$pop":{"a":1}}"#));
+        for bad in ["0", "2", "-2", "1.0", "\"1\"", "null", "true"] {
+            assert!(refused(r#"{"a":[1]}"#, &format!(r#"{{"$pop":{{"a":{}}}}}"#, bad)), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn min_and_max_keep_the_lower_or_the_higher() {
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$min":{"a":3}}"#), r#"{"a":3}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$min":{"a":8}}"#), r#"{"a":5}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":8}}"#), r#"{"a":8}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":3}}"#), r#"{"a":5}"#);
+        // a missing field takes the value, either way
+        assert_eq!(after(r#"{}"#, r#"{"$min":{"a":3}}"#), r#"{"a":3}"#);
+        assert_eq!(after(r#"{}"#, r#"{"$max":{"a":3}}"#), r#"{"a":3}"#);
+        // equal keeps what was there, so an int stays an int
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":5.0}}"#), r#"{"a":5}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":5.5}}"#), r#"{"a":5.5}"#);
+        assert_eq!(after(r#"{"a":"b"}"#, r#"{"$min":{"a":"a"}}"#), r#"{"a":"a"}"#);
+        assert_eq!(after(r#"{"a":{"b":4}}"#, r#"{"$max":{"a.b":9}}"#), r#"{"a":{"b":9}}"#);
+        // of different kinds, by the order of sorting: null, numbers, strings
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$min":{"a":"x"}}"#), r#"{"a":5}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":"x"}}"#), r#"{"a":"x"}"#);
+        assert_eq!(after(r#"{"a":5}"#, r#"{"$min":{"a":null}}"#), r#"{"a":null}"#);
+        assert!(refused(r#"{"a":5}"#, r#"{"$min":{"_id":1}}"#));
+        assert!(refused(r#"{"a":5}"#, r#"{"$max":{"a":{"$x":1}}}"#));
+        assert!(refused(r#"{"a":5}"#, r#"{"$min":{"a":1},"$max":{"a":9}}"#));
+    }
+
+    #[test]
+    fn rename_moves_a_value_to_another_name() {
+        assert_eq!(after(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"c"}}"#), r#"{"b":2,"c":1}"#);
+        // what the new name had is overwritten
+        assert_eq!(after(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"b"}}"#), r#"{"b":1}"#);
+        assert_eq!(after(r#"{"b":2}"#, r#"{"$rename":{"a":"c"}}"#), r#"{"b":2}"#);
+        assert_eq!(
+            after(r#"{"a":{"x":1,"y":2}}"#, r#"{"$rename":{"a.x":"a.z"}}"#),
+            r#"{"a":{"y":2,"z":1}}"#
+        );
+        assert_eq!(after(r#"{"a":{"x":1}}"#, r#"{"$rename":{"a.x":"b"}}"#), r#"{"a":{},"b":1}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$rename":{"a":"p.q.r"}}"#), r#"{"p":{"q":{"r":1}}}"#);
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$rename":{"a":"b"}}"#), r#"{"b":[1,2]}"#);
+        assert_eq!(
+            after(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"x","b":"y"}}"#),
+            r#"{"x":1,"y":2}"#
+        );
+
+        for change in [
+            r#"{"$rename":{"a":"a"}}"#,
+            r#"{"$rename":{"a":5}}"#,
+            r#"{"$rename":{"a":""}}"#,
+            r#"{"$rename":{"a":"$b"}}"#,
+            r#"{"$rename":{"a":"b..c"}}"#,
+            r#"{"$rename":{"_id":"x"}}"#,
+            r#"{"$rename":{"x":"_id"}}"#,
+            r#"{"$rename":{"x":"_id.y"}}"#,
+            // a position in an array
+            r#"{"$rename":{"a.0":"b"}}"#,
+            r#"{"$rename":{"a":"b.1"}}"#,
+            // two that clash
+            r#"{"$rename":{"a":"b","b":"c"}}"#,
+            r#"{"$rename":{"a":"c","b":"c"}}"#,
+            r#"{"$rename":{"a":"b"},"$set":{"b":1}}"#,
+            r#"{"$rename":{"a":"b.c"},"$set":{"b":1}}"#,
+            r#"{"$rename":{"a":"a.b"}}"#,
+        ] {
+            assert!(refused(r#"{"a":1,"b":2}"#, change), "{}", change);
+        }
+        // through an array, which element is meant is not clear
+        assert!(refused(r#"{"a":[{"x":1}]}"#, r#"{"$rename":{"a.x":"b"}}"#));
+        // onto something that is not a document
+        assert!(refused(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"b.c"}}"#));
+        assert_eq!(after(r#"{"a":{"b":1}}"#, r#"{"$rename":{"zzz.b":"c"}}"#), r#"{"a":{"b":1}}"#);
+    }
+
+    #[test]
+    fn current_date_sets_the_time() {
+        let before = now();
+        let mut doc = json(r#"{"a":1}"#);
+        apply_update(
+            &mut doc,
+            &json(r#"{"$currentDate":{"seen":true,"x.y":{"$type":"date"}}}"#)
+        ).unwrap();
+        let after = now();
+        for path in ["seen", "x.y"] {
+            let Some(Value::Date(ms)) = doc.get_path(path) else {
+                panic!("{} is not a date", path)
+            };
+            assert!(before <= *ms && *ms <= after);
+        }
+        for bad in [
+            "false",
+            "1",
+            r#""date""#,
+            r#"{"$type":"timestamp"}"#,
+            r#"{"$type":"date","x":1}"#,
+            "{}",
+            "null",
+        ] {
+            let change = format!(r#"{{"$currentDate":{{"a":{}}}}}"#, bad);
+            assert!(refused(r#"{"a":1}"#, &change), "{}", change);
+        }
+        assert!(refused(r#"{}"#, r#"{"$currentDate":{"_id":true}}"#));
+        assert!(refused(r#"{}"#, r#"{"$currentDate":{"a":true},"$set":{"a":1}}"#));
+    }
+
+    #[test]
+    fn the_time_is_put_in_the_update_so_the_log_has_it() {
+        let update = json(
+            r#"{"$currentDate":{"a":true,"b.c":{"$type":"date"}},"$set":{"k":1},"$inc":{"n":1}}"#
+        );
+        let stamped = stamp_time(&update, 1234).unwrap().unwrap();
+        assert!(!stamped.fields.contains_key("$currentDate"));
+        assert_eq!(
+            crate::document::json::to_json(&Value::Document(stamped.clone())),
+            r#"{"$inc":{"n":1},"$set":{"a":{"$date":1234},"b.c":{"$date":1234},"k":1}}"#
+        );
+        // it is an update that applies the same any number of times
+        assert!(validate_update(&stamped).is_ok());
+        let mut doc = json(r#"{}"#);
+        apply_validated(&mut doc, &stamped, &Document::new()).unwrap();
+        assert!(matches!(doc.get_path("b.c"), Some(Value::Date(1234))));
+
+        assert!(stamp_time(&json(r#"{"$set":{"a":1}}"#), 1).unwrap().is_none());
+        let only = stamp_time(&json(r#"{"$currentDate":{"a":true}}"#), 7).unwrap().unwrap();
+        assert_eq!(
+            crate::document::json::to_json(&Value::Document(only)),
+            r#"{"$set":{"a":{"$date":7}}}"#
+        );
+        assert!(stamp_time(&json(r#"{"$currentDate":{"a":5}}"#), 1).is_err());
+        // a $set that isn't a document is left for validate_update to refuse
+        assert!(stamp_time(&json(r#"{"$currentDate":{"a":true},"$set":5}"#), 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn pull_all_takes_out_every_listed_value() {
+        assert_eq!(after(r#"{"a":[1,2,3,2,1]}"#, r#"{"$pullAll":{"a":[1,2]}}"#), r#"{"a":[3]}"#);
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pullAll":{"a":[2.0]}}"#), r#"{"a":[1,3]}"#);
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pullAll":{"a":[]}}"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pullAll":{"a":[9]}}"#), r#"{"a":[1,2,3]}"#);
+        assert_eq!(
+            after(r#"{"a":[{"k":1},{"k":2}]}"#, r#"{"$pullAll":{"a":[{"k":2}]}}"#),
+            r#"{"a":[{"k":1}]}"#
+        );
+        // values, not conditions: this is a document to be equal to
+        assert_eq!(after(r#"{"a":[1,5]}"#, r#"{"$pullAll":{"a":[{"$gt":0}]}}"#), r#"{"a":[1,5]}"#);
+        assert_eq!(after(r#"{"b":1}"#, r#"{"$pullAll":{"a":[1]}}"#), r#"{"b":1}"#);
+        assert!(refused(r#"{"a":1}"#, r#"{"$pullAll":{"a":[1]}}"#));
+        assert!(refused(r#"{"a":[1]}"#, r#"{"$pullAll":{"a":1}}"#));
+    }
+
+    #[test]
+    fn bit_applies_and_or_xor() {
+        assert_eq!(after(r#"{"a":12}"#, r#"{"$bit":{"a":{"and":10}}}"#), r#"{"a":8}"#);
+        assert_eq!(after(r#"{"a":12}"#, r#"{"$bit":{"a":{"or":3}}}"#), r#"{"a":15}"#);
+        assert_eq!(after(r#"{"a":12}"#, r#"{"$bit":{"a":{"xor":5}}}"#), r#"{"a":9}"#);
+        assert_eq!(after(r#"{"a":-1}"#, r#"{"$bit":{"a":{"and":255}}}"#), r#"{"a":255}"#);
+        // a missing field is 0
+        assert_eq!(after(r#"{}"#, r#"{"$bit":{"a":{"or":6}}}"#), r#"{"a":6}"#);
+        assert_eq!(after(r#"{}"#, r#"{"$bit":{"a":{"and":6}}}"#), r#"{"a":0}"#);
+        assert_eq!(after(r#"{"a":{"b":1}}"#, r#"{"$bit":{"a.b":{"xor":3}}}"#), r#"{"a":{"b":2}}"#);
+        for bad in [
+            r#"{"and":1.5}"#,
+            r#"{"and":"1"}"#,
+            r#"{"and":1,"or":2}"#,
+            r#"{"nand":1}"#,
+            r#"{}"#,
+            "5",
+        ] {
+            assert!(refused(r#"{"a":1}"#, &format!(r#"{{"$bit":{{"a":{}}}}}"#, bad)), "{}", bad);
+        }
+        assert!(refused(r#"{"a":1.5}"#, r#"{"$bit":{"a":{"and":1}}}"#));
+        assert!(refused(r#"{"a":"x"}"#, r#"{"$bit":{"a":{"and":1}}}"#));
+    }
+
+    // the document after an update found through `filter`, which the positional $ reads
+    fn found(doc: &str, filter: &str, change: &str) -> String {
+        let mut doc = json(doc);
+        let change = json(change);
+        validate_update(&change).unwrap();
+        apply_validated(&mut doc, &change, &json(filter)).unwrap();
+        crate::document::json::to_json(&Value::Document(doc))
+    }
+
+    fn found_error(doc: &str, filter: &str, change: &str) -> bool {
+        let mut doc = json(doc);
+        let change = json(change);
+        validate_update(&change).is_err() ||
+            apply_validated(&mut doc, &change, &json(filter)).is_err()
+    }
+
+    #[test]
+    fn dollar_brackets_updates_every_element() {
+        assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$inc":{"a.$[]":10}}"#), r#"{"a":[11,12,13]}"#);
+        assert_eq!(
+            after(r#"{"i":[{"p":1},{"p":2}]}"#, r#"{"$set":{"i.$[].ok":true}}"#),
+            r#"{"i":[{"ok":true,"p":1},{"ok":true,"p":2}]}"#
+        );
+        assert_eq!(
+            after(r#"{"i":[{"p":1},{"p":2}]}"#, r#"{"$mul":{"i.$[].p":3}}"#),
+            r#"{"i":[{"p":3},{"p":6}]}"#
+        );
+        assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$unset":{"a.$[]":""}}"#), r#"{"a":[null,null]}"#);
+        assert_eq!(
+            after(r#"{"i":[{"p":1,"q":2},{"p":3,"q":4}]}"#, r#"{"$unset":{"i.$[].p":""}}"#),
+            r#"{"i":[{"q":2},{"q":4}]}"#
+        );
+        assert_eq!(
+            after(r#"{"i":[{"t":["x"]},{"t":[]}]}"#, r#"{"$push":{"i.$[].t":"y"}}"#),
+            r#"{"i":[{"t":["x","y"]},{"t":["y"]}]}"#
+        );
+        assert_eq!(
+            after(r#"{"i":[{"t":[1,2,3]},{"t":[3]}]}"#, r#"{"$pull":{"i.$[].t":3}}"#),
+            r#"{"i":[{"t":[1,2]},{"t":[]}]}"#
+        );
+        assert_eq!(after(r#"{"a":[5,1]}"#, r#"{"$min":{"a.$[]":3}}"#), r#"{"a":[3,1]}"#);
+        // arrays in arrays
+        assert_eq!(
+            after(r#"{"a":[{"b":[1,2]},{"b":[3]}]}"#, r#"{"$inc":{"a.$[].b.$[]":1}}"#),
+            r#"{"a":[{"b":[2,3]},{"b":[4]}]}"#
+        );
+        assert_eq!(after(r#"{"a":[]}"#, r#"{"$inc":{"a.$[]":1}}"#), r#"{"a":[]}"#);
+        assert_eq!(
+            after(r#"{"a":[1],"b":2}"#, r#"{"$inc":{"a.$[]":1,"b":1}}"#),
+            r#"{"a":[2],"b":3}"#
+        );
+
+        // it needs the array to be there
+        assert!(refused(r#"{"b":1}"#, r#"{"$inc":{"a.$[]":1}}"#));
+        assert!(refused(r#"{"a":5}"#, r#"{"$inc":{"a.$[]":1}}"#));
+        assert!(refused(r#"{"a":{"b":1}}"#, r#"{"$inc":{"a.$[]":1}}"#));
+        assert!(refused(r#"{"a":[1,"x"]}"#, r#"{"$inc":{"a.$[]":1}}"#));
+    }
+
+    #[test]
+    fn dollar_brackets_with_a_name_updates_the_elements_an_array_filter_lets_through() {
+        let with = |doc: &str, change: &str, filters: &str| {
+            let mut doc = json(doc);
+            let mut change = json(change);
+            change.fields.insert(
+                "$arrayFilters",
+                json(&format!(r#"{{"f":{}}}"#, filters)).fields["f"].clone()
+            );
+            apply_update(&mut doc, &change).map(|_|
+                crate::document::json::to_json(&Value::Document(doc))
+            )
+        };
+
+        assert_eq!(
+            with(
+                r#"{"a":[1,5,9]}"#,
+                r#"{"$set":{"a.$[big]":0}}"#,
+                r#"[{"big":{"$gte":5}}]"#
+            ).unwrap(),
+            r#"{"a":[1,0,0]}"#
+        );
+        assert_eq!(
+            with(r#"{"a":[1,5,9]}"#, r#"{"$set":{"a.$[x]":"five"}}"#, r#"[{"x":5}]"#).unwrap(),
+            r#"{"a":[1,"five",9]}"#
+        );
+        assert_eq!(
+            with(
+                r#"{"s":[{"g":8,"ok":0},{"g":3,"ok":0},{"g":9,"ok":0}]}"#,
+                r#"{"$set":{"s.$[e].ok":1}}"#,
+                r#"[{"e.g":{"$gte":5}}]"#
+            ).unwrap(),
+            r#"{"s":[{"g":8,"ok":1},{"g":3,"ok":0},{"g":9,"ok":1}]}"#
+        );
+        // all of the conditions of one filter
+        assert_eq!(
+            with(
+                r#"{"s":[{"g":8,"k":"a"},{"g":9,"k":"b"}]}"#,
+                r#"{"$inc":{"s.$[e].g":1}}"#,
+                r#"[{"e.g":{"$gt":5},"e.k":"b"}]"#
+            ).unwrap(),
+            r#"{"s":[{"g":8,"k":"a"},{"g":10,"k":"b"}]}"#
+        );
+        // two names, two filters, and one element in both
+        assert_eq!(
+            with(
+                r#"{"a":[{"x":1,"y":0},{"x":5,"y":0}]}"#,
+                r#"{"$set":{"a.$[p].x":9,"a.$[q].y":1}}"#,
+                r#"[{"p.x":{"$lt":3}},{"q.x":{"$lt":3}}]"#
+            ).unwrap(),
+            r#"{"a":[{"x":9,"y":1},{"x":5,"y":0}]}"#
+        );
+        // nothing is let through
+        assert_eq!(
+            with(r#"{"a":[1,2]}"#, r#"{"$set":{"a.$[x]":0}}"#, r#"[{"x":{"$gt":9}}]"#).unwrap(),
+            r#"{"a":[1,2]}"#
+        );
+        // an element that is not a document does not pass a condition on a field
+        assert_eq!(
+            with(
+                r#"{"a":[1,{"k":1}]}"#,
+                r#"{"$set":{"a.$[e].z":true}}"#,
+                r#"[{"e.k":1}]"#
+            ).unwrap(),
+            r#"{"a":[1,{"k":1,"z":true}]}"#
+        );
+        // a different array for each name
+        assert_eq!(
+            with(
+                r#"{"a":[1,2],"b":[10,20]}"#,
+                r#"{"$inc":{"a.$[x]":100,"b.$[y]":100}}"#,
+                r#"[{"x":2},{"y":{"$lt":15}}]"#
+            ).unwrap(),
+            r#"{"a":[1,102],"b":[110,20]}"#
+        );
+        // a regex, and every other operator, work in the filter
+        assert_eq!(
+            with(
+                r#"{"n":["ab","cd","ax"]}"#,
+                r#"{"$set":{"n.$[s]":"A"}}"#,
+                r#"[{"s":{"$regex":"^a"}}]"#
+            ).unwrap(),
+            r#"{"n":["A","cd","A"]}"#
+        );
+
+        // names, and filters that go with them
+        for (change, filters) in [
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{"y":1}]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{"x":1},{"x":2}]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{"x":1},{"y":2}]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{"x":1,"y":2}]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{}]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[5]"#),
+            (r#"{"$set":{"a.$[x]":0}}"#, r#"[{"x":{"$nope":1}}]"#),
+            (r#"{"$set":{"a.$[X]":0}}"#, r#"[{"X":1}]"#),
+            (r#"{"$set":{"a.$[1x]":0}}"#, r#"[{"1x":1}]"#),
+            (r#"{"$set":{"a.$[]":0}}"#, r#"[{"x":1}]"#),
+            (r#"{"$set":{"a.$[x":0}}"#, r#"[{"x":1}]"#),
+        ] {
+            assert!(with(r#"{"a":[1,2]}"#, change, filters).is_err(), "{} {}", change, filters);
+        }
+    }
+
+    #[test]
+    fn dollar_updates_the_element_the_filter_found() {
+        assert_eq!(
+            found(r#"{"g":[80,85,90]}"#, r#"{"g":85}"#, r#"{"$set":{"g.$":100}}"#),
+            r#"{"g":[80,100,90]}"#
+        );
+        assert_eq!(
+            found(r#"{"g":[80,85,90]}"#, r#"{"g":{"$gt":82}}"#, r#"{"$set":{"g.$":0}}"#),
+            r#"{"g":[80,0,90]}"#
+        );
+        assert_eq!(
+            found(r#"{"g":[80,85,90]}"#, r#"{"g":{"$gt":82,"$lt":90}}"#, r#"{"$inc":{"g.$":1}}"#),
+            r#"{"g":[80,86,90]}"#
+        );
+        assert_eq!(
+            found(
+                r#"{"i":[{"k":"a","v":1},{"k":"b","v":2}]}"#,
+                r#"{"i.k":"b"}"#,
+                r#"{"$inc":{"i.$.v":10}}"#
+            ),
+            r#"{"i":[{"k":"a","v":1},{"k":"b","v":12}]}"#
+        );
+        assert_eq!(
+            found(
+                r#"{"i":[{"k":"b","v":0},{"k":"b","v":5}]}"#,
+                r#"{"i":{"$elemMatch":{"k":"b","v":{"$gt":1}}}}"#,
+                r#"{"$set":{"i.$.hit":true}}"#
+            ),
+            r#"{"i":[{"k":"b","v":0},{"hit":true,"k":"b","v":5}]}"#
+        );
+        assert_eq!(
+            found(
+                r#"{"i":[{"k":"b","v":0},{"k":"b","v":5}]}"#,
+                r#"{"i.k":"b","i.v":5}"#,
+                r#"{"$set":{"i.$.hit":true}}"#
+            ),
+            r#"{"i":[{"hit":true,"k":"b","v":0},{"k":"b","v":5}]}"#
+        );
+        assert_eq!(
+            found(
+                r#"{"g":[1,2,3],"x":1}"#,
+                r#"{"$and":[{"x":1},{"g":3}]}"#,
+                r#"{"$set":{"g.$":0}}"#
+            ),
+            r#"{"g":[1,2,0],"x":1}"#
+        );
+        assert_eq!(
+            found(r#"{"g":[1,2,3]}"#, r#"{"g":2}"#, r#"{"$unset":{"g.$":""}}"#),
+            r#"{"g":[1,null,3]}"#
+        );
+        assert_eq!(
+            found(r#"{"g":[[1],[2]]}"#, r#"{"g":[2]}"#, r#"{"$push":{"g.$":9}}"#),
+            r#"{"g":[[1],[2,9]]}"#
+        );
+        // a condition about another array does not count
+        assert_eq!(
+            found(r#"{"g":[1,2],"h":[5,6]}"#, r#"{"h":6,"g":1}"#, r#"{"$set":{"g.$":0}}"#),
+            r#"{"g":[0,2],"h":[5,6]}"#
+        );
+
+        // nothing to go by
+        assert!(found_error(r#"{"g":[1,2]}"#, r#"{}"#, r#"{"$set":{"g.$":0}}"#));
+        assert!(found_error(r#"{"g":[1,2]}"#, r#"{"h":1}"#, r#"{"$set":{"g.$":0}}"#));
+        assert!(found_error(r#"{"g":[1,2]}"#, r#"{"g":9}"#, r#"{"$set":{"g.$":0}}"#));
+        assert!(found_error(r#"{"g":5}"#, r#"{"g":5}"#, r#"{"$set":{"g.$":0}}"#));
+        assert!(found_error(r#"{"h":5}"#, r#"{"g":5}"#, r#"{"$set":{"g.$":0}}"#));
+        assert!(
+            found_error(r#"{"g":[1,2]}"#, r#"{"$or":[{"g":1},{"g":2}]}"#, r#"{"$set":{"g.$":0}}"#)
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_positional_part_has_to_make_sense() {
+        for change in [
+            r#"{"$set":{"$":1}}"#,
+            r#"{"$set":{"$[]":1}}"#,
+            r#"{"$set":{"$[x].a":1}}"#,
+            r#"{"$set":{"a.$.$":1}}"#,
+            r#"{"$set":{"a.$.b.$":1}}"#,
+            r#"{"$set":{"a.$.$[]":1}}"#,
+            r#"{"$set":{"a.$[].$":1}}"#,
+            r#"{"$set":{"a.$x":1}}"#,
+            r#"{"$set":{"a.$[":1}}"#,
+            r#"{"$set":{"a.$[]x":1}}"#,
+            r#"{"$set":{"a.$[x]y":1}}"#,
+            r#"{"$set":{"a..b":1}}"#,
+            r#"{"$rename":{"a.$[]":"b"}}"#,
+            r#"{"$rename":{"a":"b.$"}}"#,
+            r#"{"$set":{"_id.$[]":1}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_err(), "{}", change);
+        }
+        for change in [
+            r#"{"$set":{"a.$":1}}"#,
+            r#"{"$set":{"a.$[]":1}}"#,
+            r#"{"$set":{"a.$.b":1}}"#,
+            r#"{"$set":{"a.$[].b.$[]":1}}"#,
+            r#"{"$set":{"a.b.$[].c":1},"$inc":{"d.$[]":1}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_ok(), "{}", change);
+        }
+    }
+
+    #[test]
+    fn updates_that_could_be_about_the_same_element_are_refused() {
+        for change in [
+            r#"{"$set":{"a.$[]":1},"$inc":{"a.$[].b":1}}"#,
+            r#"{"$set":{"a":1,"a.$[].b":1}}"#,
+            r#"{"$set":{"a.$[].b":1},"$inc":{"a.0.b":1}}"#,
+            r#"{"$set":{"a.$[].b":1,"a.$[].b.c":1}}"#,
+            r#"{"$set":{"a.$":1},"$inc":{"a.2":1}}"#,
+            r#"{"$set":{"a.$[]":1},"$push":{"a.$[]":1}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_err(), "{}", change);
+        }
+        // names that differ are fine, and so are positions when nothing is positional
+        for change in [
+            r#"{"$set":{"a.$[].b":1,"a.$[].c":1}}"#,
+            r#"{"$set":{"a.$[].b":1},"$inc":{"x.$[].b":1}}"#,
+            r#"{"$set":{"a.0":1,"a.1":1}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_ok(), "{}", change);
+        }
+    }
+
+    #[test]
+    fn only_the_dollar_needs_the_filter_in_the_log() {
+        assert!(uses_filter(&json(r#"{"$set":{"a.$":1}}"#)));
+        assert!(uses_filter(&json(r#"{"$set":{"x":1},"$inc":{"a.b.$.c":1}}"#)));
+        assert!(!uses_filter(&json(r#"{"$set":{"a.$[]":1}}"#)));
+        assert!(!uses_filter(&json(r#"{"$set":{"a.$[x]":1},"$arrayFilters":[{"x":1}]}"#)));
+        assert!(!uses_filter(&json(r#"{"$set":{"a":1}}"#)));
+    }
+
+    fn filtered(doc: &str, change: &str, filters: &str) -> Result<String, Error> {
+        let mut doc = json(doc);
+        let mut change = json(change);
+        change.fields.insert(
+            "$arrayFilters",
+            json(&format!(r#"{{"f":{}}}"#, filters)).fields["f"].clone()
+        );
+        apply_update(&mut doc, &change).map(|_|
+            crate::document::json::to_json(&Value::Document(doc))
+        )
+    }
+
+    #[test]
+    fn array_filters_can_use_and_and_or() {
+        let docs = r#"{"a":[{"x":1,"y":9},{"x":5,"y":1},{"x":8,"y":9},{"x":3,"y":3}]}"#;
+        let set = r#"{"$set":{"a.$[e].hit":true}}"#;
+        let hits = |filters: &str| {
+            let text = filtered(docs, set, filters).unwrap();
+            let Value::Document(doc) = crate::document::json::from_json(&text).unwrap() else {
+                panic!()
+            };
+            let Some(Value::Array(items)) = doc.fields.get("a") else { panic!() };
+            items
+                .iter()
+                .map(|item| matches!(item, Value::Document(d) if d.fields.contains_key("hit")))
+                .collect::<Vec<bool>>()
+        };
+
+        assert_eq!(hits(r#"[{"$or":[{"e.x":1},{"e.x":8}]}]"#), [true, false, true, false]);
+        assert_eq!(hits(r#"[{"$and":[{"e.x":{"$gt":2}},{"e.y":{"$gt":2}}]}]"#), [
+            false,
+            false,
+            true,
+            true,
+        ]);
+        // the two together, and nested
+        assert_eq!(hits(r#"[{"e.y":9,"$or":[{"e.x":1},{"e.x":5}]}]"#), [true, false, false, false]);
+        assert_eq!(hits(r#"[{"$or":[{"$and":[{"e.x":1},{"e.y":9}]},{"e.x":3}]}]"#), [
+            true,
+            false,
+            false,
+            true,
+        ]);
+        assert_eq!(hits(r#"[{"$or":[{"e.x":100},{"e.x":200}]}]"#), [false, false, false, false]);
+
+        // scalars, with the element itself
+        assert_eq!(
+            filtered(
+                r#"{"a":[1,5,9,12]}"#,
+                r#"{"$set":{"a.$[e]":0}}"#,
+                r#"[{"$or":[{"e":{"$lt":3}},{"e":{"$gt":10}}]}]"#
+            ).unwrap(),
+            r#"{"a":[0,5,9,0]}"#
+        );
+
+        for filters in [
+            r#"[{"$or":[]}]"#,
+            r#"[{"$or":5}]"#,
+            r#"[{"$or":[5]}]"#,
+            r#"[{"$or":[{}]}]"#,
+            r#"[{"$and":[{"e.x":1},{"f.x":1}]}]"#,
+            r#"[{"e.x":1,"$or":[{"f.x":1}]}]"#,
+            r#"[{"$or":[{"e.x":{"$nope":1}}]}]"#,
+            r#"[{"$or":[{"x":1}]}]"#,
+        ] {
+            assert!(filtered(docs, set, filters).is_err(), "{}", filters);
+        }
+        // two filters for the name, one of them in an $or
+        assert!(filtered(docs, set, r#"[{"e.x":1},{"$or":[{"e.y":1}]}]"#).is_err());
+
+        let deep = (0..40).fold(String::from(r#"{"e.x":1}"#), |inner, _|
+            format!(r#"{{"$or":[{}]}}"#, inner)
+        );
+        assert!(matches!(filtered(docs, set, &format!("[{}]", deep)), Err(Error::Limit(_))));
+    }
+
+    #[test]
+    fn set_on_insert_is_checked_like_set_and_does_nothing_to_a_document_that_is_found() {
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$setOnInsert":{"b":2},"$inc":{"a":1}}"#), r#"{"a":2}"#);
+        assert_eq!(after(r#"{"a":1}"#, r#"{"$setOnInsert":{"a":5}}"#), r#"{"a":1}"#);
+        assert!(refused(r#"{}"#, r#"{"$setOnInsert":{"_id":1}}"#));
+        assert!(refused(r#"{}"#, r#"{"$setOnInsert":{"a":{"$x":1}}}"#));
+        assert!(refused(r#"{}"#, r#"{"$setOnInsert":5}"#));
+        assert!(refused(r#"{}"#, r#"{"$setOnInsert":{"a":1},"$set":{"a":2}}"#));
+        assert!(refused(r#"{}"#, r#"{"$setOnInsert":{"a":1},"$inc":{"a.b":2}}"#));
+        let deep = (0..MAX_DOC_DEPTH).fold(Value::Int(1), |inner, _| Value::Array(vec![inner]));
+        let targets = Document::from_pairs(vec![("a", deep)]);
+        let change = Document::from_pairs(vec![("$setOnInsert", Value::Document(targets))]);
+        assert!(validate_update(&change).is_err());
     }
 }

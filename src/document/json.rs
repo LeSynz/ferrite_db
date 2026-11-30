@@ -23,6 +23,11 @@ fn write_value(out: &mut String, value: &Value) {
             out.push_str(&id.to_string());
             out.push_str("\"}");
         }
+        Value::Date(ms) => {
+            out.push_str("{\"$date\":");
+            out.push_str(&ms.to_string());
+            out.push('}');
+        }
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -363,10 +368,19 @@ impl Parser<'_> {
     }
 }
 
+// {"$oid": "..."} is an id and {"$date": milliseconds} a date, as written by to_json
 fn object_id_or_document(doc: Document) -> Value {
-    if let (1, Some(Value::String(hex))) = (doc.fields.len(), doc.fields.get("$oid")) {
-        if let Some(id) = ObjectId::from_hex(hex) {
-            return Value::ObjectId(id);
+    if doc.fields.len() == 1 {
+        match (doc.fields.get("$oid"), doc.fields.get("$date")) {
+            (Some(Value::String(hex)), _) => {
+                if let Some(id) = ObjectId::from_hex(hex) {
+                    return Value::ObjectId(id);
+                }
+            }
+            (_, Some(Value::Int(ms))) => {
+                return Value::Date(*ms);
+            }
+            _ => {}
         }
     }
     Value::Document(doc)
@@ -605,5 +619,28 @@ mod tests {
         // nested ones count together
         let half = vec!["1"; MAX_VALUES / 2].join(",");
         assert!(from_json(&format!("[[{}],[{}],[{}]]", half, half, half)).is_err());
+    }
+
+    #[test]
+    fn a_date_round_trips_as_milliseconds() {
+        for ms in [0, 1_700_000_000_123, -1, -62_135_596_800_000, i64::MAX, i64::MIN] {
+            let text = to_json(&Value::Date(ms));
+            assert_eq!(text, format!(r#"{{"$date":{}}}"#, ms));
+            assert!(matches!(from_json(&text), Ok(Value::Date(parsed)) if parsed == ms));
+        }
+        let doc = from_json(r#"{"made":{"$date":5},"list":[{"$date":6}]}"#).unwrap();
+        assert_eq!(to_json(&doc), r#"{"list":[{"$date":6}],"made":{"$date":5}}"#);
+    }
+
+    #[test]
+    fn something_that_only_looks_like_a_date_stays_a_document() {
+        for text in [
+            r#"{"$date":"2020-01-01"}"#,
+            r#"{"$date":1.5}"#,
+            r#"{"$date":1,"x":1}"#,
+            r#"{"$date":null}"#,
+        ] {
+            assert!(matches!(from_json(text), Ok(Value::Document(_))), "{}", text);
+        }
     }
 }

@@ -16,6 +16,7 @@ enum Key {
     Number(u64),
     String(String),
     ObjectId(ObjectId),
+    Date(i64),
 }
 
 fn key(value: &Value) -> Option<Key> {
@@ -26,6 +27,7 @@ fn key(value: &Value) -> Option<Key> {
         Value::Float(n) => Some(number(*n)),
         Value::String(s) => Some(Key::String(s.clone())),
         Value::ObjectId(id) => Some(Key::ObjectId(*id)),
+        Value::Date(ms) => Some(Key::Date(*ms)),
         Value::Array(_) | Value::Document(_) => None,
     }
 }
@@ -72,6 +74,7 @@ enum Group {
     Arrays,
     ObjectIds,
     Bools,
+    Dates,
 }
 
 // Equal values go by id, whichever way the sort runs.
@@ -238,6 +241,8 @@ pub struct Index {
     documents: HashSet<ObjectId>,
     arrays: HashSet<ObjectId>,
     object_ids: HashSet<ObjectId>,
+    // sorted by looking at the documents, like ids
+    dates: HashSet<ObjectId>,
 }
 
 impl Index {
@@ -251,6 +256,7 @@ impl Index {
             documents: HashSet::new(),
             arrays: HashSet::new(),
             object_ids: HashSet::new(),
+            dates: HashSet::new(),
         }
     }
 
@@ -273,6 +279,9 @@ impl Index {
                     }
                     Value::ObjectId(_) => {
                         self.object_ids.insert(id);
+                    }
+                    Value::Date(_) => {
+                        self.dates.insert(id);
                     }
                     _ => {}
                 }
@@ -303,6 +312,9 @@ impl Index {
                     }
                     Value::ObjectId(_) => {
                         self.object_ids.remove(id);
+                    }
+                    Value::Date(_) => {
+                        self.dates.remove(id);
                     }
                     _ => {}
                 }
@@ -337,7 +349,8 @@ impl Index {
             self.nans.is_empty() &&
             self.documents.is_empty() &&
             self.arrays.is_empty() &&
-            self.object_ids.is_empty()
+            self.object_ids.is_empty() &&
+            self.dates.is_empty()
     }
 
     // Hands the ids of every document to `visit` in the order a sort on this
@@ -349,7 +362,7 @@ impl Index {
         descending: bool,
         visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
     ) -> Result<(), Error> {
-        const GROUPS: [Group; 8] = [
+        const GROUPS: [Group; 9] = [
             Group::Null,
             Group::Nan,
             Group::Numbers,
@@ -358,6 +371,7 @@ impl Index {
             Group::Arrays,
             Group::ObjectIds,
             Group::Bools,
+            Group::Dates,
         ];
         let mut groups = GROUPS.to_vec();
         if descending {
@@ -413,6 +427,7 @@ impl Index {
                 Group::Arrays => emit(self.by_value(self.arrays.iter(), docs, descending), visit)?,
                 Group::ObjectIds =>
                     emit(self.by_value(self.object_ids.iter(), docs, descending), visit)?,
+                Group::Dates => emit(self.by_value(self.dates.iter(), docs, descending), visit)?,
                 Group::Bools => {
                     let (no, yes) = (Key::Bool(false), Key::Bool(true));
                     let order = if descending { [&yes, &no] } else { [&no, &yes] };

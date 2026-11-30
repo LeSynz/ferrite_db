@@ -163,7 +163,7 @@ impl Collection {
         let mut changed = Vec::new();
         for (id, doc) in self.matching(filter, limit)? {
             let mut new_doc = doc.clone();
-            apply_validated(&mut new_doc, update)?;
+            apply_validated(&mut new_doc, update, filter)?;
             changed.push((*id, new_doc));
         }
 
@@ -1571,5 +1571,200 @@ mod tests {
         assert!(indexed.find(&Document::new(), &options).unwrap().is_empty());
         let plain = Collection::new();
         assert!(plain.find(&Document::new(), &options).unwrap().is_empty());
+    }
+
+    fn json_doc(text: &str) -> Document {
+        let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+            panic!("not a document: {}", text)
+        };
+        doc
+    }
+
+    fn many_docs() -> Vec<Document> {
+        [
+            r#"{"a":1,"tags":["x","y"],"n":{"v":5}}"#,
+            r#"{"a":2,"tags":["y"],"n":{"v":null}}"#,
+            r#"{"a":2.0,"tags":[],"n":{}}"#,
+            r#"{"a":"two","tags":"y","n":{"v":8}}"#,
+            r#"{"a":null,"tags":[1,2,3]}"#,
+            r#"{"tags":["x"],"n":{"v":[1,9]}}"#,
+            r#"{"a":[1,5],"tags":null,"n":3}"#,
+            r#"{"a":10,"n":{"v":-7}}"#,
+            r#"{"a":{"b":1}}"#,
+            r#"{}"#,
+        ]
+            .iter()
+            .map(|text| json_doc(text))
+            .collect()
+    }
+
+    fn operator_filters() -> Vec<Document> {
+        [
+            r#"{"a":{"$exists":true}}"#,
+            r#"{"a":{"$exists":false}}"#,
+            r#"{"a":{"$exists":true,"$gt":1}}"#,
+            r#"{"a":{"$gte":1,"$not":{"$gt":5}}}"#,
+            r#"{"a":{"$not":{"$gt":1}}}"#,
+            r#"{"a":{"$nin":[1,2]}}"#,
+            r#"{"a":{"$nin":[1,"two"],"$lt":9}}"#,
+            r#"{"a":{"$mod":[2,0]}}"#,
+            r#"{"a":{"$mod":[5,0],"$gte":2}}"#,
+            r#"{"a":{"$type":"number"}}"#,
+            r#"{"a":{"$type":["string","null"]}}"#,
+            r#"{"tags":{"$exists":true}}"#,
+            r#"{"tags":{"$nin":["x"]}}"#,
+            r#"{"tags":{"$not":{"$size":0}}}"#,
+            r#"{"tags":{"$type":"array"}}"#,
+            r#"{"tags":"x","a":{"$exists":false}}"#,
+            r#"{"n.v":{"$exists":true}}"#,
+            r#"{"n.v":{"$type":"int"}}"#,
+            r#"{"n.v":{"$not":{"$gt":5}}}"#,
+            r#"{"n.v":{"$mod":[2,1],"$lt":9}}"#,
+            r#"{"$or":[{"a":{"$exists":false}},{"a":{"$mod":[2,0]}}]}"#,
+        ]
+            .iter()
+            .map(|text| json_doc(text))
+            .collect()
+    }
+
+    #[test]
+    fn the_new_filter_operators_give_the_same_answers_with_and_without_an_index() {
+        indexed_equals_scan(&["a", "tags", "n.v"], many_docs(), operator_filters());
+        indexed_equals_scan(&["a"], many_docs(), operator_filters());
+    }
+
+    #[test]
+    fn the_new_updates_keep_every_index_as_right_as_a_scan() {
+        let (mut plain, mut indexed) = (Collection::new(), Collection::new());
+        for field in ["a", "tags", "n.v"] {
+            indexed.create_index(field);
+        }
+        for mut doc in many_docs() {
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+
+        let mut filters = operator_filters();
+        for text in [
+            r#"{"tags":"x"}"#,
+            r#"{"tags":"z"}"#,
+            r#"{"tags":{"$in":["x","w"]}}"#,
+            r#"{"a":5}"#,
+            r#"{"a":{"$gt":3}}"#,
+            r#"{"a":{"$lte":2}}"#,
+            r#"{"n.v":{"$gte":0}}"#,
+            r#"{"n.v":9}"#,
+        ] {
+            filters.push(json_doc(text));
+        }
+
+        let mut worked = 0;
+        for (i, (filter, update)) in [
+            (r#"{"tags":{"$type":"array"}}"#, r#"{"$push":{"tags":"z"}}"#),
+            (r#"{"tags":{"$type":"array"},"a":{"$gt":1}}"#, r#"{"$pull":{"tags":"y"}}"#),
+            (r#"{"a":2}"#, r#"{"$mul":{"a":2}}"#),
+            (r#"{"tags":"x"}"#, r#"{"$unset":{"n.v":""}}"#),
+            (r#"{"a":4}"#, r#"{"$push":{"tags":{"$each":["w","x",3]}}}"#),
+            (r#"{"n.v":{"$type":"array"}}"#, r#"{"$push":{"n.v":4}}"#),
+            (r#"{"tags":"w"}"#, r#"{"$pull":{"tags":{"$in":["z","w"]}}}"#),
+            (r#"{"a":{"$mod":[4,0]}}"#, r#"{"$unset":{"a":""},"$mul":{"b":3}}"#),
+            (r#"{"n.v":{"$type":"array"}}"#, r#"{"$pull":{"n.v":{"$gt":0}}}"#),
+            (r#"{"tags":{"$type":"array"}}"#, r#"{"$addToSet":{"tags":{"$each":["x","new"]}}}"#),
+            (
+                r#"{"tags":{"$type":"array"}}"#,
+                r#"{"$push":{"tags":{"$each":["q"],"$position":0,"$sort":1,"$slice":-4}}}"#,
+            ),
+            (r#"{"a":2}"#, r#"{"$min":{"a":-5}}"#),
+            (r#"{"a":10}"#, r#"{"$max":{"a":50},"$rename":{"n.v":"n.w"}}"#),
+            (r#"{"tags":{"$type":"array"}}"#, r#"{"$pop":{"tags":1}}"#),
+            (r#"{"tags":"new"}"#, r#"{"$rename":{"tags":"labels"}}"#),
+            (r#"{"a":{"$type":"array"}}"#, r#"{"$inc":{"a.$[]":1}}"#),
+            (
+                r#"{"tags":{"$type":"array"}}"#,
+                r#"{"$set":{"tags.$[t]":"S"},"$arrayFilters":[{"t":{"$type":"string"}}]}"#,
+            ),
+            (r#"{"tags":"S"}"#, r#"{"$set":{"tags.$":"T"}}"#),
+            (r#"{"tags":{"$exists":true}}"#, r#"{"$currentDate":{"stamp":true}}"#),
+            // one document it can't be done to, so no document changes
+            (r#"{}"#, r#"{"$push":{"tags":"nope"}}"#),
+        ]
+            .iter()
+            .enumerate() {
+            let (filter, update) = (json_doc(filter), json_doc(update));
+            // a document where the field is not an array makes the whole update fail, in both
+            let a = plain.update(&filter, &update, None);
+            let b = indexed.update(&filter, &update, None);
+            assert_eq!(a.is_ok(), b.is_ok(), "update number {}", i);
+            worked += usize::from(a.is_ok());
+
+            for (j, filter) in filters.iter().enumerate() {
+                let (x, y) = (
+                    plain.find(filter, &FindOptions::default()),
+                    indexed.find(filter, &FindOptions::default()),
+                );
+                assert_eq!(ids(x.unwrap()), ids(y.unwrap()), "update {} filter {}", i, j);
+            }
+        }
+        // not every update is refused
+        assert!(worked >= 17, "{}", worked);
+    }
+
+    #[test]
+    fn dates_in_an_index_answer_the_same_as_a_scan_and_sort_in_order() {
+        let docs: Vec<Document> = [
+            r#"{"d":{"$date":300}}"#,
+            r#"{"d":{"$date":100}}"#,
+            r#"{"d":{"$date":200},"n":1}"#,
+            r#"{"d":{"$date":100},"n":2}"#,
+            r#"{"d":300}"#,
+            r#"{"d":"x"}"#,
+            r#"{"d":[{"$date":100},{"$date":400}]}"#,
+            r#"{}"#,
+        ]
+            .iter()
+            .map(|text| json_doc(text))
+            .collect();
+        let filters: Vec<Document> = [
+            r#"{"d":{"$date":100}}"#,
+            r#"{"d":{"$gt":{"$date":100}}}"#,
+            r#"{"d":{"$gte":{"$date":200},"$lt":{"$date":400}}}"#,
+            r#"{"d":{"$in":[{"$date":100},{"$date":300}]}}"#,
+            r#"{"d":{"$type":"date"}}"#,
+            r#"{"d":{"$not":{"$gt":{"$date":150}}}}"#,
+            r#"{"d":{"$exists":false}}"#,
+        ]
+            .iter()
+            .map(|text| json_doc(text))
+            .collect();
+        indexed_equals_scan(&["d"], docs.clone(), filters);
+
+        let (mut plain, mut indexed) = (Collection::new(), Collection::new());
+        indexed.create_index("d");
+        for mut doc in docs {
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        for direction in [Direction::Ascending, Direction::Descending] {
+            for limit in [None, Some(3)] {
+                let options = FindOptions {
+                    sort: vec![(String::from("d"), direction)],
+                    skip: 0,
+                    limit,
+                };
+                let (a, b) = (
+                    plain.find(&Document::new(), &options).unwrap(),
+                    indexed.find(&Document::new(), &options).unwrap(),
+                );
+                let key = |docs: &Vec<&Document>|
+                    docs
+                        .iter()
+                        .map(|doc| doc.get_path("d").cloned())
+                        .collect::<Vec<_>>();
+                // equal values may come in a different order of ids, the values may not
+                assert!(key(&a) == key(&b), "{:?} {:?}", limit, direction as u8);
+            }
+        }
     }
 }

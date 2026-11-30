@@ -13,6 +13,8 @@ pub enum Value {
     Float(f64),
     String(String),
     ObjectId(ObjectId),
+    // milliseconds since 1970, in UTC
+    Date(i64),
     Array(Vec<Value>),
     Document(Document),
 }
@@ -27,6 +29,7 @@ impl Value {
             (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::ObjectId(a), Value::ObjectId(b)) => Some(a.cmp(b)),
+            (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
             _ => None,
         }
     }
@@ -41,7 +44,7 @@ impl Value {
     }
 
     // Where a value goes when sorting. Unlike `compare` every pair has an answer:
-    // null, numbers, strings, documents, arrays, ids, bools, in that order, and
+    // null, numbers, strings, documents, arrays, ids, bools, dates, in that order, and
     // NaN before every other number.
     pub fn sort_cmp(&self, other: &Value) -> Ordering {
         let (a, b) = (self.sort_rank(), other.sort_rank());
@@ -53,6 +56,7 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::ObjectId(a), Value::ObjectId(b)) => a.cmp(b),
+            (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::Array(a), Value::Array(b)) => {
                 for (x, y) in a.iter().zip(b) {
                     let order = x.sort_cmp(y);
@@ -97,6 +101,7 @@ impl Value {
             Value::Array(_) => 4,
             Value::ObjectId(_) => 5,
             Value::Bool(_) => 6,
+            Value::Date(_) => 7,
         }
     }
 
@@ -201,7 +206,11 @@ mod tests {
             Value::Array(vec![Value::Int(2)]),
             Value::ObjectId(ObjectId::new()),
             Value::Bool(false),
-            Value::Bool(true)
+            Value::Bool(true),
+            Value::Date(i64::MIN),
+            Value::Date(-1),
+            Value::Date(0),
+            Value::Date(1_700_000_000_000)
         ]
     }
 

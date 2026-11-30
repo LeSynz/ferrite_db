@@ -6,6 +6,7 @@ description = "Work in progress: a Mongo-style document database server, built w
 license = "MIT"
 
 [dependencies]
+regex = "1"
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
