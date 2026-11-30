@@ -296,34 +296,37 @@ fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, E
 
 pub fn read(db: &Database, request: &Request) -> String {
     match request {
-        Request::Find { collection, filter, options, projection } =>
-            match db.find(collection, filter, options) {
-                Ok(docs) => {
-                    // projecting copies only what is asked for
-                    let docs = docs
-                        .into_iter()
-                        .map(|doc| {
-                            Value::Document(match projection {
-                                Some(projection) => projection.apply(doc),
-                                None => doc.clone(),
-                            })
+        Request::Find { collection, filter, options, projection } => {
+            // the reply is built while the collection is locked, and a projection copies
+            // only what it keeps
+            let found = db.find_with(collection, filter, options, |docs| {
+                let docs = docs
+                    .into_iter()
+                    .map(|doc| {
+                        Value::Document(match projection {
+                            Some(projection) => projection.apply(doc),
+                            None => doc.clone(),
                         })
-                        .collect();
-                    limited(ok("docs", Value::Array(docs)))
+                    })
+                    .collect();
+                limited(ok("docs", Value::Array(docs)))
+            });
+            found.unwrap_or_else(|e| error(&e))
+        }
+        Request::Get { collection, id, projection } => {
+            db.get_with(collection, id, |doc| {
+                match doc {
+                    Some(doc) => {
+                        let doc = match projection {
+                            Some(projection) => projection.apply(doc),
+                            None => doc.clone(),
+                        };
+                        limited(ok("doc", Value::Document(doc)))
+                    }
+                    None => ok("doc", Value::Null),
                 }
-                Err(e) => error(&e),
-            }
-        Request::Get { collection, id, projection } =>
-            match db.get(collection, id) {
-                Some(doc) => {
-                    let doc = match projection {
-                        Some(projection) => projection.apply(doc),
-                        None => doc.clone(),
-                    };
-                    limited(ok("doc", Value::Document(doc)))
-                }
-                None => ok("doc", Value::Null),
-            }
+            })
+        }
         Request::Count { collection, filter } =>
             match db.count(collection, filter) {
                 Ok(count) => ok("count", Value::Int(count as i64)),
@@ -361,39 +364,50 @@ fn limited(reply: String) -> String {
     reply
 }
 
+// A request that has to have the whole database to itself: it changes the users or the
+// whole log, and not one collection.
+impl Request {
+    pub fn exclusive(&self) -> bool {
+        matches!(
+            self,
+            Request::Compact |
+                Request::CreateUser { .. } |
+                Request::UpdateUser { .. } |
+                Request::DropUser { .. }
+        )
+    }
+
+    // The collection that has to be there before it can be run, since only a caller with the
+    // whole database makes one.
+    pub fn creates(&self) -> Option<&str> {
+        match self {
+            Request::Insert { collection, .. } | Request::CreateIndex { collection, .. } => {
+                Some(collection)
+            }
+            Request::Update { collection, upsert: true, .. } => Some(collection),
+            _ => None,
+        }
+    }
+}
+
+// Runs a write with the whole database to itself, and compacts the log if it wants it.
+#[cfg(test)]
 pub fn write(db: &mut Database, request: Request) -> String {
+    if let Some(collection) = request.creates() {
+        db.ensure_collection(collection);
+    }
+    let response = if request.exclusive() {
+        write_exclusive(db, request)
+    } else {
+        write_shared(db, request)
+    };
+    db.compact_if_wanted();
+    response
+}
+
+// The writes that need the whole database, which the server gives them with its lock.
+pub fn write_exclusive(db: &mut Database, request: Request) -> String {
     let result = match request {
-        Request::Insert { collection, doc } => {
-            db.insert(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
-        }
-        Request::Update { collection, filter, update, limit, upsert } => {
-            return match db.update(&collection, &filter, &update, limit) {
-                Ok(0) if upsert => {
-                    match db.upsert(&collection, &filter, &update) {
-                        Ok(id) => {
-                            ok_all(
-                                vec![("count", Value::Int(1)), ("upserted", Value::ObjectId(id))]
-                            )
-                        }
-                        Err(e) => error(&e),
-                    }
-                }
-                Ok(count) => ok("count", Value::Int(count as i64)),
-                Err(e) => error(&e),
-            };
-        }
-        Request::Delete { collection, id } => {
-            db.delete(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
-        }
-        Request::DeleteMany { collection, filter, limit } => {
-            db.delete_many(&collection, &filter, limit).map(|count| (
-                "deleted",
-                Value::Int(count as i64),
-            ))
-        }
-        Request::CreateIndex { collection, field } => {
-            db.create_index(&collection, &field).map(|created| ("created", Value::Bool(created)))
-        }
         Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
         // slow on purpose, and under the lock, but only an admin gets here
         Request::CreateUser { name, password, role } => {
@@ -409,7 +423,51 @@ pub fn write(db: &mut Database, request: Request) -> String {
             ))
         }
         Request::DropUser { name } => db.drop_user(&name).map(|_| ("dropped", Value::Bool(true))),
-        _ => Err(Error::bad_request("not a write request")),
+        _ => Err(Error::bad_request("not a write that needs the whole database")),
+    };
+
+    match result {
+        Ok((name, value)) => ok(name, value),
+        Err(e) => error(&e),
+    }
+}
+
+// The writes to one collection, which can run while others do. The collection has to be
+// there already if the request is one that `creates` it.
+pub fn write_shared(db: &Database, request: Request) -> String {
+    let result = match request {
+        Request::Insert { collection, doc } => {
+            db.insert_in(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
+        }
+        Request::Update { collection, filter, update, limit, upsert } => {
+            return match db.update_in(&collection, &filter, &update, limit) {
+                Ok(0) if upsert => {
+                    match db.upsert_in(&collection, &filter, &update) {
+                        Ok(id) => {
+                            ok_all(
+                                vec![("count", Value::Int(1)), ("upserted", Value::ObjectId(id))]
+                            )
+                        }
+                        Err(e) => error(&e),
+                    }
+                }
+                Ok(count) => ok("count", Value::Int(count as i64)),
+                Err(e) => error(&e),
+            };
+        }
+        Request::Delete { collection, id } => {
+            db.delete_in(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
+        }
+        Request::DeleteMany { collection, filter, limit } => {
+            db.delete_many_in(&collection, &filter, limit).map(|count| (
+                "deleted",
+                Value::Int(count as i64),
+            ))
+        }
+        Request::CreateIndex { collection, field } => {
+            db.create_index_in(&collection, &field).map(|created| ("created", Value::Bool(created)))
+        }
+        _ => Err(Error::bad_request("not a write to a collection")),
     };
 
     match result {

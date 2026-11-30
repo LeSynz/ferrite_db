@@ -1,7 +1,7 @@
 use std::io::{ self, BufRead, BufReader, ErrorKind, Read, Write };
 use std::net::{ Shutdown, TcpListener, TcpStream };
 use std::sync::atomic::{ AtomicUsize, Ordering };
-use std::sync::{ Arc, RwLock };
+use std::sync::{ Arc, RwLock, RwLockReadGuard, RwLockWriteGuard };
 use std::thread;
 use std::time::{ Duration, Instant };
 
@@ -9,7 +9,15 @@ use rustls::{ ServerConfig, ServerConnection, StreamOwned };
 
 use crate::engine::database::Database;
 use crate::error::Error;
-use crate::protocol::request::{ Request, authenticated, error, read, scram_reply, write };
+use crate::protocol::request::{
+    Request,
+    authenticated,
+    error,
+    read,
+    scram_reply,
+    write_exclusive,
+    write_shared,
+};
 use crate::storage::log::Durable;
 use crate::users::Role;
 use crate::users::scram::{ self, Exchange };
@@ -435,20 +443,50 @@ fn respond(
             )
         }
         Ok(request) if request.is_write() => {
-            let (response, ticket) = {
-                let mut db = db.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-                (write(&mut db, request), durable.map(|d| d.appended()))
-            };
-
-            if let (Some(durable), Some(ticket)) = (durable, ticket) {
-                if let Err(e) = durable.wait(ticket) {
+            let response = run_write(db, request);
+            // after the write, so what is waited for is at least that
+            if let Some(durable) = durable {
+                if let Err(e) = durable.wait(durable.appended()) {
                     return error(&e);
                 }
             }
             response
         }
-        Ok(request) => read(&db.read().unwrap_or_else(|poisoned| poisoned.into_inner()), &request),
+        Ok(request) => read(&shared(db), &request),
     }
+}
+
+// The lock around the whole database is held for reading by everything that works on one
+// collection, so any number of them go on at once and each is held up only by the others
+// that want the same collection. It is held for writing only by what has to have it all:
+// making a collection (once, the first time it is used), the users, and the log being
+// rewritten.
+pub(crate) fn shared(db: &RwLock<Database>) -> RwLockReadGuard<'_, Database> {
+    db.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn exclusive(db: &RwLock<Database>) -> RwLockWriteGuard<'_, Database> {
+    db.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn run_write(db: &RwLock<Database>, request: Request) -> String {
+    if request.exclusive() {
+        let mut db = exclusive(db);
+        let response = write_exclusive(&mut db, request);
+        db.compact_if_wanted();
+        return response;
+    }
+
+    if let Some(collection) = request.creates() {
+        if !shared(db).has_collection(collection) {
+            exclusive(db).ensure_collection(collection);
+        }
+    }
+    let response = write_shared(&shared(db), request);
+    if shared(db).wants_compaction() {
+        exclusive(db).compact_if_wanted();
+    }
+    response
 }
 
 #[cfg(test)]
