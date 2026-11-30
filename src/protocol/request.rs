@@ -664,4 +664,65 @@ mod tests {
         }
         assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 0);
     }
+
+    #[test]
+    fn arrays_work_end_to_end() {
+        let mut db = Database::new();
+        inserted_id(&mut db, r#"{"name":"a","tags":["red","blue"],"scores":[1,9],"items":[{"p":5,"q":1},{"p":20,"q":3}]}"#);
+        inserted_id(&mut db, r#"{"name":"b","tags":["green"],"scores":[5],"items":[{"p":7,"q":9}]}"#);
+        inserted_id(&mut db, r#"{"name":"c","tags":"red"}"#);
+
+        let count = |db: &mut Database, filter: &str| {
+            let line = format!(r#"{{"cmd":"count","collection":"users","filter":{}}}"#, filter);
+            number(&run(db, &line), "count")
+        };
+        let checks = |db: &mut Database| {
+            assert_eq!(count(db, r#"{"tags":"red"}"#), 2);
+            assert_eq!(count(db, r#"{"tags":{"$in":["green","blue"]}}"#), 2);
+            assert_eq!(count(db, r#"{"tags":{"$all":["red","blue"]}}"#), 1);
+            assert_eq!(count(db, r#"{"tags":{"$size":1}}"#), 1);
+            assert_eq!(count(db, r#"{"tags":{"$ne":"red"}}"#), 1);
+            assert_eq!(count(db, r#"{"scores":{"$gt":4,"$lt":2}}"#), 1);
+            assert_eq!(count(db, r#"{"scores":{"$elemMatch":{"$gt":4,"$lt":2}}}"#), 0);
+            assert_eq!(count(db, r#"{"scores.0":1}"#), 1);
+            assert_eq!(count(db, r#"{"items.p":{"$gte":20}}"#), 1);
+            assert_eq!(count(db, r#"{"items":{"$elemMatch":{"p":{"$gt":6},"q":{"$gt":5}}}}"#), 1);
+            assert_eq!(count(db, r#"{"items":{"$elemMatch":{"p":{"$gt":6},"q":{"$lt":2}}}}"#), 0);
+        };
+        checks(&mut db);
+
+        for field in ["tags", "scores", "items.p"] {
+            let line = format!(r#"{{"cmd":"createIndex","collection":"users","field":"{}"}}"#, field);
+            assert!(succeeded(&run(&mut db, &line)));
+        }
+        checks(&mut db);
+
+        let update = r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.1":"purple","items.0.p":6},"$inc":{"scores.2":2}}}"#;
+        // $inc past the end adds the element
+        assert_eq!(number(&run(&mut db, update), "count"), 1);
+        assert_eq!(count(&mut db, r#"{"tags":"blue"}"#), 0);
+        assert_eq!(count(&mut db, r#"{"tags":"purple"}"#), 1);
+        assert_eq!(count(&mut db, r#"{"items.p":{"$lt":7,"$gt":5}}"#), 1);
+        assert_eq!(count(&mut db, r#"{"scores":{"$size":3}}"#), 1);
+
+        let too_far = r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.9":"x"}}}"#;
+        assert!(!succeeded(&run(&mut db, too_far)));
+        assert_eq!(count(&mut db, r#"{"tags":"x"}"#), 0);
+    }
+
+    #[test]
+    fn bad_array_operators_are_errors() {
+        let mut db = Database::new();
+        inserted_id(&mut db, r#"{"a":[1]}"#);
+        for filter in [
+            r#"{"a":{"$all":1}}"#,
+            r#"{"a":{"$size":-1}}"#,
+            r#"{"a":{"$size":"1"}}"#,
+            r#"{"a":{"$elemMatch":5}}"#,
+            r#"{"a":{"$elemMatch":{"$nope":1}}}"#,
+        ] {
+            let line = format!(r#"{{"cmd":"find","collection":"users","filter":{}}}"#, filter);
+            assert!(!succeeded(&run(&mut db, &line)), "{}", filter);
+        }
+    }
 }

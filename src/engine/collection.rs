@@ -1006,4 +1006,198 @@ mod tests {
         assert!(indexed.find(&eq("$nope", Value::Int(1)), &options).is_err());
         assert!(indexed.find(&eq("g", Value::Document(eq("$in", Value::Int(1)))), &options).is_err());
     }
+
+    fn op(name: &str, value: Value) -> Value {
+        Value::Document(eq(name, value))
+    }
+
+    fn list(items: Vec<Value>) -> Value {
+        Value::Array(items)
+    }
+
+    fn ints(numbers: &[i64]) -> Value {
+        list(numbers.iter().map(|n| Value::Int(*n)).collect())
+    }
+
+    fn priced(prices: &[i64]) -> Value {
+        list(prices.iter().map(|p| Value::Document(eq("price", Value::Int(*p)))).collect())
+    }
+
+    fn collections_with_arrays() -> (Collection, Collection) {
+        let (mut plain, mut indexed) = (Collection::new(), Collection::new());
+        for field in ["tags", "scores", "items.price", "one"] {
+            indexed.create_index(field);
+        }
+
+        let docs = vec![
+            vec![("tags", list(vec![s("red"), s("blue")])), ("scores", ints(&[1, 9])), ("items", priced(&[5, 20])), ("one", s("red"))],
+            vec![("tags", list(vec![s("red")])), ("scores", ints(&[5, 5, 5])), ("items", priced(&[5])), ("one", Value::Int(1))],
+            vec![("tags", list(vec![])), ("scores", ints(&[])), ("items", priced(&[])), ("one", Value::Null)],
+            vec![("tags", s("red")), ("scores", Value::Int(9)), ("items", Value::Document(eq("price", Value::Int(5)))), ("one", ints(&[1]))],
+            vec![("tags", list(vec![Value::Null, s("green")])), ("scores", list(vec![Value::Float(1.0), Value::Float(f64::NAN)])), ("items", priced(&[7, 7])), ("one", s("blue"))],
+            vec![("tags", list(vec![list(vec![s("red")]), s("blue")])), ("scores", list(vec![ints(&[1]), Value::Int(2)])), ("items", list(vec![Value::Int(5), Value::Document(eq("price", s("5")))])), ("one", Value::Bool(true))],
+            vec![("other", Value::Int(1))],
+            vec![("tags", list(vec![s("red"), s("red"), s("blue")])), ("scores", ints(&[100])), ("items", priced(&[20, 20])), ("one", s("red"))],
+        ];
+        for pairs in docs {
+            let mut doc = Document::from_pairs(pairs);
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        (plain, indexed)
+    }
+
+    fn array_filters() -> Vec<Document> {
+        let ranged = |a: (&str, Value), b: (&str, Value)| {
+            Value::Document(Document::from_pairs(vec![a, b]))
+        };
+        vec![
+            eq("tags", s("red")),
+            eq("tags", s("blue")),
+            eq("tags", s("none")),
+            eq("tags", Value::Null),
+            eq("tags", list(vec![s("red")])),
+            eq("tags", list(vec![])),
+            eq("tags", op("$in", list(vec![s("green"), s("blue")]))),
+            eq("tags", op("$in", list(vec![list(vec![s("red")]), s("none")]))),
+            eq("tags", op("$gt", s("g"))),
+            eq("tags", op("$all", list(vec![s("red"), s("blue")]))),
+            eq("tags", op("$size", Value::Int(2))),
+            eq("tags", op("$ne", s("red"))),
+            eq("scores", Value::Int(1)),
+            eq("scores", Value::Float(9.0)),
+            eq("scores", Value::Int(5)),
+            eq("scores", op("$gt", Value::Int(8))),
+            eq("scores", op("$gte", Value::Int(100))),
+            eq("scores", op("$lt", Value::Int(2))),
+            eq("scores", ranged(("$gt", Value::Int(2)), ("$lt", Value::Int(9)))),
+            eq("scores", ranged(("$gt", Value::Int(2)), ("$lte", Value::Int(2)))),
+            eq("scores", op("$elemMatch", ranged(("$gt", Value::Int(2)), ("$lt", Value::Int(9))))),
+            eq("scores", op("$in", list(vec![Value::Int(1), Value::Int(100)]))),
+            eq("scores", op("$gt", Value::Float(f64::NAN))),
+            eq("items.price", Value::Int(5)),
+            eq("items.price", Value::Int(20)),
+            eq("items.price", s("5")),
+            eq("items.price", op("$gt", Value::Int(6))),
+            eq("items.price", op("$lt", Value::Int(6))),
+            eq("items.price", op("$gte", s("0"))),
+            eq("items.price", op("$in", list(vec![Value::Int(7), Value::Int(100)]))),
+            eq("items", op("$elemMatch", Value::Document(eq("price", op("$gt", Value::Int(6)))))),
+            eq("one", s("red")),
+            eq("one", Value::Int(1)),
+            eq("one", op("$in", list(vec![Value::Int(1), s("blue")]))),
+            Document::from_pairs(vec![("tags", s("red")), ("scores", op("$gt", Value::Int(4)))]),
+            Document::new(),
+        ]
+    }
+
+    fn arrays_answer_the_same(plain: &Collection, indexed: &Collection) {
+        for (i, filter) in array_filters().iter().enumerate() {
+            let (a, b) = (plain.find(filter, &FindOptions::default()), indexed.find(filter, &FindOptions::default()));
+            assert_eq!(ids(a.unwrap()), ids(b.unwrap()), "filter number {}", i);
+        }
+    }
+
+    #[test]
+    fn an_index_gives_the_same_answers_as_a_scan_with_arrays_too() {
+        let (plain, indexed) = collections_with_arrays();
+        arrays_answer_the_same(&plain, &indexed);
+
+        // and these really used the index
+        for filter in [
+            eq("tags", s("red")),
+            eq("scores", op("$gt", Value::Int(8))),
+            eq("items.price", Value::Int(5)),
+            eq("tags", op("$in", list(vec![s("green")]))),
+        ] {
+            assert!(indexed.candidates(&filter).is_some());
+        }
+        // and these can't
+        for filter in [eq("tags", list(vec![s("red")])), eq("tags", op("$all", list(vec![s("red")])))] {
+            assert!(indexed.candidates(&filter).is_none());
+        }
+    }
+
+    #[test]
+    fn a_document_is_found_once_however_many_of_its_elements_match() {
+        let (_, indexed) = collections_with_arrays();
+        let found = indexed.find(&eq("tags", s("red")), &FindOptions::default()).unwrap();
+        // the ones with red in the array more than once, and the plain "red" one, count once each
+        assert_eq!(found.len(), 4);
+        let all = ids(found);
+        let mut unique = all.clone();
+        unique.dedup();
+        assert_eq!(all, unique);
+
+        let two = eq("items.price", op("$in", list(vec![Value::Int(5), Value::Int(20)])));
+        let found = ids(indexed.find(&two, &FindOptions::default()).unwrap());
+        let mut unique = found.clone();
+        unique.dedup();
+        assert_eq!(found, unique);
+    }
+
+    #[test]
+    fn the_index_follows_changes_to_arrays() {
+        let (mut plain, mut indexed) = collections_with_arrays();
+
+        let set = |path: &str, value: Value| {
+            Document::from_pairs(vec![(
+                "$set",
+                Value::Document(Document::from_pairs(vec![(path, value)])),
+            )])
+        };
+        let inc = |path: &str| {
+            Document::from_pairs(vec![(
+                "$inc",
+                Value::Document(Document::from_pairs(vec![(path, Value::Int(1))])),
+            )])
+        };
+        let with_list = |field: &str| eq(field, Value::Document(eq("$size", Value::Int(1))));
+
+        for c in [&mut plain, &mut indexed] {
+            c.update(&eq("tags", s("blue")), &set("tags.0", s("purple")), None).unwrap();
+            c.update(&with_list("tags"), &set("tags", list(vec![s("red"), s("pink")])), None).unwrap();
+            c.update(&eq("scores", Value::Int(100)), &set("scores.1", Value::Int(7)), None).unwrap();
+            c.update(&eq("items.price", Value::Int(20)), &inc("items.0.price"), None).unwrap();
+            c.update(&eq("items.price", Value::Int(7)), &set("items.2", Value::Document(eq("price", Value::Int(3)))), None).unwrap();
+            c.delete_many(&eq("scores", Value::Int(9)), None).unwrap();
+        }
+        arrays_answer_the_same(&plain, &indexed);
+
+        let mut again = Document::from_pairs(vec![("tags", list(vec![s("red"), s("blue")]))]);
+        again.ensure_id();
+        plain.insert(again.clone()).unwrap();
+        indexed.insert(again).unwrap();
+        arrays_answer_the_same(&plain, &indexed);
+    }
+
+    #[test]
+    fn sorting_through_an_index_still_works_when_values_are_arrays() {
+        let mut c = Collection::new();
+        c.create_index("tags");
+        for pairs in [
+            vec![("tags", list(vec![s("b"), s("a")]))],
+            vec![("tags", s("a"))],
+            vec![("tags", list(vec![s("a")]))],
+            vec![("other", Value::Int(1))],
+        ] {
+            let mut doc = Document::from_pairs(pairs);
+            doc.ensure_id();
+            c.insert(doc).unwrap();
+        }
+        let options = FindOptions {
+            sort: vec![(String::from("tags"), Direction::Ascending)],
+            limit: Some(10),
+            ..FindOptions::default()
+        };
+        assert!(c.find_in_index_order(&Document::new(), &options).unwrap().is_some());
+        let found = c.find(&Document::new(), &options).unwrap();
+        assert_eq!(found.len(), 4);
+        // missing, then the string, then the two arrays
+        assert!(found[0].fields.get("tags").is_none());
+        assert!(matches!(found[1].fields.get("tags"), Some(Value::String(_))));
+        assert!(matches!(found[2].fields.get("tags"), Some(Value::Array(items)) if items.len() == 1));
+        assert!(matches!(found[3].fields.get("tags"), Some(Value::Array(items)) if items.len() == 2));
+    }
 }

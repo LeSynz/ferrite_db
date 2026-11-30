@@ -796,4 +796,30 @@ mod tests {
         }
         assert!(db.create_index("users", "a.b.c").unwrap());
     }
+
+    #[test]
+    fn array_updates_and_indexes_replay() {
+        let path = temp_log("arrays");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            let mut doc = Document::new();
+            doc.set_path("tags", Value::Array(vec![Value::String(String::from("red"))])).unwrap();
+            db.insert("users", doc).unwrap();
+            db.create_index("users", "tags").unwrap();
+
+            let push = Document::from_pairs(vec![(
+                "$set",
+                Value::Document(Document::from_pairs(vec![("tags.1", Value::String(String::from("blue")))])),
+            )]);
+            assert_eq!(db.update("users", &Document::new(), &push, None).unwrap(), 1);
+        }
+
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert!(db.collection("users").has_index("tags"));
+        let blue = Document::from_pairs(vec![("tags", Value::String(String::from("blue")))]);
+        assert_eq!(db.find("users", &blue, &FindOptions::default()).unwrap().len(), 1);
+
+        fs::remove_file(&path).unwrap();
+    }
 }

@@ -189,4 +189,59 @@ mod tests {
         );
         assert!(apply_update(&mut doc, &update("$set", vec![("a", bad_in_array)])).is_err());
     }
+
+    fn with_lists() -> Document {
+        let item = |price: i64| Value::Document(Document::from_pairs(vec![("price", Value::Int(price))]));
+        Document::from_pairs(vec![
+            ("scores", Value::Array(vec![Value::Int(1), Value::Int(2)])),
+            ("items", Value::Array(vec![item(5), item(7)])),
+        ])
+    }
+
+    #[test]
+    fn set_and_inc_with_a_position() {
+        let mut doc = with_lists();
+        apply_update(&mut doc, &update("$set", vec![("scores.0", Value::Int(10))])).unwrap();
+        apply_update(&mut doc, &update("$inc", vec![("scores.1", Value::Int(5))])).unwrap();
+        apply_update(&mut doc, &update("$inc", vec![("items.1.price", Value::Int(1))])).unwrap();
+        apply_update(&mut doc, &update("$set", vec![("items.0.name", s("a"))])).unwrap();
+
+        assert!(matches!(doc.get_path("scores.0"), Some(Value::Int(10))));
+        assert!(matches!(doc.get_path("scores.1"), Some(Value::Int(7))));
+        assert!(matches!(doc.get_path("items.1.price"), Some(Value::Int(8))));
+        assert!(matches!(doc.get_path("items.0.name"), Some(Value::String(n)) if n == "a"));
+    }
+
+    #[test]
+    fn set_and_inc_can_add_to_the_end_of_an_array() {
+        let mut doc = with_lists();
+        apply_update(&mut doc, &update("$set", vec![("scores.2", Value::Int(3))])).unwrap();
+        apply_update(&mut doc, &update("$inc", vec![("scores.3", Value::Int(4))])).unwrap();
+        assert!(matches!(doc.get_path("scores"), Some(Value::Array(items)) if items.len() == 4));
+        assert!(matches!(doc.get_path("scores.3"), Some(Value::Int(4))));
+    }
+
+    #[test]
+    fn a_position_past_the_end_or_a_name_in_an_array_is_an_error() {
+        let mut doc = with_lists();
+        for path in ["scores.5", "scores.x", "scores.-1", "scores.01", "scores.99999999999", "items.0.price.x"] {
+            assert!(apply_update(&mut doc, &update("$set", vec![(path, Value::Int(1))])).is_err(), "{}", path);
+        }
+        assert!(apply_update(&mut doc, &update("$inc", vec![("scores.5", Value::Int(1))])).is_err());
+        // and an array is not a number
+        assert!(apply_update(&mut doc, &update("$inc", vec![("scores", Value::Int(1))])).is_err());
+    }
+
+    #[test]
+    fn a_failed_update_with_arrays_leaves_nothing_half_done_for_the_caller_to_see() {
+        // apply_update says it can leave a copy half changed, which is why callers pass a copy
+        let original = with_lists();
+        let mut copy = original.clone();
+        let both = Document::from_pairs(vec![(
+            "$set",
+            Value::Document(Document::from_pairs(vec![("scores.0", Value::Int(9)), ("scores.9", Value::Int(9))])),
+        )]);
+        assert!(apply_update(&mut copy, &both).is_err());
+        assert!(matches!(original.get_path("scores.0"), Some(Value::Int(1))));
+    }
 }

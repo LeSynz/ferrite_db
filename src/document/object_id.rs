@@ -5,7 +5,7 @@ use std::time::{ SystemTime, UNIX_EPOCH };
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 // seconds, process id, counter
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ObjectId([u8; 12]);
 
 impl ObjectId {
