@@ -1,5 +1,5 @@
 use std::io::{ self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write };
-use std::net::{ TcpListener, TcpStream };
+use std::net::{ Shutdown, TcpListener, TcpStream };
 use std::sync::atomic::{ AtomicUsize, Ordering };
 use std::sync::{ Arc, RwLock };
 use std::thread;
@@ -116,13 +116,13 @@ fn handle(
 
         line.clear();
         // reading one byte past the limit shows a line is too long without reading all of it
-        let read = (&mut reader).take(max_line as u64 + 1).read_line(&mut line)?;
+        let read = (&mut reader).take((max_line as u64) + 1).read_line(&mut line)?;
         if read == 0 {
             return Ok(());
         }
         if line.len() > max_line {
             send(&mut writer, &error("request too long"))?;
-            return Ok(());
+            return hang_up(&mut reader, &writer);
         }
 
         let text = line.trim();
@@ -138,7 +138,7 @@ fn handle(
                         Login::Wrong => {
                             thread::sleep(WRONG_TOKEN_DELAY);
                             send(&mut writer, &error("authentication failed"))?;
-                            return Ok(());
+                            return hang_up(&mut reader, &writer);
                         }
                         Login::Required => error("authentication required"),
                     }
@@ -170,6 +170,17 @@ fn login(line: &str, token: &str) -> Login {
         Ok(Request::Auth { .. }) => Login::Wrong,
         _ => Login::Required,
     }
+}
+
+// Closing a socket that still has unread data in it makes the OS reset the
+// connection, and the reset can wipe out the reply the client has not read yet.
+// So stop sending, read what is left (not too much of it), then close.
+fn hang_up(reader: &mut BufReader<TcpStream>, writer: &BufWriter<TcpStream>) -> io::Result<()> {
+    let stream = writer.get_ref();
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let _ = io::copy(&mut reader.take(1 << 20), &mut io::sink());
+    Ok(())
 }
 
 fn send(writer: &mut impl Write, text: &str) -> io::Result<()> {
@@ -270,7 +281,9 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
-        let path = std::path::PathBuf::from(format!("target/ferrite_{}_{}.log", name, std::process::id()));
+        let path = std::path::PathBuf::from(
+            format!("target/ferrite_{}_{}.log", name, std::process::id())
+        );
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -279,10 +292,14 @@ mod tests {
     fn answers_json_lines() {
         let mut client = Client::connect(start());
 
-        let reply = client.ask(r#"{"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25}}"#);
+        let reply = client.ask(
+            r#"{"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25}}"#
+        );
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
 
-        let reply = client.ask(r#"{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}}}"#);
+        let reply = client.ask(
+            r#"{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}}}"#
+        );
         assert!(reply.contains(r#""name":"Dylan""#), "{}", reply);
 
         let reply = client.ask("not json");
@@ -302,7 +319,11 @@ mod tests {
                 thread::spawn(move || {
                     let mut client = Client::connect(addr);
                     for i in 0..50 {
-                        let line = format!(r#"{{"cmd":"insert","collection":"n","doc":{{"c":{},"i":{}}}}}"#, c, i);
+                        let line = format!(
+                            r#"{{"cmd":"insert","collection":"n","doc":{{"c":{},"i":{}}}}}"#,
+                            c,
+                            i
+                        );
                         assert!(client.ask(&line).contains(r#""ok":true"#));
                     }
                 })
@@ -385,7 +406,12 @@ mod tests {
 
                 let secs = start.elapsed().as_secs_f64();
                 let writes = (total / clients) * clients;
-                println!("{:<20} {:>3} clients {:>10.0} writes/s", name, clients, writes as f64 / secs);
+                println!(
+                    "{:<20} {:>3} clients {:>10.0} writes/s",
+                    name,
+                    clients,
+                    (writes as f64) / secs
+                );
                 std::fs::remove_file(&path).unwrap();
             }
         }
@@ -431,7 +457,10 @@ mod tests {
         let addr = start();
         let mut client = Client::connect(addr);
 
-        let bomb = format!(r#"{{"cmd":"insert","collection":"u","doc":{{"a":{}}}}}"#, "[".repeat(200_000));
+        let bomb = format!(
+            r#"{{"cmd":"insert","collection":"u","doc":{{"a":{}}}}}"#,
+            "[".repeat(200_000)
+        );
         let reply = client.ask(&bomb);
         assert!(reply.contains(r#""ok":false"#), "{}", reply);
         assert!(reply.contains("nested too deeply"), "{}", reply);
@@ -470,7 +499,10 @@ mod tests {
 
     #[test]
     fn a_silent_client_is_dropped() {
-        let limits = Limits { idle_timeout: std::time::Duration::from_millis(200), ..Limits::default() };
+        let limits = Limits {
+            idle_timeout: std::time::Duration::from_millis(200),
+            ..Limits::default()
+        };
         let mut client = Client::connect(start_limited(limits));
 
         thread::sleep(std::time::Duration::from_millis(600));
@@ -479,7 +511,10 @@ mod tests {
 
     #[test]
     fn a_busy_client_is_not_dropped() {
-        let limits = Limits { idle_timeout: std::time::Duration::from_millis(300), ..Limits::default() };
+        let limits = Limits {
+            idle_timeout: std::time::Duration::from_millis(300),
+            ..Limits::default()
+        };
         let mut client = Client::connect(start_limited(limits));
 
         for _ in 0..6 {
@@ -518,7 +553,11 @@ mod tests {
         let mut client = Client::connect(start_locked(Limits::default()));
 
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""authenticated":true"#));
-        assert!(client.ask(r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#).contains(r#""ok":true"#));
+        assert!(
+            client
+                .ask(r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#)
+                .contains(r#""ok":true"#)
+        );
         assert!(client.ask(FIND).contains(r#""a":1"#));
         // logging in twice is harmless
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));

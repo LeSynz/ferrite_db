@@ -29,7 +29,7 @@ pub fn matches(doc: &Document, filter: &Document) -> Result<bool, String> {
             name if name.starts_with('$') => {
                 return Err(format!("unknown operator {}", name));
             }
-            name => field_matches(doc.fields.get(name), condition)?,
+            name => field_matches(doc.get_path(name), condition)?,
         };
 
         if !ok {
@@ -53,7 +53,9 @@ pub fn validate(filter: &Document) -> Result<(), String> {
                 return Err(format!("unknown operator {}", name));
             }
             _ => {
-                let Value::Document(ops) = condition else { continue };
+                let Value::Document(ops) = condition else {
+                    continue;
+                };
                 if !is_operator_doc(ops) {
                     continue;
                 }
@@ -61,8 +63,12 @@ pub fn validate(filter: &Document) -> Result<(), String> {
                     match op.as_str() {
                         "$gt" | "$gte" | "$lt" | "$lte" | "$ne" => {}
                         "$in" if matches!(arg, Value::Array(_)) => {}
-                        "$in" => return Err(String::from("$in needs an array")),
-                        _ => return Err(format!("unknown operator {}", op)),
+                        "$in" => {
+                            return Err(String::from("$in needs an array"));
+                        }
+                        _ => {
+                            return Err(format!("unknown operator {}", op));
+                        }
                     }
                 }
             }
@@ -250,16 +256,18 @@ mod tests {
 
     #[test]
     fn validate_accepts_good_filters_and_rejects_bad_ones() {
-        let nested = Value::Array(vec![Value::Document(Document::from_pairs(vec![("age", op("$gt", Value::Int(1)))]))]);
-        let good = Document::from_pairs(vec![
-            ("name", s("Dylan")),
-            ("age", op("$in", Value::Array(vec![]))),
-            ("$and", nested),
-        ]);
+        let nested = Value::Array(
+            vec![Value::Document(Document::from_pairs(vec![("age", op("$gt", Value::Int(1)))]))]
+        );
+        let good = Document::from_pairs(
+            vec![("name", s("Dylan")), ("age", op("$in", Value::Array(vec![]))), ("$and", nested)]
+        );
         assert!(validate(&good).is_ok());
         assert!(validate(&Document::new()).is_ok());
 
-        let bad_nested = Value::Array(vec![Value::Document(Document::from_pairs(vec![("age", op("$nope", Value::Int(1)))]))]);
+        let bad_nested = Value::Array(
+            vec![Value::Document(Document::from_pairs(vec![("age", op("$nope", Value::Int(1)))]))]
+        );
         let bad = [
             Document::from_pairs(vec![("$nope", Value::Int(1))]),
             Document::from_pairs(vec![("age", op("$nope", Value::Int(1)))]),
@@ -271,5 +279,60 @@ mod tests {
         for filter in &bad {
             assert!(validate(filter).is_err());
         }
+    }
+
+    fn address(city: &str, zip: i64) -> Value {
+        let city = Document::from_pairs(vec![("name", s(city)), ("zip", Value::Int(zip))]);
+        Value::Document(Document::from_pairs(vec![("city", Value::Document(city))]))
+    }
+
+    fn with_address() -> Document {
+        Document::from_pairs(vec![("name", s("Dylan")), ("address", address("Leeds", 10))])
+    }
+
+    fn found(doc: &Document, filter: Vec<(&str, Value)>) -> bool {
+        matches(doc, &Document::from_pairs(filter)).unwrap()
+    }
+
+    #[test]
+    fn paths_in_filters() {
+        let doc = with_address();
+        assert!(found(&doc, vec![("address.city.name", s("Leeds"))]));
+        assert!(!found(&doc, vec![("address.city.name", s("York"))]));
+        assert!(found(&doc, vec![("address.city.zip", op("$gt", Value::Int(5)))]));
+        assert!(!found(&doc, vec![("address.city.zip", op("$gt", Value::Int(10)))]));
+        assert!(
+            found(&doc, vec![("address.city.zip", op("$in", Value::Array(vec![Value::Int(10)])))])
+        );
+        assert!(found(&doc, vec![("address.city.name", op("$ne", s("York")))]));
+        assert!(found(&doc, vec![("name", s("Dylan")), ("address.city.zip", Value::Int(10))]));
+        assert!(!found(&doc, vec![("name", s("Sam")), ("address.city.zip", Value::Int(10))]));
+    }
+
+    #[test]
+    fn a_path_that_leads_nowhere_never_matches() {
+        let doc = with_address();
+        assert!(!found(&doc, vec![("address.country", s("UK"))]));
+        assert!(!found(&doc, vec![("name.first", s("Dylan"))]));
+        assert!(!found(&doc, vec![("address.city.name.x", s("Leeds"))]));
+        assert!(!found(&doc, vec![("address.country", op("$gt", Value::Int(0)))]));
+        // $ne matches a missing field, as it does without a path
+        assert!(found(&doc, vec![("address.country", op("$ne", s("UK")))]));
+    }
+
+    #[test]
+    fn a_whole_document_still_matches_as_a_value() {
+        let doc = with_address();
+        assert!(found(&doc, vec![("address", address("Leeds", 10))]));
+        assert!(!found(&doc, vec![("address", address("Leeds", 11))]));
+    }
+
+    #[test]
+    fn paths_inside_and_or() {
+        let doc = with_address();
+        let leeds = Value::Document(Document::from_pairs(vec![("address.city.name", s("Leeds"))]));
+        let york = Value::Document(Document::from_pairs(vec![("address.city.name", s("York"))]));
+        assert!(found(&doc, vec![("$or", Value::Array(vec![york.clone(), leeds.clone()]))]));
+        assert!(!found(&doc, vec![("$and", Value::Array(vec![york, leeds]))]));
     }
 }

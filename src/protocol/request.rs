@@ -3,16 +3,49 @@ use crate::document::json::{ from_json, to_json };
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
+use crate::query::find::{ Direction, FindOptions };
 
 pub enum Request {
-    Insert { collection: String, doc: Document },
-    Find { collection: String, filter: Document },
-    Get { collection: String, id: ObjectId },
-    Update { collection: String, filter: Document, update: Document },
-    Delete { collection: String, id: ObjectId },
-    CreateIndex { collection: String, field: String },
+    Insert {
+        collection: String,
+        doc: Document,
+    },
+    Find {
+        collection: String,
+        filter: Document,
+        options: FindOptions,
+    },
+    Get {
+        collection: String,
+        id: ObjectId,
+    },
+    Count {
+        collection: String,
+        filter: Document,
+    },
+    Update {
+        collection: String,
+        filter: Document,
+        update: Document,
+        limit: Option<usize>,
+    },
+    Delete {
+        collection: String,
+        id: ObjectId,
+    },
+    DeleteMany {
+        collection: String,
+        filter: Document,
+        limit: Option<usize>,
+    },
+    CreateIndex {
+        collection: String,
+        field: String,
+    },
     Compact,
-    Auth { token: String },
+    Auth {
+        token: String,
+    },
 }
 
 impl Request {
@@ -33,42 +66,132 @@ impl Request {
         match cmd.as_str() {
             "insert" => Ok(Request::Insert { collection, doc: msg.doc_field("doc")? }),
             "find" => {
-                let filter = match msg.fields.get("filter") {
-                    Some(_) => msg.doc_field("filter")?,
-                    None => Document::new(),
+                let options = FindOptions {
+                    sort: sort_spec(&msg)?,
+                    skip: whole_number(&msg, "skip", 0)?.unwrap_or(0),
+                    limit: whole_number(&msg, "limit", 1)?,
                 };
-                Ok(Request::Find { collection, filter })
+                Ok(Request::Find { collection, filter: optional_filter(&msg)?, options })
             }
+            "count" => Ok(Request::Count { collection, filter: optional_filter(&msg)? }),
             "get" => Ok(Request::Get { collection, id: msg.id_field("id")? }),
-            "update" => Ok(Request::Update {
-                collection,
-                filter: msg.doc_field("filter")?,
-                update: msg.doc_field("update")?,
-            }),
-            "delete" => Ok(Request::Delete { collection, id: msg.id_field("id")? }),
-            "createIndex" => Ok(Request::CreateIndex { collection, field: msg.text_field("field")? }),
+            "update" =>
+                Ok(Request::Update {
+                    collection,
+                    filter: msg.doc_field("filter")?,
+                    update: msg.doc_field("update")?,
+                    limit: whole_number(&msg, "limit", 1)?,
+                }),
+            // by id, or by filter for all matches or the first `limit` of them
+            "delete" => {
+                match (msg.fields.contains_key("id"), msg.fields.contains_key("filter")) {
+                    (true, false) => Ok(Request::Delete { collection, id: msg.id_field("id")? }),
+                    (false, true) =>
+                        Ok(Request::DeleteMany {
+                            collection,
+                            filter: msg.doc_field("filter")?,
+                            limit: whole_number(&msg, "limit", 1)?,
+                        }),
+                    (true, true) => Err(String::from("delete takes an id or a filter, not both")),
+                    (false, false) => Err(String::from("delete needs an id or a filter")),
+                }
+            }
+            "createIndex" =>
+                Ok(Request::CreateIndex { collection, field: msg.text_field("field")? }),
             cmd => Err(format!("unknown command {}", cmd)),
         }
     }
 
     pub fn is_write(&self) -> bool {
-        !matches!(self, Request::Find { .. } | Request::Get { .. })
+        !matches!(self, Request::Find { .. } | Request::Get { .. } | Request::Count { .. })
+    }
+}
+
+fn optional_filter(msg: &Document) -> Result<Document, String> {
+    match msg.fields.get("filter") {
+        Some(_) => msg.doc_field("filter"),
+        None => Ok(Document::new()),
+    }
+}
+
+// {"sort": {"age": -1}}, or [["age", -1], ["name", 1]] for more than one field,
+// since the fields of a document have no order
+fn sort_spec(msg: &Document) -> Result<Vec<(String, Direction)>, String> {
+    let direction = |value: &Value| {
+        match value {
+            Value::Int(1) => Ok(Direction::Ascending),
+            Value::Int(-1) => Ok(Direction::Descending),
+            _ => Err(String::from("a sort direction is 1 or -1")),
+        }
+    };
+
+    match msg.fields.get("sort") {
+        None => Ok(Vec::new()),
+        Some(Value::Document(fields)) if fields.fields.len() <= 1 => {
+            fields.fields
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), direction(value)?)))
+                .collect()
+        }
+        Some(Value::Document(_)) => {
+            Err(
+                String::from(
+                    "sorting on several fields takes a list, [[\"age\", 1], [\"name\", -1]]"
+                )
+            )
+        }
+        Some(Value::Array(pairs)) => {
+            pairs
+                .iter()
+                .map(|pair| {
+                    match pair {
+                        Value::Array(pair) =>
+                            match pair.as_slice() {
+                                [Value::String(name), value] =>
+                                    Ok((name.clone(), direction(value)?)),
+                                _ => Err(String::from("each sort entry is [field, direction]")),
+                            }
+                        _ => Err(String::from("each sort entry is [field, direction]")),
+                    }
+                })
+                .collect()
+        }
+        Some(_) => Err(String::from("sort must be a document or a list")),
+    }
+}
+
+// None if the field is not there, an error if it is there and not a whole number of at least `min`
+fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, String> {
+    match msg.fields.get(name) {
+        None => Ok(None),
+        Some(Value::Int(n)) if *n >= min => Ok(Some(*n as usize)),
+        Some(_) => Err(format!("{} must be a whole number of at least {}", name, min)),
     }
 }
 
 pub fn read(db: &Database, request: &Request) -> String {
     match request {
-        Request::Find { collection, filter } => match db.find(collection, filter) {
-            Ok(docs) => {
-                let docs = docs.into_iter().map(|doc| Value::Document(doc.clone())).collect();
-                ok("docs", Value::Array(docs))
+        Request::Find { collection, filter, options } =>
+            match db.find(collection, filter, options) {
+                Ok(docs) => {
+                    let docs = docs
+                        .into_iter()
+                        .map(|doc| Value::Document(doc.clone()))
+                        .collect();
+                    ok("docs", Value::Array(docs))
+                }
+                Err(e) => error(&e),
             }
-            Err(e) => error(&e),
-        },
-        Request::Get { collection, id } => match db.get(collection, id) {
-            Some(doc) => ok("doc", Value::Document(doc.clone())),
-            None => ok("doc", Value::Null),
-        },
+        Request::Get { collection, id } =>
+            match db.get(collection, id) {
+                Some(doc) => ok("doc", Value::Document(doc.clone())),
+                None => ok("doc", Value::Null),
+            }
+        Request::Count { collection, filter } =>
+            match db.count(collection, filter) {
+                Ok(count) => ok("count", Value::Int(count as i64)),
+                Err(e) => error(&e),
+            }
         _ => error("not a read request"),
     }
 }
@@ -78,11 +201,20 @@ pub fn write(db: &mut Database, request: Request) -> String {
         Request::Insert { collection, doc } => {
             db.insert(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
         }
-        Request::Update { collection, filter, update } => {
-            db.update(&collection, &filter, &update).map(|count| ("count", Value::Int(count as i64)))
+        Request::Update { collection, filter, update, limit } => {
+            db.update(&collection, &filter, &update, limit).map(|count| (
+                "count",
+                Value::Int(count as i64),
+            ))
         }
         Request::Delete { collection, id } => {
-            db.delete(&collection, &id).map(|deleted| ("deleted", Value::Bool(deleted)))
+            db.delete(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
+        }
+        Request::DeleteMany { collection, filter, limit } => {
+            db.delete_many(&collection, &filter, limit).map(|count| (
+                "deleted",
+                Value::Int(count as i64),
+            ))
         }
         Request::CreateIndex { collection, field } => {
             db.create_index(&collection, &field).map(|created| ("created", Value::Bool(created)))
@@ -107,10 +239,9 @@ pub fn authenticated() -> String {
 }
 
 pub fn error(message: &str) -> String {
-    let reply = Document::from_pairs(vec![
-        ("ok", Value::Bool(false)),
-        ("error", Value::String(message.to_string())),
-    ]);
+    let reply = Document::from_pairs(
+        vec![("ok", Value::Bool(false)), ("error", Value::String(message.to_string()))]
+    );
     to_json(&Value::Document(reply))
 }
 
@@ -124,7 +255,9 @@ mod tests {
             Ok(request) => read(db, &request),
             Err(e) => error(&e),
         };
-        let Value::Document(reply) = from_json(&text).unwrap() else { panic!("reply is not a document") };
+        let Value::Document(reply) = from_json(&text).unwrap() else {
+            panic!("reply is not a document")
+        };
         reply
     }
 
@@ -154,7 +287,10 @@ mod tests {
     fn get_of_a_missing_id_is_null() {
         let mut db = Database::new();
         let id = ObjectId::new();
-        let reply = run(&mut db, &format!(r#"{{"cmd":"get","collection":"users","id":{{"$oid":"{}"}}}}"#, id));
+        let reply = run(
+            &mut db,
+            &format!(r#"{{"cmd":"get","collection":"users","id":{{"$oid":"{}"}}}}"#, id)
+        );
         assert!(succeeded(&reply));
         assert!(matches!(reply.fields.get("doc"), Some(Value::Null)));
     }
@@ -168,7 +304,10 @@ mod tests {
         let all = run(&mut db, r#"{"cmd":"find","collection":"users"}"#);
         assert!(matches!(all.fields.get("docs"), Some(Value::Array(docs)) if docs.len() == 2));
 
-        let adults = run(&mut db, r#"{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}}}"#);
+        let adults = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}}}"#
+        );
         assert!(matches!(adults.fields.get("docs"), Some(Value::Array(docs)) if docs.len() == 1));
     }
 
@@ -178,7 +317,8 @@ mod tests {
         inserted_id(&mut db, r#"{"age":10}"#);
         inserted_id(&mut db, r#"{"age":30}"#);
 
-        let line = r#"{"cmd":"update","collection":"users","filter":{"age":{"$gt":18}},"update":{"$inc":{"age":1}}}"#;
+        let line =
+            r#"{"cmd":"update","collection":"users","filter":{"age":{"$gt":18}},"update":{"$inc":{"age":1}}}"#;
         let reply = run(&mut db, line);
         assert!(matches!(reply.fields.get("count"), Some(Value::Int(1))));
     }
@@ -189,8 +329,8 @@ mod tests {
         let id = inserted_id(&mut db, r#"{"name":"Dylan"}"#);
         let line = format!(r#"{{"cmd":"delete","collection":"users","id":{}}}"#, id);
 
-        assert!(matches!(run(&mut db, &line).fields.get("deleted"), Some(Value::Bool(true))));
-        assert!(matches!(run(&mut db, &line).fields.get("deleted"), Some(Value::Bool(false))));
+        assert!(matches!(run(&mut db, &line).fields.get("deleted"), Some(Value::Int(1))));
+        assert!(matches!(run(&mut db, &line).fields.get("deleted"), Some(Value::Int(0))));
     }
 
     #[test]
@@ -233,7 +373,9 @@ mod tests {
 
     #[test]
     fn compact_works_on_a_database_with_a_log() {
-        let path = std::path::PathBuf::from(format!("target/ferrite_proto_{}.log", std::process::id()));
+        let path = std::path::PathBuf::from(
+            format!("target/ferrite_proto_{}.log", std::process::id())
+        );
         let _ = std::fs::remove_file(&path);
 
         let mut db = Database::open(&path, crate::storage::log::SyncPolicy::Always).unwrap();
@@ -247,8 +389,279 @@ mod tests {
 
     #[test]
     fn auth_needs_a_token_and_no_collection() {
-        assert!(matches!(Request::parse(r#"{"cmd":"auth","token":"abc"}"#), Ok(Request::Auth { token }) if token == "abc"));
+        assert!(
+            matches!(Request::parse(r#"{"cmd":"auth","token":"abc"}"#), Ok(Request::Auth { token }) if token == "abc")
+        );
         assert!(Request::parse(r#"{"cmd":"auth"}"#).is_err());
         assert!(Request::parse(r#"{"cmd":"auth","token":5}"#).is_err());
+    }
+
+    fn number(reply: &Document, name: &str) -> i64 {
+        match reply.fields.get(name) {
+            Some(Value::Int(n)) => *n,
+            other =>
+                panic!(
+                    "{} is not a number: {}",
+                    name,
+                    other.map_or(String::from("missing"), to_json)
+                ),
+        }
+    }
+
+    fn people(db: &mut Database) {
+        for age in [10, 20, 30, 40] {
+            inserted_id(db, &format!(r#"{{"age":{}}}"#, age));
+        }
+    }
+
+    #[test]
+    fn count_with_and_without_a_filter() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 4);
+        let line = r#"{"cmd":"count","collection":"users","filter":{"age":{"$gt":15}}}"#;
+        assert_eq!(number(&run(&mut db, line), "count"), 3);
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"nope"}"#), "count"), 0);
+        assert!(
+            !succeeded(&run(&mut db, r#"{"cmd":"count","collection":"users","filter":{"$x":1}}"#))
+        );
+    }
+
+    #[test]
+    fn delete_by_filter() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        let line = r#"{"cmd":"delete","collection":"users","filter":{"age":{"$gt":15}}}"#;
+        assert_eq!(number(&run(&mut db, line), "deleted"), 3);
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 1);
+        assert_eq!(number(&run(&mut db, line), "deleted"), 0);
+    }
+
+    #[test]
+    fn delete_with_a_limit_removes_that_many() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        let line = r#"{"cmd":"delete","collection":"users","filter":{"age":{"$gt":0}},"limit":1}"#;
+        assert_eq!(number(&run(&mut db, line), "deleted"), 1);
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 3);
+
+        let line = r#"{"cmd":"delete","collection":"users","filter":{},"limit":10}"#;
+        assert_eq!(number(&run(&mut db, line), "deleted"), 3);
+    }
+
+    #[test]
+    fn delete_with_an_empty_filter_removes_everything() {
+        let mut db = Database::new();
+        people(&mut db);
+        let line = r#"{"cmd":"delete","collection":"users","filter":{}}"#;
+        assert_eq!(number(&run(&mut db, line), "deleted"), 4);
+    }
+
+    #[test]
+    fn update_with_a_limit_changes_that_many() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        let line =
+            r#"{"cmd":"update","collection":"users","filter":{"age":{"$gt":0}},"update":{"$set":{"seen":true}},"limit":2}"#;
+        assert_eq!(number(&run(&mut db, line), "count"), 2);
+        let seen = run(&mut db, r#"{"cmd":"count","collection":"users","filter":{"seen":true}}"#);
+        assert_eq!(number(&seen, "count"), 2);
+
+        let all =
+            r#"{"cmd":"update","collection":"users","filter":{},"update":{"$set":{"seen":true}}}"#;
+        assert_eq!(number(&run(&mut db, all), "count"), 4);
+    }
+
+    #[test]
+    fn delete_needs_exactly_one_of_id_and_filter() {
+        let mut db = Database::new();
+        let id = inserted_id(&mut db, r#"{"a":1}"#);
+
+        let both = format!(r#"{{"cmd":"delete","collection":"users","id":{},"filter":{{}}}}"#, id);
+        assert!(!succeeded(&run(&mut db, &both)));
+        assert!(!succeeded(&run(&mut db, r#"{"cmd":"delete","collection":"users"}"#)));
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 1);
+    }
+
+    #[test]
+    fn limit_has_to_be_a_whole_number_of_at_least_one() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        for limit in ["0", "-1", "1.5", "\"2\"", "null", "true"] {
+            let delete =
+                format!(r#"{{"cmd":"delete","collection":"users","filter":{{}},"limit":{}}}"#, limit);
+            let update =
+                format!(r#"{{"cmd":"update","collection":"users","filter":{{}},"update":{{"$set":{{"a":1}}}},"limit":{}}}"#, limit);
+            assert!(!succeeded(&run(&mut db, &delete)), "{}", delete);
+            assert!(!succeeded(&run(&mut db, &update)), "{}", update);
+        }
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 4);
+    }
+
+    fn ages_in(reply: &Document) -> Vec<i64> {
+        let Some(Value::Array(docs)) = reply.fields.get("docs") else { panic!("no docs") };
+        docs.iter()
+            .map(|d| {
+                match d {
+                    Value::Document(d) =>
+                        match d.fields.get("age") {
+                            Some(Value::Int(n)) => *n,
+                            _ => -1,
+                        }
+                    _ => -2,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_with_sort_skip_and_limit() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        let find = |db: &mut Database, extra: &str| {
+            ages_in(&run(db, &format!(r#"{{"cmd":"find","collection":"users"{}}}"#, extra)))
+        };
+
+        assert_eq!(find(&mut db, r#","sort":{"age":1}"#), vec![10, 20, 30, 40]);
+        assert_eq!(find(&mut db, r#","sort":{"age":-1}"#), vec![40, 30, 20, 10]);
+        assert_eq!(find(&mut db, r#","sort":{"age":-1},"limit":2"#), vec![40, 30]);
+        assert_eq!(find(&mut db, r#","sort":{"age":1},"skip":1,"limit":2"#), vec![20, 30]);
+        assert_eq!(find(&mut db, r#","sort":{"age":1},"skip":3"#), vec![40]);
+        assert_eq!(find(&mut db, r#","sort":{"age":1},"skip":9"#), Vec::<i64>::new());
+        assert_eq!(find(&mut db, r#","sort":[["age",-1]],"limit":1"#), vec![40]);
+        assert_eq!(find(&mut db, r#","sort":[],"limit":1"#).len(), 1);
+        assert_eq!(find(&mut db, r#","skip":0"#).len(), 4);
+        assert_eq!(
+            find(&mut db, r#","filter":{"age":{"$gt":15}},"sort":{"age":1},"limit":1"#),
+            vec![20]
+        );
+    }
+
+    #[test]
+    fn find_sorts_on_several_fields_with_a_list() {
+        let mut db = Database::new();
+        for (a, b) in [
+            (1, 2),
+            (1, 1),
+            (2, 5),
+            (2, 4),
+        ] {
+            let doc = format!(r#"{{"age":{},"rank":{}}}"#, a, b);
+            inserted_id(&mut db, &doc);
+        }
+
+        let line = r#"{"cmd":"find","collection":"users","sort":[["age",-1],["rank",1]]}"#;
+        let reply = run(&mut db, line);
+        let Some(Value::Array(docs)) = reply.fields.get("docs") else { panic!("no docs") };
+        let ranks: Vec<i64> = docs
+            .iter()
+            .map(|d| {
+                match d {
+                    Value::Document(d) =>
+                        match d.fields.get("rank") {
+                            Some(Value::Int(n)) => *n,
+                            _ => -1,
+                        }
+                    _ => -2,
+                }
+            })
+            .collect();
+        assert_eq!(ranks, vec![4, 5, 1, 2]);
+    }
+
+    #[test]
+    fn bad_find_options_are_errors() {
+        let mut db = Database::new();
+        people(&mut db);
+
+        let bad = [
+            r#""sort":{"age":2}"#,
+            r#""sort":{"age":0}"#,
+            r#""sort":{"age":"asc"}"#,
+            r#""sort":{"age":1,"name":1}"#,
+            r#""sort":"age""#,
+            r#""sort":5"#,
+            r#""sort":[["age"]]"#,
+            r#""sort":[["age",1,2]]"#,
+            r#""sort":[[5,1]]"#,
+            r#""sort":["age"]"#,
+            r#""limit":0"#,
+            r#""limit":-3"#,
+            r#""limit":"2""#,
+            r#""limit":1.5"#,
+            r#""skip":-1"#,
+            r#""skip":"1""#,
+            r#""skip":null"#,
+        ];
+        for extra in bad {
+            let line = format!(r#"{{"cmd":"find","collection":"users",{}}}"#, extra);
+            assert!(!succeeded(&run(&mut db, &line)), "{}", line);
+        }
+    }
+
+    #[test]
+    fn paths_work_end_to_end() {
+        let mut db = Database::new();
+        inserted_id(&mut db, r#"{"name":"a","address":{"city":{"name":"Leeds"},"zip":10}}"#);
+        inserted_id(&mut db, r#"{"name":"b","address":{"city":{"name":"York"},"zip":20}}"#);
+        inserted_id(&mut db, r#"{"name":"c"}"#);
+
+        let count = |db: &mut Database, filter: &str| {
+            let line = format!(r#"{{"cmd":"count","collection":"users","filter":{}}}"#, filter);
+            number(&run(db, &line), "count")
+        };
+        assert_eq!(count(&mut db, r#"{"address.city.name":"Leeds"}"#), 1);
+        assert_eq!(count(&mut db, r#"{"address.zip":{"$gte":10}}"#), 2);
+
+        assert!(
+            succeeded(
+                &run(&mut db, r#"{"cmd":"createIndex","collection":"users","field":"address.zip"}"#)
+            )
+        );
+        assert_eq!(count(&mut db, r#"{"address.zip":{"$gte":10}}"#), 2);
+        assert_eq!(count(&mut db, r#"{"address.zip":20}"#), 1);
+
+        let update =
+            r#"{"cmd":"update","collection":"users","filter":{"name":"c"},"update":{"$set":{"address.zip":20,"address.city.name":"Hull"}}}"#;
+        assert_eq!(number(&run(&mut db, update), "count"), 1);
+        assert_eq!(count(&mut db, r#"{"address.zip":20}"#), 2);
+
+        let sorted = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"users","filter":{"address.zip":{"$gt":0}},"sort":{"address.city.name":-1}}"#
+        );
+        let Some(Value::Array(docs)) = sorted.fields.get("docs") else { panic!("no docs") };
+        let names: Vec<_> = docs
+            .iter()
+            .map(|d| {
+                match d {
+                    Value::Document(d) => d.text_field("name").unwrap(),
+                    _ => String::new(),
+                }
+            })
+            .collect();
+        assert_eq!(names, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn insert_refuses_dots_and_dollars_in_field_names() {
+        let mut db = Database::new();
+        for doc in [
+            r#"{"a.b":1}"#,
+            r#"{"$a":1}"#,
+            r#"{"x":{"y.z":1}}"#,
+            r#"{"x":[{"$y":1}]}"#,
+            r#"{"":1}"#,
+        ] {
+            let line = format!(r#"{{"cmd":"insert","collection":"users","doc":{}}}"#, doc);
+            assert!(!succeeded(&run(&mut db, &line)), "{}", doc);
+        }
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 0);
     }
 }

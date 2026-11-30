@@ -34,14 +34,23 @@ nc 127.0.0.1 7878
 Then type one request per line:
 
 ```
-{"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25}}
-{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}}}
-{"cmd":"update","collection":"users","filter":{"name":"Dylan"},"update":{"$inc":{"age":1}}}
+{"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25,"address":{"city":"Leeds"}}}
+{"cmd":"find","collection":"users","filter":{"age":{"$gt":18}},"sort":{"age":-1},"skip":0,"limit":10}
+{"cmd":"count","collection":"users","filter":{"address.city":"Leeds"}}
 {"cmd":"get","collection":"users","id":{"$oid":"<id from the insert>"}}
+{"cmd":"update","collection":"users","filter":{"name":"Dylan"},"update":{"$inc":{"age":1}},"limit":1}
 {"cmd":"delete","collection":"users","id":{"$oid":"<id from the insert>"}}
-{"cmd":"createIndex","collection":"users","field":"age"}
+{"cmd":"delete","collection":"users","filter":{"age":{"$lt":18}},"limit":5}
+{"cmd":"createIndex","collection":"users","field":"address.city"}
 {"cmd":"compact"}
 ```
+
+- **Filters:** equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$and`, `$or`. A filter key can be a path into nested documents, like `"address.city"`.
+- **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through.
+- **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
+- **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. Equal values go by id, so `skip` and `limit` pages never overlap.
+- **Field names** can't be empty, contain a `.`, or start with `$`.
+- **`delete`** takes an `id` or a `filter`, not both. An empty filter `{}` deletes everything in the collection.
 
 Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`.
 

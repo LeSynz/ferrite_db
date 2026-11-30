@@ -30,6 +30,10 @@ pub enum Entry {
         collection: String,
         field: String,
     },
+    DeleteMany {
+        collection: String,
+        ids: Vec<ObjectId>,
+    },
 }
 
 impl Entry {
@@ -62,6 +66,22 @@ impl Entry {
                         ("id", Value::ObjectId(*id))
                     ]
                 ),
+            Entry::DeleteMany { collection, ids } =>
+                Document::from_pairs(
+                    vec![
+                        ("op", text("deleteMany")),
+                        ("collection", text(collection)),
+                        (
+                            "ids",
+                            Value::Array(
+                                ids
+                                    .iter()
+                                    .map(|id| Value::ObjectId(*id))
+                                    .collect()
+                            ),
+                        )
+                    ]
+                ),
             Entry::CreateIndex { collection, field } =>
                 Document::from_pairs(
                     vec![
@@ -89,7 +109,20 @@ impl Entry {
                     update: entry.doc_field("update")?,
                 }),
             "delete" => Ok(Entry::Delete { collection, id: entry.id_field("id")? }),
-            "createIndex" => Ok(Entry::CreateIndex { collection, field: entry.text_field("field")? }),
+            "deleteMany" => {
+                let Some(Value::Array(items)) = entry.fields.get("ids") else {
+                    return Err(String::from("deleteMany needs a list of ids"));
+                };
+                let ids = items.iter().map(|item| {
+                    match item {
+                        Value::ObjectId(id) => Ok(*id),
+                        _ => Err(String::from("deleteMany ids must be ids")),
+                    }
+                });
+                Ok(Entry::DeleteMany { collection, ids: ids.collect::<Result<_, _>>()? })
+            }
+            "createIndex" =>
+                Ok(Entry::CreateIndex { collection, field: entry.text_field("field")? }),
             op => Err(format!("unknown op {}", op)),
         }
     }
@@ -183,7 +216,11 @@ impl Log {
         let syncer = start_syncer(&file, policy, &dirty)?;
         let shared = matches!(policy, SyncPolicy::Group).then(|| {
             let state = State { appended: 0, durable: 0, failed: None, stop: false };
-            Arc::new(Shared { state: Mutex::new(state), work: Condvar::new(), synced: Condvar::new() })
+            Arc::new(Shared {
+                state: Mutex::new(state),
+                work: Condvar::new(),
+                synced: Condvar::new(),
+            })
         });
 
         let mut log = Log {
@@ -384,8 +421,12 @@ fn group_loop(file: File, shared: Arc<Shared>) {
 
         state = shared.state.lock().unwrap();
         match result {
-            Ok(()) => state.durable = target,
-            Err(e) => state.failed = Some(format!("cannot sync log: {}", e)),
+            Ok(()) => {
+                state.durable = target;
+            }
+            Err(e) => {
+                state.failed = Some(format!("cannot sync log: {}", e));
+            }
         }
         shared.synced.notify_all();
         if state.failed.is_some() {

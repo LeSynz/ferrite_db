@@ -4,6 +4,8 @@ use std::path::Path;
 use super::collection::Collection;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
+use crate::document::value::Value;
+use crate::query::find::FindOptions;
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
 
 // the log is rewritten once it holds this many entries and twice as many as it needs
@@ -42,13 +44,19 @@ impl Database {
                 self.collection(&collection).insert(doc)?;
             }
             Entry::Update { collection, filter, update } => {
-                self.collection(&collection).update(&filter, &update)?;
+                self.collection(&collection).update(&filter, &update, None)?;
             }
             Entry::CreateIndex { collection, field } => {
                 self.collection(&collection).create_index(&field);
             }
             Entry::Delete { collection, id } => {
                 self.collection(&collection).delete(&id);
+            }
+            Entry::DeleteMany { collection, ids } => {
+                let collection = self.collection(&collection);
+                for id in &ids {
+                    collection.delete(id);
+                }
             }
         }
         Ok(())
@@ -96,12 +104,10 @@ impl Database {
             let inserts = c
                 .docs()
                 .map(move |doc| Entry::Insert { collection: name.clone(), doc: doc.clone() });
-            let indexes = c
-                .index_fields()
-                .map(move |field| Entry::CreateIndex {
-                    collection: name.clone(),
-                    field: field.to_string(),
-                });
+            let indexes = c.index_fields().map(move |field| Entry::CreateIndex {
+                collection: name.clone(),
+                field: field.to_string(),
+            });
             inserts.chain(indexes)
         });
         log.compact(entries)
@@ -109,24 +115,32 @@ impl Database {
 
     pub fn insert(&mut self, collection: &str, mut doc: Document) -> Result<ObjectId, String> {
         // replay needs the same _id
+        doc.check_names()?;
         doc.ensure_id();
         let id = self.collection(collection).insert(doc.clone())?;
         self.log(Entry::Insert { collection: collection.to_string(), doc })?;
         Ok(id)
     }
 
+    // Changes every match, or the first `limit` of them. Returns how many.
     pub fn update(
         &mut self,
         collection: &str,
         filter: &Document,
-        update: &Document
+        update: &Document,
+        limit: Option<usize>
     ) -> Result<usize, String> {
-        let count = self.collection(collection).update(filter, update)?;
-        if count > 0 {
-            let (filter, update) = (filter.clone(), update.clone());
-            self.log(Entry::Update { collection: collection.to_string(), filter, update })?;
+        let ids = self.collection(collection).update(filter, update, limit)?;
+        if !ids.is_empty() {
+            // which documents a limit picks is not repeatable, so a replay gets the ids
+            let filter = if limit.is_some() { ids_filter(&ids) } else { filter.clone() };
+            self.log(Entry::Update {
+                collection: collection.to_string(),
+                filter,
+                update: update.clone(),
+            })?;
         }
-        Ok(count)
+        Ok(ids.len())
     }
 
     pub fn delete(&mut self, collection: &str, id: &ObjectId) -> Result<bool, String> {
@@ -137,14 +151,39 @@ impl Database {
         Ok(true)
     }
 
+    // Removes every match, or the first `limit` of them. Returns how many.
+    pub fn delete_many(
+        &mut self,
+        collection: &str,
+        filter: &Document,
+        limit: Option<usize>
+    ) -> Result<usize, String> {
+        let ids = self.collection(collection).delete_many(filter, limit)?;
+        let count = ids.len();
+        if count > 0 {
+            self.log(Entry::DeleteMany { collection: collection.to_string(), ids })?;
+        }
+        Ok(count)
+    }
+
+    pub fn count(&self, collection: &str, filter: &Document) -> Result<usize, String> {
+        match self.collections.get(collection) {
+            Some(c) => c.count(filter),
+            None => Ok(0),
+        }
+    }
+
     pub fn create_index(&mut self, collection: &str, field: &str) -> Result<bool, String> {
-        if field.is_empty() || field.starts_with('$') {
+        if field.split('.').any(|part| (part.is_empty() || part.starts_with('$'))) {
             return Err(String::from("bad index field"));
         }
         if !self.collection(collection).create_index(field) {
             return Ok(false);
         }
-        self.log(Entry::CreateIndex { collection: collection.to_string(), field: field.to_string() })?;
+        self.log(Entry::CreateIndex {
+            collection: collection.to_string(),
+            field: field.to_string(),
+        })?;
         Ok(true)
     }
 
@@ -152,12 +191,29 @@ impl Database {
         self.collections.get(collection)?.get(id)
     }
 
-    pub fn find(&self, collection: &str, filter: &Document) -> Result<Vec<&Document>, String> {
+    pub fn find(
+        &self,
+        collection: &str,
+        filter: &Document,
+        options: &FindOptions
+    ) -> Result<Vec<&Document>, String> {
         match self.collections.get(collection) {
-            Some(c) => c.find(filter),
+            Some(c) => c.find(filter, options),
             None => Ok(Vec::new()),
         }
     }
+}
+
+// {"_id": {"$in": [ids]}}
+fn ids_filter(ids: &[ObjectId]) -> Document {
+    let ids = Value::Array(
+        ids
+            .iter()
+            .map(|id| Value::ObjectId(*id))
+            .collect()
+    );
+    let any = Document::from_pairs(vec![("$in", ids)]);
+    Document::from_pairs(vec![("_id", Value::Document(any))])
 }
 
 #[cfg(test)]
@@ -193,7 +249,7 @@ mod tests {
     }
 
     fn count(db: &Database, collection: &str) -> usize {
-        db.find(collection, &Document::new()).unwrap().len()
+        db.find(collection, &Document::new(), &FindOptions::default()).unwrap().len()
     }
 
     #[test]
@@ -228,7 +284,7 @@ mod tests {
             let kept = db.insert("users", person(10)).unwrap();
             let removed = db.insert("users", person(20)).unwrap();
             db.insert("admins", person(30)).unwrap();
-            db.update("users", &age_over(0), &add_to_age(1)).unwrap();
+            db.update("users", &age_over(0), &add_to_age(1), None).unwrap();
             db.delete("users", &removed).unwrap();
             (kept, removed)
         };
@@ -256,7 +312,7 @@ mod tests {
             assert!(db.insert("users", copy).is_err());
 
             let bad_update = Document::from_pairs(vec![("$nope", Value::Int(1))]);
-            assert!(db.update("users", &Document::new(), &bad_update).is_err());
+            assert!(db.update("users", &Document::new(), &bad_update, None).is_err());
         }
 
         let db = Database::open(&path, SyncPolicy::Always).unwrap();
@@ -346,7 +402,7 @@ mod tests {
         let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
         assert!(db.collection("users").has_index("age"));
         let filter = Document::from_pairs(vec![("age", Value::Int(1))]);
-        assert_eq!(db.find("users", &filter).unwrap().len(), 2);
+        assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 2);
 
         fs::remove_file(&path).unwrap();
     }
@@ -364,7 +420,7 @@ mod tests {
 
     fn churn(db: &mut Database, times: i64) {
         for _ in 0..times {
-            db.update("users", &age_over(0), &add_to_age(1)).unwrap();
+            db.update("users", &age_over(0), &add_to_age(1), None).unwrap();
         }
     }
 
@@ -391,7 +447,7 @@ mod tests {
         assert_eq!(count(&db, "users"), 1);
         assert!(db.collection("users").has_index("age"));
         let filter = Document::from_pairs(vec![("age", Value::Int(21))]);
-        assert_eq!(db.find("users", &filter).unwrap().len(), 1);
+        assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 1);
 
         fs::remove_file(&path).unwrap();
     }
@@ -414,7 +470,7 @@ mod tests {
             let db = Database::open(&path, SyncPolicy::Always).unwrap();
             assert_eq!(count(&db, "users"), 2);
             let filter = Document::from_pairs(vec![("age", Value::Int(7))]);
-            assert_eq!(db.find("users", &filter).unwrap().len(), 1);
+            assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 1);
 
             fs::remove_file(&path).unwrap();
         }
@@ -457,7 +513,7 @@ mod tests {
 
         let db = Database::open(&path, SyncPolicy::Always).unwrap();
         let filter = Document::from_pairs(vec![("age", Value::Int(31))]);
-        assert_eq!(db.find("users", &filter).unwrap().len(), 1);
+        assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 1);
 
         fs::remove_file(&path).unwrap();
     }
@@ -574,5 +630,170 @@ mod tests {
         assert_eq!(count(&db, "users"), 200);
 
         fs::remove_file(&path).unwrap();
+    }
+
+    fn ages(db: &Database) -> Vec<i64> {
+        let mut ages: Vec<i64> = db
+            .find("users", &Document::new(), &FindOptions::default())
+            .unwrap()
+            .iter()
+            .map(|doc| {
+                match doc.fields.get("age") {
+                    Some(Value::Int(n)) => *n,
+                    _ => -1,
+                }
+            })
+            .collect();
+        ages.sort();
+        ages
+    }
+
+    #[test]
+    fn a_limited_update_replays_onto_the_same_documents() {
+        let path = temp_log("limited_update");
+
+        let before = {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            for _ in 0..5 {
+                db.insert("users", person(1)).unwrap();
+            }
+            assert_eq!(db.update("users", &age_over(0), &add_to_age(10), Some(2)).unwrap(), 2);
+            assert_eq!(db.update("users", &age_over(10), &add_to_age(100), Some(1)).unwrap(), 1);
+            ages(&db)
+        };
+        assert_eq!(before, vec![1, 1, 1, 11, 111]);
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(ages(&db), before);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn delete_many_replays() {
+        let path = temp_log("delete_many");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            for age in [1, 2, 3, 4, 5, 6] {
+                db.insert("users", person(age)).unwrap();
+            }
+            assert_eq!(db.delete_many("users", &age_over(4), None).unwrap(), 2);
+            assert_eq!(db.delete_many("users", &age_over(0), Some(2)).unwrap(), 2);
+            assert_eq!(db.delete_many("users", &age_over(100), None).unwrap(), 0);
+            assert_eq!(db.count("users", &Document::new()).unwrap(), 2);
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(db.count("users", &Document::new()).unwrap(), 2);
+        assert_eq!(db.count("nothing", &Document::new()).unwrap(), 0);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_logged_when_nothing_changed() {
+        let path = temp_log("nothing_changed");
+
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.insert("users", person(1)).unwrap();
+        let before = db.log.as_ref().unwrap().len();
+
+        db.update("users", &age_over(100), &add_to_age(1), Some(1)).unwrap();
+        db.delete_many("users", &age_over(100), None).unwrap();
+        assert_eq!(db.log.as_ref().unwrap().len(), before);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_delete_many_survives_compaction() {
+        let path = temp_log("delete_compact");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            for age in [1, 2, 3] {
+                db.insert("users", person(age)).unwrap();
+            }
+            db.delete_many("users", &age_over(1), None).unwrap();
+            db.compact().unwrap();
+        }
+
+        let db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(ages(&db), vec![1]);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn insert_refuses_field_names_with_dots_or_dollars() {
+        let mut db = Database::new();
+        for name in ["a.b", "$a", ""] {
+            let doc = Document::from_pairs(vec![(name, Value::Int(1))]);
+            assert!(db.insert("users", doc).is_err(), "{:?}", name);
+
+            let deep = Document::from_pairs(
+                vec![(
+                    "ok",
+                    Value::Array(
+                        vec![Value::Document(Document::from_pairs(vec![(name, Value::Int(1))]))]
+                    ),
+                )]
+            );
+            assert!(db.insert("users", deep).is_err(), "{:?}", name);
+        }
+        assert_eq!(count(&db, "users"), 0);
+    }
+
+    #[test]
+    fn nested_updates_and_indexes_replay() {
+        let path = temp_log("nested");
+
+        {
+            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+            let mut doc = Document::new();
+            doc.set_path("address.zip", Value::Int(10)).unwrap();
+            db.insert("users", doc).unwrap();
+            db.create_index("users", "address.zip").unwrap();
+
+            let bump = Document::from_pairs(
+                vec![(
+                    "$inc",
+                    Value::Document(Document::from_pairs(vec![("address.zip", Value::Int(5))])),
+                )]
+            );
+            db.update("users", &Document::new(), &bump, None).unwrap();
+            let tag = Document::from_pairs(
+                vec![(
+                    "$set",
+                    Value::Document(
+                        Document::from_pairs(
+                            vec![("address.city.name", Value::String(String::from("Leeds")))]
+                        )
+                    ),
+                )]
+            );
+            db.update("users", &Document::new(), &tag, None).unwrap();
+        }
+
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert!(db.collection("users").has_index("address.zip"));
+        let filter = Document::from_pairs(vec![("address.zip", Value::Int(15))]);
+        assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 1);
+        let filter = Document::from_pairs(
+            vec![("address.city.name", Value::String(String::from("Leeds")))]
+        );
+        assert_eq!(db.find("users", &filter, &FindOptions::default()).unwrap().len(), 1);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn index_paths_have_to_be_field_names() {
+        let mut db = Database::new();
+        for field in ["", ".", "a.", ".a", "a..b", "$a", "a.$b"] {
+            assert!(db.create_index("users", field).is_err(), "{:?}", field);
+        }
+        assert!(db.create_index("users", "a.b.c").unwrap());
     }
 }

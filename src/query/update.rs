@@ -9,13 +9,14 @@ pub fn apply_update(doc: &mut Document, update: &Document) -> Result<(), String>
         };
 
         for (name, value) in &targets.fields {
-            if name == "_id" {
+            if name.split('.').next() == Some("_id") {
                 return Err(String::from("_id cannot be changed"));
             }
 
             match op.as_str() {
                 "$set" => {
-                    doc.fields.insert(name.clone(), value.clone());
+                    value.check_names()?;
+                    doc.set_path(name, value.clone())?;
                 }
                 "$inc" => increment(doc, name, value)?,
                 _ => {
@@ -28,7 +29,7 @@ pub fn apply_update(doc: &mut Document, update: &Document) -> Result<(), String>
 }
 
 fn increment(doc: &mut Document, name: &str, amount: &Value) -> Result<(), String> {
-    let new_value = match (doc.fields.get(name), amount) {
+    let new_value = match (doc.get_path(name), amount) {
         (None, Value::Int(_) | Value::Float(_)) => amount.clone(),
         (Some(Value::Int(a)), Value::Int(b)) => {
             Value::Int(a.checked_add(*b).ok_or("integer overflow")?)
@@ -41,8 +42,7 @@ fn increment(doc: &mut Document, name: &str, amount: &Value) -> Result<(), Strin
         }
     };
 
-    doc.fields.insert(name.to_string(), new_value);
-    Ok(())
+    doc.set_path(name, new_value)
 }
 
 #[cfg(test)]
@@ -111,5 +111,82 @@ mod tests {
 
         let not_a_document = Document::from_pairs(vec![("$set", Value::Int(1))]);
         assert!(apply_update(&mut doc, &not_a_document).is_err());
+    }
+
+    fn with_address() -> Document {
+        let city = Document::from_pairs(vec![("name", s("Leeds")), ("zip", Value::Int(10))]);
+        let address = Document::from_pairs(vec![("city", Value::Document(city))]);
+        Document::from_pairs(vec![("name", s("Dylan")), ("address", Value::Document(address))])
+    }
+
+    #[test]
+    fn set_with_a_path() {
+        let mut doc = with_address();
+        let change = update(
+            "$set",
+            vec![("address.city.name", s("York")), ("address.line", s("1 High St"))]
+        );
+        apply_update(&mut doc, &change).unwrap();
+
+        assert!(matches!(doc.get_path("address.city.name"), Some(Value::String(n)) if n == "York"));
+        assert!(matches!(doc.get_path("address.line"), Some(Value::String(n)) if n == "1 High St"));
+        assert!(matches!(doc.get_path("address.city.zip"), Some(Value::Int(10))));
+
+        apply_update(&mut doc, &update("$set", vec![("a.b.c", Value::Int(1))])).unwrap();
+        assert!(matches!(doc.get_path("a.b.c"), Some(Value::Int(1))));
+    }
+
+    #[test]
+    fn inc_with_a_path() {
+        let mut doc = with_address();
+        apply_update(&mut doc, &update("$inc", vec![("address.city.zip", Value::Int(5))])).unwrap();
+        assert!(matches!(doc.get_path("address.city.zip"), Some(Value::Int(15))));
+
+        apply_update(&mut doc, &update("$inc", vec![("stats.visits", Value::Int(1))])).unwrap();
+        assert!(matches!(doc.get_path("stats.visits"), Some(Value::Int(1))));
+
+        assert!(
+            apply_update(
+                &mut doc,
+                &update("$inc", vec![("address.city.name", Value::Int(1))])
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn a_path_cannot_go_through_a_value_that_is_not_a_document() {
+        let mut doc = with_address();
+        assert!(apply_update(&mut doc, &update("$set", vec![("name.first", s("D"))])).is_err());
+        assert!(
+            apply_update(&mut doc, &update("$inc", vec![("name.count", Value::Int(1))])).is_err()
+        );
+    }
+
+    #[test]
+    fn id_cannot_be_changed_by_a_path_either() {
+        let mut doc = with_address();
+        assert!(apply_update(&mut doc, &update("$set", vec![("_id.x", Value::Int(1))])).is_err());
+        assert!(apply_update(&mut doc, &update("$inc", vec![("_id", Value::Int(1))])).is_err());
+        // a field that only starts with the same letters is fine
+        assert!(apply_update(&mut doc, &update("$set", vec![("_idea", Value::Int(1))])).is_ok());
+    }
+
+    #[test]
+    fn set_refuses_bad_names_in_the_path_and_the_value() {
+        let mut doc = with_address();
+        for path in ["a..b", ".a", "a.", "$a", "a.$b"] {
+            assert!(
+                apply_update(&mut doc, &update("$set", vec![(path, Value::Int(1))])).is_err(),
+                "{:?}",
+                path
+            );
+        }
+
+        let bad_value = Value::Document(Document::from_pairs(vec![("x.y", Value::Int(1))]));
+        assert!(apply_update(&mut doc, &update("$set", vec![("a", bad_value)])).is_err());
+        let bad_in_array = Value::Array(
+            vec![Value::Document(Document::from_pairs(vec![("$x", Value::Int(1))]))]
+        );
+        assert!(apply_update(&mut doc, &update("$set", vec![("a", bad_in_array)])).is_err());
     }
 }

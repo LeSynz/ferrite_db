@@ -5,6 +5,7 @@ use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::query::filter::{ is_operator_doc, matches, validate };
+use crate::query::find::{ FindOptions, arrange };
 use crate::query::update::apply_update;
 
 pub struct Collection {
@@ -81,25 +82,38 @@ impl Collection {
         self.indexes.contains_key(field)
     }
 
-    pub fn find(&self, filter: &Document) -> Result<Vec<&Document>, String> {
-        Ok(
-            self
-                .matching(filter)?
-                .into_iter()
-                .map(|(_, doc)| doc)
-                .collect()
-        )
+    pub fn find(
+        &self,
+        filter: &Document,
+        options: &FindOptions
+    ) -> Result<Vec<&Document>, String> {
+        let found = self.matching(filter, options.needed())?;
+        Ok(arrange(found, options))
     }
 
-    pub fn update(&mut self, filter: &Document, update: &Document) -> Result<usize, String> {
+    pub fn count(&self, filter: &Document) -> Result<usize, String> {
+        if filter.fields.is_empty() {
+            return Ok(self.docs.len());
+        }
+        Ok(self.matching(filter, None)?.len())
+    }
+
+    // Changes up to `limit` of the matches, or all of them, and returns their ids.
+    // All or nothing: no document changes if any one fails.
+    pub fn update(
+        &mut self,
+        filter: &Document,
+        update: &Document,
+        limit: Option<usize>
+    ) -> Result<Vec<ObjectId>, String> {
         let mut changed = Vec::new();
-        for (id, doc) in self.matching(filter)? {
+        for (id, doc) in self.matching(filter, limit)? {
             let mut new_doc = doc.clone();
             apply_update(&mut new_doc, update)?;
             changed.push((*id, new_doc));
         }
 
-        let count = changed.len();
+        let mut ids = Vec::with_capacity(changed.len());
         for (id, new_doc) in changed {
             if let Some(old) = self.docs.get(&id) {
                 for index in self.indexes.values_mut() {
@@ -108,17 +122,44 @@ impl Collection {
                 }
             }
             self.docs.insert(id, new_doc);
+            ids.push(id);
         }
-        Ok(count)
+        Ok(ids)
     }
 
-    fn matching(&self, filter: &Document) -> Result<Vec<(&ObjectId, &Document)>, String> {
+    // Removes up to `limit` of the matches, or all of them, and returns their ids.
+    pub fn delete_many(
+        &mut self,
+        filter: &Document,
+        limit: Option<usize>
+    ) -> Result<Vec<ObjectId>, String> {
+        let ids: Vec<ObjectId> = self
+            .matching(filter, limit)?
+            .into_iter()
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.delete(id);
+        }
+        Ok(ids)
+    }
+
+    // Stops looking once `limit` documents match.
+    fn matching(
+        &self,
+        filter: &Document,
+        limit: Option<usize>
+    ) -> Result<Vec<(&ObjectId, &Document)>, String> {
         validate(filter)?;
 
+        let max = limit.unwrap_or(usize::MAX);
         let mut found = Vec::new();
         match self.candidates(filter) {
             Some(ids) => {
                 for id in ids {
+                    if found.len() >= max {
+                        break;
+                    }
                     if let Some((id, doc)) = self.docs.get_key_value(&id) {
                         if matches(doc, filter)? {
                             found.push((id, doc));
@@ -128,6 +169,9 @@ impl Collection {
             }
             None => {
                 for (id, doc) in &self.docs {
+                    if found.len() >= max {
+                        break;
+                    }
                     if matches(doc, filter)? {
                         found.push((id, doc));
                     }
@@ -152,8 +196,22 @@ impl Collection {
     }
 
     fn lookup(&self, field: &str, condition: &Value) -> Option<Vec<ObjectId>> {
-        if let (true, Value::ObjectId(id)) = (field == "_id", condition) {
-            return Some(if self.docs.contains_key(id) { vec![*id] } else { vec![] });
+        if field == "_id" {
+            match condition {
+                Value::ObjectId(id) => {
+                    return Some(if self.docs.contains_key(id) { vec![*id] } else { vec![] });
+                }
+                Value::Document(ops) if is_operator_doc(ops) => {
+                    if let Some(Value::Array(values)) = ops.fields.get("$in") {
+                        let ids = values.iter().filter_map(|value| match value {
+                            Value::ObjectId(id) if self.docs.contains_key(id) => Some(*id),
+                            _ => None,
+                        });
+                        return Some(ids.collect::<HashSet<_>>().into_iter().collect());
+                    }
+                }
+                _ => {}
+            }
         }
 
         let index = self.indexes.get(field)?;
@@ -176,6 +234,7 @@ impl Collection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::find::Direction;
 
     #[test]
     fn insert_then_get() {
@@ -238,39 +297,39 @@ mod tests {
     fn find_by_equality() {
         let c = people();
         let filter = Document::from_pairs(vec![("name", s("Sam"))]);
-        assert_eq!(c.find(&filter).unwrap().len(), 1);
+        assert_eq!(c.find(&filter, &FindOptions::default()).unwrap().len(), 1);
     }
 
     #[test]
     fn find_with_operator() {
         let c = people();
         let filter = Document::from_pairs(vec![("age", gt(18))]);
-        assert_eq!(c.find(&filter).unwrap().len(), 2);
+        assert_eq!(c.find(&filter, &FindOptions::default()).unwrap().len(), 2);
     }
 
     #[test]
     fn find_with_empty_filter_returns_everything() {
         let c = people();
-        assert_eq!(c.find(&Document::new()).unwrap().len(), 3);
+        assert_eq!(c.find(&Document::new(), &FindOptions::default()).unwrap().len(), 3);
     }
 
     #[test]
     fn find_with_bad_filter_is_an_error() {
         let c = people();
         let filter = Document::from_pairs(vec![("$nope", Value::Int(1))]);
-        assert!(c.find(&filter).is_err());
+        assert!(c.find(&filter, &FindOptions::default()).is_err());
     }
 
     #[test]
     fn update_changes_every_match() {
         let mut c = people();
         let filter = Document::from_pairs(vec![("age", gt(18))]);
-        assert_eq!(c.update(&filter, &inc_age()).unwrap(), 2);
+        assert_eq!(c.update(&filter, &inc_age(), None).unwrap().len(), 2);
 
         let now_26 = Document::from_pairs(vec![("age", Value::Int(26))]);
-        assert_eq!(c.find(&now_26).unwrap().len(), 1);
+        assert_eq!(c.find(&now_26, &FindOptions::default()).unwrap().len(), 1);
         let still_17 = Document::from_pairs(vec![("age", Value::Int(17))]);
-        assert_eq!(c.find(&still_17).unwrap().len(), 1);
+        assert_eq!(c.find(&still_17, &FindOptions::default()).unwrap().len(), 1);
     }
 
     #[test]
@@ -278,9 +337,9 @@ mod tests {
         let mut c = people();
         c.insert(Document::from_pairs(vec![("name", s("Robin")), ("age", s("unknown"))])).unwrap();
 
-        assert!(c.update(&Document::new(), &inc_age()).is_err());
+        assert!(c.update(&Document::new(), &inc_age(), None).is_err());
         let still_25 = Document::from_pairs(vec![("age", Value::Int(25))]);
-        assert_eq!(c.find(&still_25).unwrap().len(), 1);
+        assert_eq!(c.find(&still_25, &FindOptions::default()).unwrap().len(), 1);
     }
 
     fn eq(field: &str, value: Value) -> Document {
@@ -386,7 +445,7 @@ mod tests {
             Document::new(),
         ];
         for filter in &filters {
-            assert_eq!(ids(plain.find(filter).unwrap()), ids(indexed.find(filter).unwrap()));
+            assert_eq!(ids(plain.find(filter, &FindOptions::default()).unwrap()), ids(indexed.find(filter, &FindOptions::default()).unwrap()));
         }
     }
 
@@ -402,8 +461,8 @@ mod tests {
         c.create_index("age");
         let over = |n| eq("age", Value::Document(eq("$gt", Value::Int(n))));
         assert!(c.candidates(&over(18)).is_some());
-        assert_eq!(c.find(&over(18)).unwrap().len(), 2);
-        assert_eq!(c.find(&over(25)).unwrap().len(), 1);
+        assert_eq!(c.find(&over(18), &FindOptions::default()).unwrap().len(), 2);
+        assert_eq!(c.find(&over(25), &FindOptions::default()).unwrap().len(), 1);
         assert!(c.candidates(&eq("name", Value::Document(eq("$ne", s("Sam"))))).is_none());
         assert!(c.candidates(&Document::new()).is_none());
     }
@@ -414,16 +473,16 @@ mod tests {
         c.create_index("age");
 
         let filter = Document::from_pairs(vec![("age", gt(18))]);
-        c.update(&filter, &inc_age()).unwrap();
-        assert_eq!(c.find(&eq("age", Value::Int(25))).unwrap().len(), 0);
-        assert_eq!(c.find(&eq("age", Value::Int(26))).unwrap().len(), 1);
+        c.update(&filter, &inc_age(), None).unwrap();
+        assert_eq!(c.find(&eq("age", Value::Int(25)), &FindOptions::default()).unwrap().len(), 0);
+        assert_eq!(c.find(&eq("age", Value::Int(26)), &FindOptions::default()).unwrap().len(), 1);
 
-        let dylan = c.find(&eq("age", Value::Int(26))).unwrap()[0].id_field("_id").unwrap();
+        let dylan = c.find(&eq("age", Value::Int(26)), &FindOptions::default()).unwrap()[0].id_field("_id").unwrap();
         c.delete(&dylan);
-        assert_eq!(c.find(&eq("age", Value::Int(26))).unwrap().len(), 0);
+        assert_eq!(c.find(&eq("age", Value::Int(26)), &FindOptions::default()).unwrap().len(), 0);
 
         c.insert(eq("age", Value::Int(26))).unwrap();
-        assert_eq!(c.find(&eq("age", Value::Int(26))).unwrap().len(), 1);
+        assert_eq!(c.find(&eq("age", Value::Int(26)), &FindOptions::default()).unwrap().len(), 1);
     }
 
     #[test]
@@ -432,15 +491,15 @@ mod tests {
         assert!(c.create_index("name"));
         assert!(!c.create_index("name"));
         assert!(c.has_index("name"));
-        assert_eq!(c.find(&eq("name", s("Sam"))).unwrap().len(), 1);
+        assert_eq!(c.find(&eq("name", s("Sam")), &FindOptions::default()).unwrap().len(), 1);
     }
 
     #[test]
     fn find_by_id_in_a_filter() {
         let c = people();
-        let id = c.find(&eq("name", s("Sam"))).unwrap()[0].id_field("_id").unwrap();
-        assert_eq!(c.find(&eq("_id", Value::ObjectId(id))).unwrap().len(), 1);
-        assert_eq!(c.find(&eq("_id", Value::ObjectId(ObjectId::new()))).unwrap().len(), 0);
+        let id = c.find(&eq("name", s("Sam")), &FindOptions::default()).unwrap()[0].id_field("_id").unwrap();
+        assert_eq!(c.find(&eq("_id", Value::ObjectId(id)), &FindOptions::default()).unwrap().len(), 1);
+        assert_eq!(c.find(&eq("_id", Value::ObjectId(ObjectId::new())), &FindOptions::default()).unwrap().len(), 0);
     }
 
     #[test]
@@ -449,7 +508,260 @@ mod tests {
         c.create_index("name");
         let mut filter = eq("name", s("nobody"));
         filter.fields.insert(String::from("$nope"), Value::Int(1));
-        assert!(c.find(&filter).is_err());
-        assert!(c.update(&filter, &inc_age()).is_err());
+        assert!(c.find(&filter, &FindOptions::default()).is_err());
+        assert!(c.update(&filter, &inc_age(), None).is_err());
+    }
+
+    #[test]
+    fn count_matches_find() {
+        let mut c = people();
+        c.create_index("name");
+        assert_eq!(c.count(&Document::new()).unwrap(), 3);
+        assert_eq!(c.count(&Document::from_pairs(vec![("age", gt(18))])).unwrap(), 2);
+        assert_eq!(c.count(&eq("name", s("Sam"))).unwrap(), 1);
+        assert!(c.count(&eq("$nope", Value::Int(1))).is_err());
+    }
+
+    #[test]
+    fn update_with_a_limit_changes_only_that_many() {
+        let mut c = people();
+        let everyone = Document::from_pairs(vec![("age", gt(0))]);
+
+        let ids = c.update(&everyone, &inc_age(), Some(2)).unwrap();
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            assert!(!matches!(c.get(id).unwrap().fields.get("age"), Some(Value::Int(25 | 17 | 40))));
+        }
+        assert_eq!(c.update(&everyone, &inc_age(), Some(100)).unwrap().len(), 3);
+        assert_eq!(c.update(&everyone, &inc_age(), None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn delete_many_removes_matches_and_keeps_indexes_right() {
+        let mut c = people();
+        c.create_index("age");
+
+        let adults = Document::from_pairs(vec![("age", gt(18))]);
+        let ids = c.delete_many(&adults, None).unwrap();
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            assert!(c.get(id).is_none());
+        }
+        assert_eq!(c.find(&adults, &FindOptions::default()).unwrap().len(), 0);
+        assert_eq!(c.find(&eq("age", Value::Int(17)), &FindOptions::default()).unwrap().len(), 1);
+        assert_eq!(c.count(&Document::new()).unwrap(), 1);
+    }
+
+    #[test]
+    fn delete_many_with_a_limit_and_a_bad_filter() {
+        let mut c = people();
+        assert_eq!(c.delete_many(&Document::new(), Some(2)).unwrap().len(), 2);
+        assert_eq!(c.count(&Document::new()).unwrap(), 1);
+
+        assert!(c.delete_many(&eq("$nope", Value::Int(1)), None).is_err());
+        assert_eq!(c.count(&Document::new()).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_limit_stops_the_search_early() {
+        let mut c = Collection::new();
+        for i in 0..1000 {
+            c.insert(eq("n", Value::Int(i))).unwrap();
+        }
+        let all = Document::new();
+        assert_eq!(c.matching(&all, Some(5)).unwrap().len(), 5);
+        assert_eq!(c.matching(&all, Some(5000)).unwrap().len(), 1000);
+        assert_eq!(c.matching(&all, None).unwrap().len(), 1000);
+    }
+
+    #[test]
+    fn find_by_a_list_of_ids() {
+        let mut c = people();
+        let all = c.find(&Document::new(), &FindOptions::default()).unwrap();
+        let ids: Vec<ObjectId> = all.iter().map(|d| d.id_field("_id").unwrap()).collect();
+
+        let ids_in = |values: Vec<Value>| eq("_id", Value::Document(eq("$in", Value::Array(values))));
+        let two = ids_in(vec![Value::ObjectId(ids[0]), Value::ObjectId(ids[1]), Value::ObjectId(ids[0])]);
+        assert!(c.candidates(&two).is_some());
+        assert_eq!(c.find(&two, &FindOptions::default()).unwrap().len(), 2);
+
+        let none = ids_in(vec![Value::ObjectId(ObjectId::new()), Value::Int(5)]);
+        assert_eq!(c.find(&none, &FindOptions::default()).unwrap().len(), 0);
+        assert_eq!(c.find(&ids_in(vec![]), &FindOptions::default()).unwrap().len(), 0);
+
+        c.delete(&ids[0]);
+        assert_eq!(c.find(&two, &FindOptions::default()).unwrap().len(), 1);
+    }
+
+    fn sorted_by(field: &str, direction: Direction) -> FindOptions {
+        FindOptions { sort: vec![(field.to_string(), direction)], ..FindOptions::default() }
+    }
+
+    fn ages_of(docs: Vec<&Document>) -> Vec<i64> {
+        docs.iter()
+            .map(|d| match d.fields.get("age") {
+                Some(Value::Int(n)) => *n,
+                _ => -1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_sorts_skips_and_limits() {
+        let c = people();
+        let everyone = Document::new();
+
+        let asc = sorted_by("age", Direction::Ascending);
+        assert_eq!(ages_of(c.find(&everyone, &asc).unwrap()), vec![17, 25, 40]);
+        let desc = sorted_by("age", Direction::Descending);
+        assert_eq!(ages_of(c.find(&everyone, &desc).unwrap()), vec![40, 25, 17]);
+
+        let page = FindOptions { skip: 1, limit: Some(1), ..sorted_by("age", Direction::Ascending) };
+        assert_eq!(ages_of(c.find(&everyone, &page).unwrap()), vec![25]);
+
+        let first = FindOptions { limit: Some(2), ..FindOptions::default() };
+        assert_eq!(c.find(&everyone, &first).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn find_sorts_only_what_matches() {
+        let c = people();
+        let adults = Document::from_pairs(vec![("age", gt(18))]);
+        let desc = sorted_by("age", Direction::Descending);
+        assert_eq!(ages_of(c.find(&adults, &desc).unwrap()), vec![40, 25]);
+
+        let one = FindOptions { limit: Some(1), ..sorted_by("age", Direction::Descending) };
+        assert_eq!(ages_of(c.find(&adults, &one).unwrap()), vec![40]);
+    }
+
+    #[test]
+    fn find_sorts_mixed_values() {
+        let mut c = Collection::new();
+        for value in [s("b"), Value::Int(2), Value::Null, s("a"), Value::Float(1.5), Value::Bool(true)] {
+            c.insert(eq("v", value)).unwrap();
+        }
+        c.insert(Document::new()).unwrap();
+
+        let found = c.find(&Document::new(), &sorted_by("v", Direction::Ascending)).unwrap();
+        let kinds: Vec<&str> = found
+            .iter()
+            .map(|d| match d.fields.get("v") {
+                None | Some(Value::Null) => "null",
+                Some(Value::Int(_) | Value::Float(_)) => "number",
+                Some(Value::String(_)) => "string",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["null", "null", "number", "number", "string", "string", "other"]);
+    }
+
+    #[test]
+    fn a_limit_without_a_sort_stops_the_search() {
+        let mut c = Collection::new();
+        for i in 0..100 {
+            c.insert(eq("n", Value::Int(i))).unwrap();
+        }
+        let options = FindOptions { skip: 10, limit: Some(5), ..FindOptions::default() };
+        assert_eq!(c.find(&Document::new(), &options).unwrap().len(), 5);
+
+        let past_the_end = FindOptions { skip: 98, limit: Some(5), ..FindOptions::default() };
+        assert_eq!(c.find(&Document::new(), &past_the_end).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn find_options_work_through_an_index() {
+        let mut c = Collection::new();
+        c.create_index("n");
+        for i in 0..50 {
+            c.insert(eq("n", Value::Int(i % 5))).unwrap();
+        }
+        let filter = eq("n", Value::Int(3));
+        let options = FindOptions { skip: 2, limit: Some(4), ..FindOptions::default() };
+        assert_eq!(c.find(&filter, &options).unwrap().len(), 4);
+        assert_eq!(c.find(&filter, &FindOptions::default()).unwrap().len(), 10);
+    }
+
+    fn resident(zip: i64, name: &str) -> Document {
+        let mut doc = Document::from_pairs(vec![("name", s(name))]);
+        doc.set_path("address.zip", Value::Int(zip)).unwrap();
+        doc.set_path("address.city.name", s(if zip < 20 { "Leeds" } else { "York" })).unwrap();
+        doc
+    }
+
+    #[test]
+    fn an_index_on_a_path_gives_the_same_answers_as_a_scan() {
+        let mut plain = Collection::new();
+        let mut indexed = Collection::new();
+        indexed.create_index("address.zip");
+        indexed.create_index("address.city.name");
+
+        for zip in [5, 10, 10, 15, 20, 25, 30] {
+            let mut doc = resident(zip, "n");
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        let mut without = Document::from_pairs(vec![("name", s("none"))]);
+        without.ensure_id();
+        plain.insert(without.clone()).unwrap();
+        indexed.insert(without).unwrap();
+
+        let filters = vec![
+            eq("address.zip", Value::Int(10)),
+            eq("address.zip", Value::Float(10.0)),
+            eq("address.zip", Value::Int(99)),
+            eq("address.zip", Value::Document(eq("$gt", Value::Int(10)))),
+            eq("address.zip", Value::Document(eq("$lte", Value::Int(15)))),
+            eq("address.zip", Value::Document(eq("$in", Value::Array(vec![Value::Int(5), Value::Int(30)])))),
+            eq("address.city.name", s("Leeds")),
+            eq("address.city.name", s("York")),
+            eq("address.city.name", Value::Document(eq("$gt", s("L")))),
+            eq("address.nothing", Value::Int(1)),
+            eq("name.first", s("n")),
+        ];
+        for filter in &filters {
+            let (a, b) = (plain.find(filter, &FindOptions::default()), indexed.find(filter, &FindOptions::default()));
+            assert_eq!(ids(a.unwrap()), ids(b.unwrap()));
+        }
+        assert!(indexed.candidates(&filters[0]).is_some());
+        assert!(indexed.candidates(&filters[3]).is_some());
+    }
+
+    #[test]
+    fn an_index_on_a_path_follows_updates() {
+        let mut c = Collection::new();
+        c.create_index("address.zip");
+        c.insert(resident(10, "a")).unwrap();
+        c.insert(resident(20, "b")).unwrap();
+
+        let tens = eq("address.zip", Value::Int(10));
+        let by_name = |name: &str| eq("name", s(name));
+        let bump = Document::from_pairs(vec![(
+            "$inc",
+            Value::Document(Document::from_pairs(vec![("address.zip", Value::Int(1))])),
+        )]);
+        c.update(&by_name("a"), &bump, None).unwrap();
+
+        assert_eq!(c.find(&tens, &FindOptions::default()).unwrap().len(), 0);
+        assert_eq!(c.find(&eq("address.zip", Value::Int(11)), &FindOptions::default()).unwrap().len(), 1);
+
+        let set = Document::from_pairs(vec![(
+            "$set",
+            Value::Document(Document::from_pairs(vec![("address", Value::Document(eq("zip", Value::Int(10))))])),
+        )]);
+        c.update(&by_name("b"), &set, None).unwrap();
+        assert_eq!(c.find(&tens, &FindOptions::default()).unwrap().len(), 1);
+        assert_eq!(c.find(&eq("address.zip", Value::Int(20)), &FindOptions::default()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_index_on_a_path_can_be_made_after_the_data() {
+        let mut c = Collection::new();
+        c.insert(resident(10, "a")).unwrap();
+        c.insert(resident(20, "b")).unwrap();
+        c.create_index("address.zip");
+        let over = eq("address.zip", Value::Document(eq("$gt", Value::Int(15))));
+        assert_eq!(c.find(&over, &FindOptions::default()).unwrap().len(), 1);
+        assert!(c.candidates(&over).is_some());
     }
 }

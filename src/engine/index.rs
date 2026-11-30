@@ -38,7 +38,11 @@ fn number(n: f64) -> Key {
 fn order(n: f64) -> u64 {
     let n = if n == 0.0 { 0.0 } else { n };
     let bits = n.to_bits();
-    if bits >> 63 == 1 { !bits } else { bits | (1 << 63) }
+    if (bits >> 63) == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
 }
 
 fn number_order(value: &Value) -> Option<u64> {
@@ -67,7 +71,7 @@ impl Index {
     }
 
     pub fn add(&mut self, id: ObjectId, doc: &Document) {
-        let Some(value) = doc.fields.get(&self.field) else {
+        let Some(value) = doc.get_path(&self.field) else {
             return;
         };
 
@@ -82,7 +86,7 @@ impl Index {
     }
 
     pub fn remove(&mut self, id: &ObjectId, doc: &Document) {
-        let Some(value) = doc.fields.get(&self.field) else {
+        let Some(value) = doc.get_path(&self.field) else {
             return;
         };
 
@@ -117,8 +121,12 @@ impl Index {
         let (mut lower, mut upper) = (None, None);
         for (op, arg) in &ops.fields {
             match op.as_str() {
-                "$gt" | "$gte" => lower = lower.or(Some(arg)),
-                "$lt" | "$lte" => upper = upper.or(Some(arg)),
+                "$gt" | "$gte" => {
+                    lower = lower.or(Some(arg));
+                }
+                "$lt" | "$lte" => {
+                    upper = upper.or(Some(arg));
+                }
                 _ => {}
             }
         }
@@ -130,7 +138,13 @@ impl Index {
                 if lower.or(upper).and_then(number_order).is_none() {
                     return Some(Vec::new());
                 }
-                Some(collect(&self.numbers, lower.and_then(number_order), upper.and_then(number_order)))
+                Some(
+                    collect(
+                        &self.numbers,
+                        lower.and_then(number_order),
+                        upper.and_then(number_order)
+                    )
+                )
             }
             Value::String(_) => {
                 let (lo, hi) = (text(lower), text(upper));
@@ -167,7 +181,11 @@ fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(
     }
 }
 
-fn collect(map: &BTreeMap<u64, HashSet<ObjectId>>, lo: Option<u64>, hi: Option<u64>) -> Vec<ObjectId> {
+fn collect(
+    map: &BTreeMap<u64, HashSet<ObjectId>>,
+    lo: Option<u64>,
+    hi: Option<u64>
+) -> Vec<ObjectId> {
     if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
         return Vec::new();
     }
@@ -176,7 +194,9 @@ fn collect(map: &BTreeMap<u64, HashSet<ObjectId>>, lo: Option<u64>, hi: Option<u
     ids_in(map.range((from, to)))
 }
 
-fn ids_in<'a, K: 'a>(entries: impl Iterator<Item = (&'a K, &'a HashSet<ObjectId>)>) -> Vec<ObjectId> {
+fn ids_in<'a, K: 'a>(
+    entries: impl Iterator<Item = (&'a K, &'a HashSet<ObjectId>)>
+) -> Vec<ObjectId> {
     entries.flat_map(|(_, ids)| ids.iter().copied()).collect()
 }
 
@@ -314,7 +334,10 @@ mod tests {
         for n in [-5.0, -0.5, -0.0, 0.0, 0.5, 5.0] {
             index.add(ObjectId::new(), &doc(Value::Float(n)));
         }
-        assert_eq!(range_of(&index, vec![("$gte", Value::Float(-0.5)), ("$lte", Value::Int(0))]), 3);
+        assert_eq!(
+            range_of(&index, vec![("$gte", Value::Float(-0.5)), ("$lte", Value::Int(0))]),
+            3
+        );
         assert_eq!(range_of(&index, vec![("$lt", Value::Float(-1.0))]), 1);
         assert_eq!(range_of(&index, vec![("$gt", Value::Float(1.0))]), 1);
     }
