@@ -4,6 +4,7 @@ use std::process;
 use std::time::Duration;
 
 use crate::engine::database::Database;
+use crate::server::auth;
 use crate::storage::log::SyncPolicy;
 
 mod document;
@@ -41,6 +42,28 @@ fn main() {
         process::exit(1);
     });
 
-    println!("ferrite listening on {}", addr);
-    server::serve(listener, db);
+    // in the environment and not an argument, which `ps` shows to everyone
+    let token = match std::env::var("FERRITE_TOKEN") {
+        Ok(token) => {
+            if let Err(e) = auth::check_strength(&token) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+            Some(token)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            eprintln!("FERRITE_TOKEN is not valid text");
+            process::exit(1);
+        }
+    };
+
+    let local = listener.local_addr().map_or(false, |a| a.ip().is_loopback());
+    if token.is_none() && !local {
+        eprintln!("refusing to listen on {} without a FERRITE_TOKEN set", addr);
+        process::exit(1);
+    }
+
+    println!("ferrite listening on {}{}", addr, if token.is_some() { " (token required)" } else { "" });
+    server::serve_with(listener, db, server::Limits::default(), token);
 }

@@ -55,6 +55,23 @@ The second argument sets how the log reaches the disk:
 cargo run -- 127.0.0.1:7878 group
 ```
 
+## Login
+
+By default there is no login and the server only accepts connections on a loopback address (`127.0.0.1`). To listen on anything else, set a token. It has to be at least 16 characters, and a random one is best:
+
+```
+export FERRITE_TOKEN=$(openssl rand -hex 32)
+cargo run -- 0.0.0.0:7878
+```
+
+The server refuses to start on a non-loopback address without a token. The token is read from the environment, not an argument, because arguments show up in `ps`. With a token set, a connection has to log in first, and until then every line gets `authentication required`:
+
+```
+{"cmd":"auth","token":"<your token>"}
+```
+
+A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. The token is sent as plain text, so on an open network use an SSH tunnel or a VPN. There is no TLS yet.
+
 ## Limits
 
 A request line can be at most 16 MiB and JSON can nest at most 100 levels. The server takes at most 1000 connections at a time and drops a client that is silent for 60 seconds. Anything over a limit gets an error reply, and for a line that is too long the connection is closed.

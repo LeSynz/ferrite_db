@@ -12,6 +12,7 @@ pub enum Request {
     Delete { collection: String, id: ObjectId },
     CreateIndex { collection: String, field: String },
     Compact,
+    Auth { token: String },
 }
 
 impl Request {
@@ -23,6 +24,9 @@ impl Request {
         let cmd = msg.text_field("cmd")?;
         if cmd == "compact" {
             return Ok(Request::Compact);
+        }
+        if cmd == "auth" {
+            return Ok(Request::Auth { token: msg.text_field("token")? });
         }
 
         let collection = msg.text_field("collection")?;
@@ -96,6 +100,10 @@ pub fn write(db: &mut Database, request: Request) -> String {
 fn ok(name: &str, value: Value) -> String {
     let reply = Document::from_pairs(vec![("ok", Value::Bool(true)), (name, value)]);
     to_json(&Value::Document(reply))
+}
+
+pub fn authenticated() -> String {
+    ok("authenticated", Value::Bool(true))
 }
 
 pub fn error(message: &str) -> String {
@@ -235,5 +243,12 @@ mod tests {
         assert!(!succeeded(&run(&mut Database::new(), r#"{"cmd":"compact"}"#)));
         drop(db);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn auth_needs_a_token_and_no_collection() {
+        assert!(matches!(Request::parse(r#"{"cmd":"auth","token":"abc"}"#), Ok(Request::Auth { token }) if token == "abc"));
+        assert!(Request::parse(r#"{"cmd":"auth"}"#).is_err());
+        assert!(Request::parse(r#"{"cmd":"auth","token":5}"#).is_err());
     }
 }

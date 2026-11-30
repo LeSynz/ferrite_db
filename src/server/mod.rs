@@ -6,8 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use crate::engine::database::Database;
-use crate::protocol::request::{ Request, error, read, write };
+use crate::protocol::request::{ Request, authenticated, error, read, write };
 use crate::storage::log::Durable;
+
+pub mod auth;
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -16,6 +18,8 @@ pub struct Limits {
     pub max_connections: usize,
     // a client that sends or reads nothing for this long is dropped
     pub idle_timeout: Duration,
+    // a client that has not logged in by then is dropped, when there is a token
+    pub login_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -24,6 +28,7 @@ impl Default for Limits {
             max_line: 16 << 20,
             max_connections: 1000,
             idle_timeout: Duration::from_secs(60),
+            login_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -31,13 +36,18 @@ impl Default for Limits {
 // a connection's read buffer is not kept above this between requests
 const KEEP_BUFFER: usize = 64 << 10;
 
-pub fn serve(listener: TcpListener, db: Database) {
-    serve_with(listener, db, Limits::default());
-}
+// a login is a short line, so a client that has not logged in gets less room
+const LOGIN_LINE: usize = 4096;
 
-pub fn serve_with(listener: TcpListener, db: Database, limits: Limits) {
+// slows down guessing, each wrong guess also costs the client its connection
+const WRONG_TOKEN_DELAY: Duration = Duration::from_millis(300);
+
+// With a token, a connection has to send {"cmd":"auth","token":"..."} before
+// anything else is answered.
+pub fn serve_with(listener: TcpListener, db: Database, limits: Limits, token: Option<String>) {
     let durable = db.durable();
     let db = Arc::new(RwLock::new(db));
+    let token: Option<Arc<str>> = token.map(Arc::from);
     let active = Arc::new(AtomicUsize::new(0));
 
     for stream in listener.incoming() {
@@ -59,9 +69,10 @@ pub fn serve_with(listener: TcpListener, db: Database, limits: Limits) {
         let slot = Slot(Arc::clone(&active));
         let db = Arc::clone(&db);
         let durable = durable.clone();
+        let token = token.clone();
         let spawned = thread::Builder::new().spawn(move || {
             let _slot = slot;
-            match handle(stream, &db, durable.as_ref(), limits) {
+            match handle(stream, &db, durable.as_ref(), limits, token.as_deref()) {
                 Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     eprintln!("connection closed: {}", e);
                 }
@@ -87,30 +98,53 @@ fn handle(
     stream: TcpStream,
     db: &RwLock<Database>,
     durable: Option<&Durable>,
-    limits: Limits
+    limits: Limits,
+    token: Option<&str>
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(limits.idle_timeout))?;
     stream.set_write_timeout(Some(limits.idle_timeout))?;
+    let mut logged_in = token.is_none();
+    let wait = if logged_in { limits.idle_timeout } else { limits.login_timeout };
+    stream.set_read_timeout(Some(wait))?;
+
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);
     let mut line = String::new();
 
     loop {
+        let max_line = if logged_in { limits.max_line } else { LOGIN_LINE.min(limits.max_line) };
+
         line.clear();
         // reading one byte past the limit shows a line is too long without reading all of it
-        let read = (&mut reader).take(limits.max_line as u64 + 1).read_line(&mut line)?;
+        let read = (&mut reader).take(max_line as u64 + 1).read_line(&mut line)?;
         if read == 0 {
             return Ok(());
         }
-        if line.len() > limits.max_line {
+        if line.len() > max_line {
             send(&mut writer, &error("request too long"))?;
             return Ok(());
         }
 
         let text = line.trim();
         if !text.is_empty() {
-            let response = respond(db, durable, text);
+            let response = match token {
+                Some(token) if !logged_in => {
+                    match login(text, token) {
+                        Login::Accepted => {
+                            logged_in = true;
+                            writer.get_ref().set_read_timeout(Some(limits.idle_timeout))?;
+                            authenticated()
+                        }
+                        Login::Wrong => {
+                            thread::sleep(WRONG_TOKEN_DELAY);
+                            send(&mut writer, &error("authentication failed"))?;
+                            return Ok(());
+                        }
+                        Login::Required => error("authentication required"),
+                    }
+                }
+                _ => respond(db, durable, token.is_some(), text),
+            };
             send(&mut writer, &response)?;
         }
 
@@ -120,15 +154,40 @@ fn handle(
     }
 }
 
+enum Login {
+    Accepted,
+    Wrong,
+    Required,
+}
+
+// anything that is not a login, including a line that is not even JSON, gets the
+// same answer, so a client that has not logged in learns nothing about the protocol
+fn login(line: &str, token: &str) -> Login {
+    match Request::parse(line) {
+        Ok(Request::Auth { token: given }) if auth::same(given.as_bytes(), token.as_bytes()) => {
+            Login::Accepted
+        }
+        Ok(Request::Auth { .. }) => Login::Wrong,
+        _ => Login::Required,
+    }
+}
+
 fn send(writer: &mut impl Write, text: &str) -> io::Result<()> {
     writer.write_all(text.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
 }
 
-fn respond(db: &RwLock<Database>, durable: Option<&Durable>, line: &str) -> String {
+fn respond(
+    db: &RwLock<Database>,
+    durable: Option<&Durable>,
+    auth_enabled: bool,
+    line: &str
+) -> String {
     match Request::parse(line) {
         Err(e) => error(&e),
+        Ok(Request::Auth { .. }) if auth_enabled => authenticated(),
+        Ok(Request::Auth { .. }) => error("authentication is not enabled"),
         Ok(request) if request.is_write() => {
             let (response, ticket) = {
                 let mut db = db.write().unwrap();
@@ -181,15 +240,29 @@ mod tests {
     fn start_with(db: Database) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || serve(listener, db));
+        thread::spawn(move || serve_with(listener, db, Limits::default(), None));
         addr
     }
 
     fn start_limited(limits: Limits) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || serve_with(listener, Database::new(), limits));
+        thread::spawn(move || serve_with(listener, Database::new(), limits, None));
         addr
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn start_locked(limits: Limits) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = Some(String::from(TOKEN));
+        thread::spawn(move || serve_with(listener, Database::new(), limits, token));
+        addr
+    }
+
+    fn auth_line(token: &str) -> String {
+        format!(r#"{{"cmd":"auth","token":"{}"}}"#, token)
     }
 
     fn insert_line(client: usize, i: usize) -> String {
@@ -413,5 +486,135 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(100));
             assert!(client.ask(FIND).contains(r#""ok":true"#));
         }
+    }
+
+    #[test]
+    fn nothing_is_answered_before_the_login() {
+        let mut client = Client::connect(start_locked(Limits::default()));
+
+        let inserts = [
+            r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#,
+            FIND,
+            r#"{"cmd":"compact"}"#,
+            "not even json",
+            "[]",
+            "",
+        ];
+        for line in inserts {
+            if line.is_empty() {
+                continue;
+            }
+            let reply = client.ask(line);
+            assert!(reply.contains("authentication required"), "{} gave {}", line, reply);
+        }
+
+        // and nothing got through
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        assert!(client.ask(FIND).contains(r#""docs":[]"#));
+    }
+
+    #[test]
+    fn the_right_token_unlocks_the_connection() {
+        let mut client = Client::connect(start_locked(Limits::default()));
+
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""authenticated":true"#));
+        assert!(client.ask(r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#).contains(r#""ok":true"#));
+        assert!(client.ask(FIND).contains(r#""a":1"#));
+        // logging in twice is harmless
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_wrong_token_is_refused_and_the_connection_closed() {
+        let addr = start_locked(Limits::default());
+
+        let wrong = [
+            "wrong",
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef0",
+        ];
+        for token in wrong {
+            let mut client = Client::connect(addr);
+            let reply = client.ask(&auth_line(token));
+            assert!(reply.contains("authentication failed"), "{:?} gave {}", token, reply);
+            assert_eq!(client.ask(FIND), "");
+        }
+
+        // a wrong guess on one connection does not lock out the right one
+        assert!(Client::connect(addr).ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn each_connection_has_to_log_in() {
+        let addr = start_locked(Limits::default());
+
+        let mut first = Client::connect(addr);
+        assert!(first.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+
+        let mut second = Client::connect(addr);
+        assert!(second.ask(FIND).contains("authentication required"));
+        assert!(first.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn the_token_is_not_in_any_reply() {
+        let mut client = Client::connect(start_locked(Limits::default()));
+        for line in ["x", FIND, &auth_line("nope")] {
+            assert!(!client.ask(line).contains(TOKEN));
+        }
+    }
+
+    #[test]
+    fn auth_without_a_token_set_says_so() {
+        let mut client = Client::connect(start());
+        assert!(client.ask(&auth_line("anything")).contains("authentication is not enabled"));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_login_line_has_to_be_short() {
+        let mut client = Client::connect(start_locked(Limits::default()));
+        let reply = client.ask(&format!("{}{}", auth_line(TOKEN), " ".repeat(5000)));
+        assert!(reply.contains("request too long"), "{}", reply);
+        assert_eq!(client.ask(FIND), "");
+    }
+
+    #[test]
+    fn a_big_request_is_fine_after_the_login() {
+        let mut client = Client::connect(start_locked(Limits::default()));
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+
+        let big = "x".repeat(100_000);
+        let line = format!(r#"{{"cmd":"insert","collection":"u","doc":{{"a":"{}"}}}}"#, big);
+        assert!(client.ask(&line).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_client_that_never_logs_in_is_dropped_sooner() {
+        let limits = Limits {
+            login_timeout: std::time::Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let mut client = Client::connect(start_locked(limits));
+
+        thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(client.ask(FIND), "");
+    }
+
+    #[test]
+    fn after_the_login_the_normal_idle_timeout_applies() {
+        let limits = Limits {
+            login_timeout: std::time::Duration::from_millis(200),
+            idle_timeout: std::time::Duration::from_secs(30),
+            ..Limits::default()
+        };
+        let mut client = Client::connect(start_locked(limits));
+
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        thread::sleep(std::time::Duration::from_millis(600));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
     }
 }
