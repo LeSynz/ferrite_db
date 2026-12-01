@@ -2124,4 +2124,79 @@ mod tests {
         let small = request(vec![("s", text("x"))]);
         assert!(render(Format::Json, &small).len() < 30);
     }
+
+    // cargo test --release wire_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn wire_bench() {
+        use std::time::Instant;
+
+        let clients = 8;
+        let each = 10_000;
+        let addr = start();
+
+        let person = |n: i64| {
+            request(
+                vec![
+                    ("n", Value::Int(n)),
+                    ("name", text(&format!("user{}", n))),
+                    ("age", Value::Int(20 + (n % 60))),
+                    ("city", text("Leeds")),
+                    ("active", Value::Bool(n % 2 == 0))
+                ]
+            )
+        };
+        let insert = |n: i64| {
+            request(
+                vec![
+                    ("cmd", text("insert")),
+                    ("collection", text("b")),
+                    ("doc", Value::Document(person(n)))
+                ]
+            )
+        };
+        let find = request(
+            vec![("cmd", text("find")), ("collection", text("b")), ("limit", Value::Int(100))]
+        );
+
+        // run `work` on every client at once, and say how long all of it took
+        let run = |name: &str, ops: usize, work: fn(std::net::SocketAddr, usize, Document)| {
+            let start = Instant::now();
+            let threads: Vec<_> = (0..clients)
+                .map(|c| {
+                    let sample = if name.contains("find") {
+                        find.clone()
+                    } else {
+                        insert(c as i64)
+                    };
+                    thread::spawn(move || work(addr, ops, sample))
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            let secs = start.elapsed().as_secs_f64();
+            println!("{:<22} {:>9.0} ops/s", name, ((clients * ops) as f64) / secs);
+        };
+
+        fn json_inserts(addr: std::net::SocketAddr, ops: usize, sample: Document) {
+            let mut client = Client::connect(addr);
+            let line = document_to_json(&sample);
+            for _ in 0..ops {
+                client.ask(&line);
+            }
+        }
+        fn binary_inserts(addr: std::net::SocketAddr, ops: usize, sample: Document) {
+            let mut client = Binary::connect(addr);
+            for _ in 0..ops {
+                client.ask(&sample);
+            }
+        }
+
+        run("insert, JSON", each, json_inserts);
+        run("insert, binary", each, binary_inserts);
+        // 100 documents in each reply
+        run("find 100, JSON", each / 10, json_inserts);
+        run("find 100, binary", each / 10, binary_inserts);
+    }
 }

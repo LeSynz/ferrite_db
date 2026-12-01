@@ -106,4 +106,103 @@ mod tests {
         }
         assert_eq!(code(decode(&encode(&doc("a", value))[4..])), "limit");
     }
+
+    // cargo test --release codec_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn codec_bench() {
+        use crate::document::json::{ document_to_json, from_json, to_json };
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let person = |n: i64| {
+            Document::from_pairs(
+                vec![
+                    ("n", Value::Int(n)),
+                    ("name", Value::String(format!("user{}", n))),
+                    ("age", Value::Int(20 + (n % 60))),
+                    ("city", Value::String(String::from("Leeds"))),
+                    ("active", Value::Bool(n % 2 == 0))
+                ]
+            )
+        };
+        let insert = Document::from_pairs(
+            vec![
+                ("cmd", Value::String(String::from("insert"))),
+                ("collection", Value::String(String::from("users"))),
+                ("doc", Value::Document(person(7)))
+            ]
+        );
+        let docs: Vec<Value> = (0..100).map(|n| Value::Document(person(n))).collect();
+        let reply = Document::from_pairs(
+            vec![("ok", Value::Bool(true)), ("docs", Value::Array(docs))]
+        );
+
+        let time = |name: &str, runs: u32, mut work: Box<dyn FnMut()>| {
+            let start = Instant::now();
+            for _ in 0..runs {
+                work();
+            }
+            let per = (start.elapsed().as_nanos() as f64) / (runs as f64);
+            println!("{:<34} {:>9.0} ns", name, per);
+        };
+
+        let line = to_json(&Value::Document(insert.clone()));
+        let bytes = encode(&insert);
+        println!("insert request: {} bytes as JSON, {} as binary", line.len(), bytes.len() - 4);
+        time(
+            "parse an insert, JSON",
+            200_000,
+            Box::new(move || {
+                black_box(from_json(black_box(&line)).unwrap());
+            })
+        );
+        let body = bytes[4..].to_vec();
+        time(
+            "parse an insert, binary",
+            200_000,
+            Box::new(move || {
+                black_box(decode(black_box(&body)).unwrap());
+            })
+        );
+
+        let json = document_to_json(&reply);
+        let binary = encode(&reply);
+        println!(
+            "reply of 100 documents: {} bytes as JSON, {} as binary",
+            json.len(),
+            binary.len() - 4
+        );
+        let r = reply.clone();
+        time(
+            "write 100 documents, JSON",
+            5_000,
+            Box::new(move || {
+                black_box(document_to_json(black_box(&r)));
+            })
+        );
+        let r = reply.clone();
+        time(
+            "write 100 documents, binary",
+            5_000,
+            Box::new(move || {
+                black_box(encode(black_box(&r)));
+            })
+        );
+        time(
+            "read 100 documents, JSON",
+            5_000,
+            Box::new(move || {
+                black_box(from_json(black_box(&json)).unwrap());
+            })
+        );
+        let body = binary[4..].to_vec();
+        time(
+            "read 100 documents, binary",
+            5_000,
+            Box::new(move || {
+                black_box(decode(black_box(&body)).unwrap());
+            })
+        );
+    }
 }
