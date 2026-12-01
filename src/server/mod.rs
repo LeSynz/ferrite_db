@@ -10,15 +10,20 @@ use rustls::{ ServerConfig, ServerConnection, StreamOwned };
 
 use crate::engine::database::Database;
 use crate::error::Error;
+use crate::document::document::Document;
+use crate::document::json::document_to_json;
 use crate::protocol::request::{
+    MAX_REPLY,
     Request,
     authenticated,
     error,
     read,
     scram_reply,
+    too_big,
     write_exclusive,
     write_shared,
 };
+use crate::protocol::wire::{ self, MAGIC };
 use crate::storage::log::Durable;
 use crate::users::Role;
 use crate::users::scram::{ self, Exchange };
@@ -227,7 +232,7 @@ pub fn serve_with(
 fn turn_away(mut stream: TcpStream, tls: bool, message: &str) {
     if !tls {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = send(&mut stream, &error(&Error::limit(message)));
+        let _ = send(&mut stream, &render(Format::Json, &error(&Error::limit(message))));
     }
 }
 
@@ -282,6 +287,15 @@ fn run(
     }
 }
 
+// What a connection speaks, decided by its first byte.
+#[derive(Clone, Copy)]
+enum Format {
+    // one JSON document a line, in and out
+    Json,
+    // the magic, then messages that are a length and a document in the encoding of the log
+    Binary,
+}
+
 fn handle<S: Connection>(
     stream: S,
     db: &RwLock<Database>,
@@ -302,8 +316,10 @@ fn handle<S: Connection>(
     let mut deadline =
         Instant::now() + (if role.is_some() { limits.idle_timeout } else { limits.login_timeout });
     let mut spoke = false;
+    let mut format = Format::Json;
 
     let mut reader = BufReader::new(stream);
+    // a line, or the document of a message
     let mut line: Vec<u8> = Vec::new();
 
     loop {
@@ -312,44 +328,81 @@ fn handle<S: Connection>(
         reader.get_mut().set_deadline(by);
         let max_line = if logged_in { limits.max_line } else { LOGIN_LINE.min(limits.max_line) };
 
-        line.clear();
-        // reading one byte past the limit shows a line is too long without reading all of it
-        let read = (&mut reader).take((max_line as u64) + 1).read_until(b'\n', &mut line)?;
-        if read == 0 {
-            return Ok(());
-        }
-        if line.len() > max_line {
-            reply(&mut reader, &error(&Error::limit("request too long")), limits.idle_timeout)?;
-            return hang_up(&mut reader);
-        }
-
-        // None if it is not text. It still counts as a line, and is answered.
-        let text = std::str::from_utf8(&line).ok().map(str::trim);
-        if text == Some("") {
-            continue;
-        }
-
-        // The first thing on a connection has to look like a request. A web page can make
-        // a browser send HTTP to this port, a request line and headers it does not
-        // control, and then a body that it does. Those lines are refused one by one, and
-        // the body would be run. Closing at the first one that is not ours ends that.
-        if !spoke {
-            spoke = true;
-            if !text.is_some_and(|text| text.starts_with('{')) {
-                reply(
-                    &mut reader,
-                    &error(&Error::bad_request("that is not the ferrite protocol")),
-                    limits.idle_timeout
-                )?;
+        // The first byte of the connection says what it speaks. 0xFE is not in UTF-8, so it
+        // can't be the start of a JSON request, and every other first byte is JSON, or refused.
+        if !spoke && reader.fill_buf()?.first() == Some(&MAGIC[0]) {
+            let mut magic = [0u8; 4];
+            reader.read_exact(&mut magic)?;
+            if magic != MAGIC {
+                let refusal = error(&Error::bad_request("that is not the ferrite protocol"));
+                reply(&mut reader, Format::Json, &refusal, limits.idle_timeout)?;
                 return hang_up(&mut reader);
             }
+            format = Format::Binary;
+            spoke = true;
         }
 
-        let response = match (text, role) {
-            (None, None) => error(&Error::unauthorized("authentication required")),
-            (None, Some(_)) => error(&Error::bad_request("the request is not text")),
-            (Some(text), None) => {
-                match login(text, token, db, &mut pending) {
+        line.clear();
+        let request = match format {
+            Format::Json => {
+                // reading one byte past the limit shows a line is too long without reading all of it
+                let read = (&mut reader).take((max_line as u64) + 1).read_until(b'\n', &mut line)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                if line.len() > max_line {
+                    let refusal = error(&Error::limit("request too long"));
+                    reply(&mut reader, format, &refusal, limits.idle_timeout)?;
+                    return hang_up(&mut reader);
+                }
+
+                // None if it is not text. It still counts as a line, and is answered.
+                let text = std::str::from_utf8(&line).ok().map(str::trim);
+                if text == Some("") {
+                    continue;
+                }
+
+                // The first thing on a connection has to look like a request. A web page can make
+                // a browser send HTTP to this port, a request line and headers it does not
+                // control, and then a body that it does. Those lines are refused one by one, and
+                // the body would be run. Closing at the first one that is not ours ends that.
+                if !spoke {
+                    spoke = true;
+                    if !text.is_some_and(|text| text.starts_with('{')) {
+                        let refusal = error(
+                            &Error::bad_request("that is not the ferrite protocol")
+                        );
+                        reply(&mut reader, format, &refusal, limits.idle_timeout)?;
+                        return hang_up(&mut reader);
+                    }
+                }
+
+                match text {
+                    Some(text) => Request::parse(text),
+                    None => Err(Error::bad_request("the request is not text")),
+                }
+            }
+            Format::Binary => {
+                let mut len = [0u8; 4];
+                reader.read_exact(&mut len)?;
+                let len = u32::from_le_bytes(len) as usize;
+                if len > max_line {
+                    let refusal = error(&Error::limit("request too long"));
+                    reply(&mut reader, format, &refusal, limits.idle_timeout)?;
+                    return hang_up(&mut reader);
+                }
+                // read as it comes, so a length that lies doesn't get a buffer of that size
+                let read = (&mut reader).take(len as u64).read_to_end(&mut line)?;
+                if read != len {
+                    return Err(io::Error::from(ErrorKind::UnexpectedEof));
+                }
+                wire::decode(&line).and_then(Request::from_document)
+            }
+        };
+
+        let response = match role {
+            None => {
+                match login(request, token, db, &mut pending) {
                     Login::Accepted(allowed, response) => {
                         role = Some(allowed);
                         response
@@ -357,19 +410,16 @@ fn handle<S: Connection>(
                     Login::Next(response) => response,
                     Login::Wrong => {
                         thread::sleep(WRONG_TOKEN_DELAY);
-                        reply(
-                            &mut reader,
-                            &error(&Error::unauthorized("authentication failed")),
-                            limits.idle_timeout
-                        )?;
+                        let refusal = error(&Error::unauthorized("authentication failed"));
+                        reply(&mut reader, format, &refusal, limits.idle_timeout)?;
                         return hang_up(&mut reader);
                     }
                     Login::Required => error(&Error::unauthorized("authentication required")),
                 }
             }
-            (Some(text), Some(role)) => respond(db, durable, required, role, text),
+            Some(role) => respond(db, durable, required, role, request),
         };
-        reply(&mut reader, &response, limits.idle_timeout)?;
+        reply(&mut reader, format, &response, limits.idle_timeout)?;
 
         // answered, so the next request has the full time
         deadline = Instant::now() + limits.idle_timeout;
@@ -380,15 +430,39 @@ fn handle<S: Connection>(
 }
 
 // sends a reply, all of it by `wait` from now
-fn reply<S: Connection>(reader: &mut BufReader<S>, text: &str, wait: Duration) -> io::Result<()> {
+fn reply<S: Connection>(
+    reader: &mut BufReader<S>,
+    format: Format,
+    response: &Document,
+    wait: Duration
+) -> io::Result<()> {
     reader.get_mut().set_deadline(Instant::now() + wait);
-    send(reader.get_mut(), text)
+    send(reader.get_mut(), &render(format, response))
+}
+
+// The reply as it goes on the wire, a line or a length and a document. One that is over
+// `MAX_REPLY` is an error instead, and is found out here, after it was written, since
+// that is the first time its size is known.
+fn render(format: Format, response: &Document) -> Vec<u8> {
+    let (bytes, overhead) = match format {
+        Format::Json => {
+            let mut bytes = document_to_json(response).into_bytes();
+            bytes.push(b'\n');
+            (bytes, 1)
+        }
+        Format::Binary => (wire::encode(response), 4),
+    };
+    if bytes.len() - overhead <= MAX_REPLY {
+        return bytes;
+    }
+    drop(bytes);
+    render(format, &too_big())
 }
 
 enum Login {
-    Accepted(Role, String),
+    Accepted(Role, Document),
     // the first message of a login with a name and a password, answered
-    Next(String),
+    Next(Document),
     Wrong,
     Required,
 }
@@ -396,12 +470,12 @@ enum Login {
 // anything that is not a login, including a line that is not even JSON, gets the
 // same answer, so a client that has not logged in learns nothing about the protocol
 fn login(
-    line: &str,
+    request: Result<Request, Error>,
     token: Option<&str>,
     db: &RwLock<Database>,
     pending: &mut Option<Exchange>
 ) -> Login {
-    match Request::parse(line) {
+    match request {
         Ok(Request::Auth { token: given }) => {
             match token {
                 Some(token) if auth::same(given.as_bytes(), token.as_bytes()) => {
@@ -450,11 +524,8 @@ fn hang_up<S: Connection>(reader: &mut BufReader<S>) -> io::Result<()> {
 }
 
 // one write, so a reply is one TLS record and one packet, not two
-fn send(stream: &mut impl Write, text: &str) -> io::Result<()> {
-    let mut reply = Vec::with_capacity(text.len() + 1);
-    reply.extend_from_slice(text.as_bytes());
-    reply.push(b'\n');
-    stream.write_all(&reply)?;
+fn send(stream: &mut impl Write, reply: &[u8]) -> io::Result<()> {
+    stream.write_all(reply)?;
     stream.flush()
 }
 
@@ -463,9 +534,9 @@ fn respond(
     durable: Option<&Durable>,
     auth_enabled: bool,
     role: Role,
-    line: &str
-) -> String {
-    match Request::parse(line) {
+    request: Result<Request, Error>
+) -> Document {
+    match request {
         Err(e) => error(&e),
         Ok(Request::Auth { .. } | Request::ScramStart { .. } | Request::ScramFinish { .. }) => {
             if auth_enabled {
@@ -512,7 +583,7 @@ pub(crate) fn exclusive(db: &RwLock<Database>) -> RwLockWriteGuard<'_, Database>
     db.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn run_write(db: &RwLock<Database>, request: Request) -> String {
+fn run_write(db: &RwLock<Database>, request: Request) -> Document {
     if request.exclusive() {
         let mut db = exclusive(db);
         let response = write_exclusive(&mut db, request);
@@ -538,6 +609,7 @@ mod tests {
 
     use super::*;
     use crate::document::json::from_json;
+    use crate::document::object_id::ObjectId;
     use crate::document::value::Value;
     use crate::storage::log::SyncPolicy;
     use crate::users::User;
@@ -1555,10 +1627,12 @@ mod tests {
             None,
             false,
             Role::Admin,
-            r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#
+            Request::parse(r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#)
         );
+        let reply = document_to_json(&reply);
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
-        let reply = respond(&db, None, false, Role::Admin, r#"{"cmd":"count","collection":"c"}"#);
+        let count = Request::parse(r#"{"cmd":"count","collection":"c"}"#);
+        let reply = document_to_json(&respond(&db, None, false, Role::Admin, count));
         assert!(reply.contains(r#""count":1"#), "{}", reply);
     }
 
@@ -1579,8 +1653,9 @@ mod tests {
             Some(&durable),
             false,
             Role::Admin,
-            r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#
+            Request::parse(r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#)
         );
+        let reply = document_to_json(&reply);
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
         drop(db);
         std::fs::remove_file(&path).unwrap();
@@ -1827,5 +1902,226 @@ mod tests {
         assert!(client.ask(FIND).contains("authentication required"));
         assert!(login_as(&mut client, "boss", "boss password"));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // a client of the binary wire
+    struct Binary {
+        stream: TcpStream,
+    }
+
+    impl Binary {
+        fn connect(addr: std::net::SocketAddr) -> Binary {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(&MAGIC).unwrap();
+            Binary { stream }
+        }
+
+        fn send(&mut self, request: &Document) {
+            self.stream.write_all(&wire::encode(request)).unwrap();
+        }
+
+        // None when the server has closed the connection
+        fn receive(&mut self) -> Option<Document> {
+            let mut len = [0u8; 4];
+            self.stream.read_exact(&mut len).ok()?;
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            self.stream.read_exact(&mut body).ok()?;
+            Some(wire::decode(&body).unwrap())
+        }
+
+        fn ask(&mut self, request: &Document) -> Document {
+            self.send(request);
+            self.receive().expect("the server closed the connection")
+        }
+    }
+
+    fn text(text: &str) -> Value {
+        Value::String(text.to_string())
+    }
+
+    fn request(pairs: Vec<(&str, Value)>) -> Document {
+        Document::from_pairs(pairs)
+    }
+
+    fn succeeded(reply: &Document) -> bool {
+        matches!(reply.fields.get("ok"), Some(Value::Bool(true)))
+    }
+
+    fn count_all() -> Document {
+        request(vec![("cmd", text("count")), ("collection", text("c"))])
+    }
+
+    #[test]
+    fn the_binary_wire_answers_in_binary() {
+        let mut client = Binary::connect(start());
+
+        let person = request(vec![("name", text("Dylan")), ("age", Value::Int(25))]);
+        let reply = client.ask(
+            &request(
+                vec![
+                    ("cmd", text("insert")),
+                    ("collection", text("c")),
+                    ("doc", Value::Document(person))
+                ]
+            )
+        );
+        assert!(succeeded(&reply));
+        assert!(matches!(reply.fields.get("id"), Some(Value::ObjectId(_))));
+
+        let over = request(vec![("$gt", Value::Int(18))]);
+        let filter = request(vec![("age", Value::Document(over))]);
+        let reply = client.ask(
+            &request(
+                vec![
+                    ("cmd", text("find")),
+                    ("collection", text("c")),
+                    ("filter", Value::Document(filter))
+                ]
+            )
+        );
+        let Some(Value::Array(docs)) = reply.fields.get("docs") else { panic!("no docs") };
+        assert_eq!(docs.len(), 1);
+
+        assert!(matches!(client.ask(&count_all()).fields.get("count"), Some(Value::Int(1))));
+
+        // a bad request is answered, and the connection goes on
+        let reply = client.ask(&request(vec![("cmd", text("explode")), ("collection", text("c"))]));
+        assert!(!succeeded(&reply));
+        assert!(
+            matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "bad_request")
+        );
+        assert!(succeeded(&client.ask(&count_all())));
+    }
+
+    #[test]
+    fn json_and_binary_clients_see_the_same_data_and_the_same_replies() {
+        let addr = start();
+        let mut json = Client::connect(addr);
+        let mut binary = Binary::connect(addr);
+
+        let line =
+            r#"{"cmd":"insert","collection":"c","doc":{"n":1,"f":2.5,"t":"x","when":{"$date":1700000000000},"l":[1,{"a":null}],"yes":true}}"#;
+        assert!(json.ask(line).contains(r#""ok":true"#));
+
+        let find = r#"{"cmd":"find","collection":"c","sort":{"n":1}}"#;
+        let from_json_reply = from_json(&json.ask(find)).unwrap();
+        let Value::Document(from_json_reply) = from_json_reply else { panic!("not a document") };
+        let Value::Document(find_request) = from_json(find).unwrap() else {
+            panic!("not a document")
+        };
+        let from_binary_reply = binary.ask(&find_request);
+        assert!(from_json_reply == from_binary_reply);
+
+        // and the other way round
+        let person = request(vec![("n", Value::Int(2)), ("id", Value::ObjectId(ObjectId::new()))]);
+        assert!(
+            succeeded(
+                &binary.ask(
+                    &request(
+                        vec![
+                            ("cmd", text("insert")),
+                            ("collection", text("c")),
+                            ("doc", Value::Document(person))
+                        ]
+                    )
+                )
+            )
+        );
+        let reply = json.ask(r#"{"cmd":"count","collection":"c"}"#);
+        assert!(reply.contains(r#""count":2"#), "{}", reply);
+    }
+
+    #[test]
+    fn the_wrong_magic_is_refused_and_the_connection_closed() {
+        let mut stream = TcpStream::connect(start()).unwrap();
+        stream.write_all(&[MAGIC[0], b'x', b'y', b'z']).unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("not the ferrite protocol"), "{}", reply);
+    }
+
+    #[test]
+    fn a_binary_message_over_the_limit_is_refused_and_one_that_lies_is_dropped() {
+        let limits = Limits { max_line: 100, ..Limits::default() };
+        let addr = start_limited(limits);
+
+        let mut client = Binary::connect(addr);
+        client.stream.write_all(&(1000u32).to_le_bytes()).unwrap();
+        let reply = client.receive().expect("no answer");
+        assert!(matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "limit"));
+        assert!(client.receive().is_none());
+
+        // a length that promises more than comes: closed, nothing answered
+        let mut client = Binary::connect(addr);
+        client.stream.write_all(&(90u32).to_le_bytes()).unwrap();
+        client.stream.write_all(&[0u8; 10]).unwrap();
+        client.stream.shutdown(Shutdown::Write).unwrap();
+        assert!(client.receive().is_none());
+
+        // the server is fine
+        assert!(succeeded(&Binary::connect(addr).ask(&count_all())));
+    }
+
+    #[test]
+    fn what_json_cannot_say_is_refused_on_the_binary_wire_too() {
+        let mut client = Binary::connect(start());
+        let nan = request(vec![("x", Value::Float(f64::NAN))]);
+        let reply = client.ask(
+            &request(
+                vec![
+                    ("cmd", text("insert")),
+                    ("collection", text("c")),
+                    ("doc", Value::Document(nan))
+                ]
+            )
+        );
+        assert!(
+            matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "bad_request")
+        );
+
+        // not a document at all, and bytes after the end
+        for body in [vec![1u8, 2, 3], vec![0u8, 0, 0, 0, 7]] {
+            client.stream.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+            client.stream.write_all(&body).unwrap();
+            let reply = client.receive().unwrap();
+            assert!(!succeeded(&reply));
+        }
+        assert!(succeeded(&client.ask(&count_all())));
+    }
+
+    #[test]
+    fn the_token_login_works_on_the_binary_wire() {
+        let addr = start_locked(Limits::default());
+
+        let mut client = Binary::connect(addr);
+        let reply = client.ask(&count_all());
+        assert!(
+            matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "unauthorized")
+        );
+        let login = request(vec![("cmd", text("auth")), ("token", text(TOKEN))]);
+        assert!(succeeded(&client.ask(&login)));
+        assert!(succeeded(&client.ask(&count_all())));
+
+        let mut wrong = Binary::connect(addr);
+        let reply = wrong.ask(&request(vec![("cmd", text("auth")), ("token", text("wrong"))]));
+        assert!(
+            matches!(reply.fields.get("error"), Some(Value::String(m)) if m == "authentication failed")
+        );
+        assert!(wrong.receive().is_none());
+    }
+
+    #[test]
+    fn a_reply_that_would_be_too_big_is_an_error_instead_in_both_formats() {
+        let big = request(vec![("s", Value::String("x".repeat(MAX_REPLY)))]);
+        let json = render(Format::Json, &big);
+        assert!(json.len() < 200 && String::from_utf8(json).unwrap().contains(r#""code":"limit""#));
+        let binary = render(Format::Binary, &big);
+        assert!(binary.len() < 200);
+        let reply = wire::decode(&binary[4..]).unwrap();
+        assert!(matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "limit"));
+
+        let small = request(vec![("s", text("x"))]);
+        assert!(render(Format::Json, &small).len() < 30);
     }
 }

@@ -1,6 +1,6 @@
 use crate::error::Error;
 use crate::document::document::Document;
-use crate::document::json::{ from_json, to_json };
+use crate::document::json::from_json;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
@@ -81,7 +81,11 @@ impl Request {
         let Value::Document(msg) = from_json(line)? else {
             return Err(Error::bad_request("request must be a document"));
         };
+        Request::from_document(msg)
+    }
 
+    // the request as a document, which is what JSON text and the binary wire both come to
+    pub fn from_document(msg: Document) -> Result<Request, Error> {
         let cmd = msg.text_field("cmd")?;
         match cmd.as_str() {
             "compact" => {
@@ -294,7 +298,7 @@ fn whole_number(msg: &Document, name: &str, min: i64) -> Result<Option<usize>, E
     }
 }
 
-pub fn read(db: &Database, request: &Request) -> String {
+pub fn read(db: &Database, request: &Request) -> Document {
     match request {
         Request::Find { collection, filter, options, projection } => {
             // the reply is built while the collection is locked, and a projection copies
@@ -309,7 +313,7 @@ pub fn read(db: &Database, request: &Request) -> String {
                         })
                     })
                     .collect();
-                limited(ok("docs", Value::Array(docs)))
+                ok("docs", Value::Array(docs))
             });
             found.unwrap_or_else(|e| error(&e))
         }
@@ -321,7 +325,7 @@ pub fn read(db: &Database, request: &Request) -> String {
                             Some(projection) => projection.apply(doc),
                             None => doc.clone(),
                         };
-                        limited(ok("doc", Value::Document(doc)))
+                        ok("doc", Value::Document(doc))
                     }
                     None => ok("doc", Value::Null),
                 }
@@ -353,15 +357,11 @@ pub fn read(db: &Database, request: &Request) -> String {
 }
 
 // no one reply is bigger than this, which a few big documents can come to
-const MAX_REPLY: usize = 64 << 20;
+pub const MAX_REPLY: usize = 64 << 20;
 
-fn limited(reply: String) -> String {
-    if reply.len() > MAX_REPLY {
-        return error(
-            &Error::limit("the reply would be too large, ask for fewer documents with limit")
-        );
-    }
-    reply
+// what is sent in place of a reply that is bigger than that
+pub fn too_big() -> Document {
+    error(&Error::limit("the reply would be too large, ask for fewer documents with limit"))
 }
 
 // A request that has to have the whole database to itself: it changes the users or the
@@ -392,7 +392,7 @@ impl Request {
 
 // Runs a write with the whole database to itself, and compacts the log if it wants it.
 #[cfg(test)]
-pub fn write(db: &mut Database, request: Request) -> String {
+pub fn write(db: &mut Database, request: Request) -> Document {
     if let Some(collection) = request.creates() {
         db.ensure_collection(collection);
     }
@@ -406,7 +406,7 @@ pub fn write(db: &mut Database, request: Request) -> String {
 }
 
 // The writes that need the whole database, which the server gives them with its lock.
-pub fn write_exclusive(db: &mut Database, request: Request) -> String {
+pub fn write_exclusive(db: &mut Database, request: Request) -> Document {
     let result = match request {
         Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
         // slow on purpose, and under the lock, but only an admin gets here
@@ -434,7 +434,7 @@ pub fn write_exclusive(db: &mut Database, request: Request) -> String {
 
 // The writes to one collection, which can run while others do. The collection has to be
 // there already if the request is one that `creates` it.
-pub fn write_shared(db: &Database, request: Request) -> String {
+pub fn write_shared(db: &Database, request: Request) -> Document {
     let result = match request {
         Request::Insert { collection, doc } => {
             db.insert_in(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
@@ -476,49 +476,45 @@ pub fn write_shared(db: &Database, request: Request) -> String {
     }
 }
 
-fn ok(name: &str, value: Value) -> String {
+fn ok(name: &str, value: Value) -> Document {
     ok_all(vec![(name, value)])
 }
 
-fn ok_all(mut pairs: Vec<(&str, Value)>) -> String {
+fn ok_all(mut pairs: Vec<(&str, Value)>) -> Document {
     pairs.insert(0, ("ok", Value::Bool(true)));
-    to_json(&Value::Document(Document::from_pairs(pairs)))
+    Document::from_pairs(pairs)
 }
 
-pub fn authenticated() -> String {
+pub fn authenticated() -> Document {
     ok("authenticated", Value::Bool(true))
 }
 
 // a message of the login with a name and a password
-pub fn scram_reply(payload: &str) -> String {
+pub fn scram_reply(payload: &str) -> Document {
     ok("payload", Value::String(payload.to_string()))
 }
 
-pub fn error(error: &Error) -> String {
-    let reply = Document::from_pairs(
+pub fn error(error: &Error) -> Document {
+    Document::from_pairs(
         vec![
             ("ok", Value::Bool(false)),
             ("code", Value::String(error.code().to_string())),
             ("error", Value::String(error.message().to_string()))
         ]
-    );
-    to_json(&Value::Document(reply))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::json::to_json;
 
     fn run(db: &mut Database, line: &str) -> Document {
-        let text = match Request::parse(line) {
+        match Request::parse(line) {
             Ok(request) if request.is_write() => write(db, request),
             Ok(request) => read(db, &request),
             Err(e) => error(&e),
-        };
-        let Value::Document(reply) = from_json(&text).unwrap() else {
-            panic!("reply is not a document")
-        };
-        reply
+        }
     }
 
     fn succeeded(reply: &Document) -> bool {
@@ -1069,17 +1065,6 @@ mod tests {
         for (code, line) in cases {
             assert_eq!(code_of(&mut db, &line), code, "{}", line);
         }
-    }
-
-    #[test]
-    fn a_reply_that_would_be_too_big_is_an_error_instead() {
-        let big = "x".repeat(MAX_REPLY + 1);
-        let reply = limited(big);
-        assert!(reply.len() < 200, "{}", reply.len());
-        assert!(reply.contains(r#""code":"limit""#), "{}", reply);
-
-        let fits = "x".repeat(MAX_REPLY);
-        assert_eq!(limited(fits.clone()).len(), fits.len());
     }
 
     fn code(reply: &Document) -> &str {

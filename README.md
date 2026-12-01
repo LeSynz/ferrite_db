@@ -14,7 +14,7 @@ A MongoDB-style document database server, written in Rust as a way to learn the 
 
 ## Where it's at
 
-It runs as a TCP server. Each request and each response is one line of JSON.
+It runs as a TCP server. Each request and each response is one line of JSON, or a binary message if the client asks for that (see Binary wire).
 
 - Documents with nested values: null, bool, int, float, string, array, document, a date (`{"$date": milliseconds}`), and an ObjectId `_id`
 - Databases with named collections, created on first use
@@ -140,17 +140,45 @@ openssl s_client -connect localhost:7878 -CAfile cert.pem -quiet
 
 The server prints a warning when a token is set, the address isn't a loopback one and there is no TLS, since the token then travels as plain text. Clients are not asked for certificates of their own.
 
+## Binary wire
+
+A connection can speak binary instead of JSON lines. It is the same requests and replies as documents, without the text. It isn't BSON, it is the encoding of the log, so a server can decode a request without parsing text. The client sends these four bytes first, once: `FE 66 72 31`. `FE` is never in UTF-8, so the server tells the two apart by the first byte. After that, every message in both directions is the length of the document as a `u32`, and then the document. All numbers are little endian.
+
+A document is its count of fields as a `u32`, and then for each field its name and a value. A name and a string are their length as a `u32` and then their UTF-8 bytes. A value is a tag byte and then:
+
+| tag | type | after the tag |
+|---|---|---|
+| 0 | null | nothing |
+| 1, 2 | false, true | nothing |
+| 3 | int | `i64` |
+| 4 | float | `f64` |
+| 5 | string | length, bytes |
+| 6 | ObjectId | 12 bytes |
+| 7 | array | count as a `u32`, then the values |
+| 8 | document | a document |
+| 9 | date | `i64`, milliseconds |
+
+The commands and the replies are the ones in the examples above, as documents: `{"cmd": "find", "collection": "users", "filter": {...}}` is a document with those fields. A number is an int or a float as it is sent, so `limit` and `skip` have to be ints. The limits are the same as for JSON (a message of at most 16 MiB, and a million values, and 100 levels), and NaN and infinity are refused as they can't be written in JSON. The login with a token or with SCRAM is the same two or three messages. `nc` can't talk to it, but the same server takes JSON clients on the same port.
+
+## Memory limit
+
+The whole database lives in RAM. To keep it from growing until the system kills the process, set a limit in megabytes:
+
+```
+FERRITE_MAX_MEMORY=3000 cargo run
+```
+
+The size of the whole process is looked at every 100 ms (Linux only, it reads `/proc`). At the limit, `insert`, `update`, upserts and `createIndex` are refused with a `limit` error, and deletes still work. Writes are allowed again once the process is under nine tenths of the limit. A burst of writes can pass the limit by what it adds in 100 ms, so leave some room under what the machine has.
+
 ## Limits
 
-A request line can be at most 16 MiB, hold at most a million values, and nest at most 100 levels. A reply can be at most 64 MiB. The server takes at most 1000 connections at a time.
+A request line can be at most 16 MiB, hold at most a million values, and nest at most 100 levels. A reply can be at most 64 MiB. The server takes at most 1000 connections at a time, and 100 from one IP address.
 
 Time limits are deadlines, not timeouts that start over with every byte: a request has to arrive whole within 60 seconds of the last one being answered, and with a token the login has 10 seconds in all, however many lines or bytes are sent in them. Blank lines don't count as a request. A client that is too slow, or sends a line that is too long, is cut off. Anything else over a limit gets an error reply.
 
-The first line on a connection has to start with `{`, or the connection is closed. That keeps a web page that is made to send HTTP to the port from having the body of its request run as commands.
+The first line on a connection has to start with `{`, or it has to be the four bytes that start the binary wire, or the connection is closed. That keeps a web page that is made to send HTTP to the port from having the body of its request run as commands.
 
-## Planned
-
-A BSON wire format.
+## Dependencies
 
 Three dependencies: `rustls` for TLS, `ring` for its crypto, which SCRAM also uses, and `regex` for `$regex`, which matches in time proportional to the text so no pattern can hang the server (patterns are limited to 4096 bytes and a compiled size of 1 MiB). The JSON parser and the log are written by hand. `rcgen` is used by the tests only, to make certificates.
 
@@ -164,13 +192,3 @@ cargo run
 ## License
 
 MIT
-
-## Memory limit
-
-The whole database lives in RAM. To keep it from growing until the system kills the process, set a limit in megabytes:
-
-```
-FERRITE_MAX_MEMORY=3000 cargo run
-```
-
-The size of the whole process is looked at every 100 ms (Linux only, it reads `/proc`). At the limit, `insert`, `update`, upserts and `createIndex` are refused with a `limit` error, and deletes still work. Writes are allowed again once the process is under nine tenths of the limit. A burst of writes can pass the limit by what it adds in 100 ms, so leave some room under what the machine has.

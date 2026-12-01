@@ -5,9 +5,16 @@ use super::value::Value;
 use crate::error::Error;
 
 // NaN and infinity become null
+#[cfg(test)]
 pub fn to_json(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value);
+    out
+}
+
+pub fn document_to_json(doc: &Document) -> String {
+    let mut out = String::new();
+    write_document(&mut out, doc);
     out
 }
 

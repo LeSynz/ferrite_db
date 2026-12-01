@@ -1,6 +1,6 @@
 use crate::document::document::Document;
 use crate::document::fields::Fields;
-use crate::document::json::MAX_DEPTH;
+use crate::document::json::{ MAX_DEPTH, MAX_VALUES };
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::error::Error;
@@ -82,11 +82,21 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
 pub struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    // how many more values may be read, and whether a float has to be a number
+    budget: usize,
+    finite: bool,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, pos: 0 }
+        Reader { bytes, pos: 0, budget: usize::MAX, finite: false }
+    }
+
+    // For bytes from a client, which get the limits that JSON does: at most `MAX_VALUES`
+    // values, since a value is 1 byte and takes 32 in memory, and no NaN or infinity,
+    // which JSON can't write and the rest of the database has never seen.
+    pub fn for_wire(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes, pos: 0, budget: MAX_VALUES, finite: true }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
@@ -144,7 +154,7 @@ impl<'a> Reader<'a> {
 
     fn document_at(&mut self, depth: usize) -> Result<Document, Error> {
         if depth > MAX_DEPTH {
-            return Err(Error::storage("values are nested too deep"));
+            return Err(Error::limit("values are nested too deep"));
         }
         // a name is 4 bytes of length and a value is at least 1
         let count = self.count(5)?;
@@ -157,6 +167,10 @@ impl<'a> Reader<'a> {
     }
 
     fn value_at(&mut self, depth: usize) -> Result<Value, Error> {
+        if self.budget == 0 {
+            return Err(Error::limit(format!("more than {} values", MAX_VALUES)));
+        }
+        self.budget -= 1;
         match self.byte()? {
             NULL => Ok(Value::Null),
             FALSE => Ok(Value::Bool(false)),
@@ -167,7 +181,11 @@ impl<'a> Reader<'a> {
             }
             FLOAT => {
                 let bytes = self.take(8)?;
-                Ok(Value::Float(f64::from_le_bytes(bytes.try_into().unwrap())))
+                let n = f64::from_le_bytes(bytes.try_into().unwrap());
+                if self.finite && !n.is_finite() {
+                    return Err(Error::bad_request("a number can't be NaN or infinity"));
+                }
+                Ok(Value::Float(n))
             }
             STRING => Ok(Value::String(self.string()?)),
             ID => Ok(Value::ObjectId(self.id()?)),
@@ -177,7 +195,7 @@ impl<'a> Reader<'a> {
             }
             ARRAY => {
                 if depth + 1 > MAX_DEPTH {
-                    return Err(Error::storage("values are nested too deep"));
+                    return Err(Error::limit("values are nested too deep"));
                 }
                 let count = self.count(1)?;
                 let mut items = Vec::with_capacity(count);
