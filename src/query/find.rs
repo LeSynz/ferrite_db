@@ -90,7 +90,7 @@ fn compare(
     found[a].0.cmp(found[b].0)
 }
 
-fn sort_key<'a>(doc: &'a Document, path: &str, descending: bool) -> Option<&'a Value> {
+pub fn sort_key<'a>(doc: &'a Document, path: &str, descending: bool) -> Option<&'a Value> {
     let mut parts = path.split('.');
     let mut current = parts.next().and_then(|first| doc.fields.get(first));
     for part in parts {
@@ -126,7 +126,7 @@ fn pick<'a>(values: &[&'a Value], descending: bool) -> Option<&'a Value> {
 }
 
 // the key of an empty array is nothing, which is before everything
-fn key_cmp(x: Option<&Value>, y: Option<&Value>) -> Ordering {
+pub fn key_cmp(x: Option<&Value>, y: Option<&Value>) -> Ordering {
     match (x, y) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,

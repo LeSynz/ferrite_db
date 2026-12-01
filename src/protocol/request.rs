@@ -4,6 +4,7 @@ use crate::document::json::from_json;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
+use crate::query::aggregate::{ self, Pipeline };
 use crate::query::find::{ Direction, FindOptions };
 use crate::query::projection::Projection;
 use crate::users::{ Role, User };
@@ -27,6 +28,10 @@ pub enum Request {
     Count {
         collection: String,
         filter: Document,
+    },
+    Aggregate {
+        collection: String,
+        pipeline: Pipeline,
     },
     Update {
         collection: String,
@@ -232,6 +237,12 @@ impl Request {
                 })
             }
             "count" => Ok(Request::Count { collection, filter: optional_filter(&mut msg)? }),
+            "aggregate" => {
+                Ok(Request::Aggregate {
+                    collection,
+                    pipeline: Pipeline::parse(msg.fields.get("pipeline"))?,
+                })
+            }
             "get" => {
                 Ok(Request::Get {
                     collection,
@@ -284,6 +295,7 @@ impl Request {
             Request::Find { .. } |
                 Request::Get { .. } |
                 Request::Count { .. } |
+                Request::Aggregate { .. } |
                 Request::Users |
                 Request::Distinct { .. } |
                 Request::ListCollections
@@ -294,6 +306,7 @@ impl Request {
         match self {
             Request::Find { .. } | Request::Get { .. } | Request::Count { .. } => Role::Read,
             Request::Distinct { .. } | Request::ListCollections => Role::Read,
+            Request::Aggregate { .. } => Role::Read,
             | Request::Insert { .. }
             | Request::InsertMany { .. }
             | Request::FindOneAndUpdate { .. }
@@ -509,6 +522,25 @@ pub fn read(db: &Database, request: &Request) -> Document {
                 .map(|name| Value::String(name.to_string()))
                 .collect();
             ok("collections", Value::Array(names))
+        }
+        Request::Aggregate { collection, pipeline } => {
+            let reply = aggregate::run(db, collection, pipeline, |docs| {
+                let mut size = 0;
+                let mut out = Vec::new();
+                for doc in docs {
+                    let doc = doc?.into_owned();
+                    size += weigh_document(&doc);
+                    if size > MAX_REPLY {
+                        return Ok(too_big());
+                    }
+                    out.push(Value::Document(doc));
+                }
+                Ok(ok("docs", Value::Array(out)))
+            });
+            match reply {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(e)) | Err(e) => error(&e),
+            }
         }
         Request::Users => {
             let users = db
@@ -1428,11 +1460,82 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_answers_with_docs_like_find() {
+        let mut db = Database::new();
+        for doc in [
+            r#"{"city":"oslo","n":1}"#,
+            r#"{"city":"oslo","n":2}"#,
+            r#"{"city":"rome","n":5}"#,
+        ] {
+            inserted_id(&mut db, doc);
+        }
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$group":{"_id":"$city","total":{"$sum":"$n"}}},{"$sort":{"_id":1}}]}"#
+        );
+        assert!(succeeded(&reply));
+        assert_eq!(
+            to_json(&reply.fields["docs"]),
+            r#"[{"_id":"oslo","total":3},{"_id":"rome","total":5}]"#
+        );
+
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"aggregate","collection":"nothing","pipeline":[{"$count":"n"}]}"#
+        );
+        assert!(succeeded(&reply));
+        assert_eq!(to_json(&reply.fields["docs"]), "[]");
+    }
+
+    #[test]
+    fn aggregate_with_a_bad_pipeline_is_an_error_and_not_a_panic() {
+        let mut db = Database::new();
+        inserted_id(&mut db, r#"{"a":1}"#);
+        for (line, kind) in [
+            (r#"{"cmd":"aggregate","collection":"users"}"#, "bad_request"),
+            (r#"{"cmd":"aggregate","collection":"users","pipeline":{}}"#, "bad_request"),
+            (r#"{"cmd":"aggregate","collection":"users","pipeline":[1]}"#, "bad_request"),
+            (r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$out":"x"}]}"#, "invalid"),
+            (r#"{"cmd":"aggregate","pipeline":[]}"#, "bad_request"),
+            (
+                r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$project":{"x":{"$divide":[1,0]}}}]}"#,
+                "invalid",
+            ),
+        ] {
+            assert_eq!(code(&run(&mut db, line)), kind, "{}", line);
+        }
+    }
+
+    #[test]
+    fn aggregate_replies_are_cut_off_at_the_reply_limit() {
+        let mut db = Database::new();
+        let text = "x".repeat(1 << 20);
+        for _ in 0..8 {
+            inserted_id(&mut db, &format!(r#"{{"t":"{}"}}"#, text));
+        }
+        let copies = r#"{"a":"$t","b":"$t","c":"$t","d":"$t","e":"$t","f":"$t","g":"$t","h":"$t"}"#;
+        let line = |limit: usize| {
+            format!(
+                r#"{{"cmd":"aggregate","collection":"users","pipeline":[{{"$addFields":{}}},{{"$limit":{}}}]}}"#,
+                copies,
+                limit
+            )
+        };
+        assert!(succeeded(&run(&mut db, &line(2))));
+        let reply = run(&mut db, &line(8));
+        assert_eq!(code(&reply), "limit");
+        assert!(
+            matches!(reply.fields.get("error"), Some(Value::String(m)) if m.contains("reply would be too large"))
+        );
+    }
+
+    #[test]
     fn what_a_command_needs_is_a_role_that_includes_what_it_does() {
         let needs = |line: &str| Request::parse(line).ok().unwrap().needs();
         for line in [
             r#"{"cmd":"find","collection":"c"}"#,
             r#"{"cmd":"count","collection":"c"}"#,
+            r#"{"cmd":"aggregate","collection":"c","pipeline":[]}"#,
             r#"{"cmd":"get","collection":"c","id":{"$oid":"000000000000000000000000"}}"#,
         ] {
             assert_eq!(needs(line), Role::Read, "{}", line);

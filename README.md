@@ -21,6 +21,7 @@ It runs as a TCP server. Each request and each response is one line of JSON, or 
 - Insert, get by id, find (with `sort`, `skip` and `limit`), `projection` on both (fields to leave in or out, paths, `$slice`), update and delete
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$exists`, `$not`, `$mod`, `$type`, `$regex` (with `$options` of `i`, `m`, `s`, `x`, also as an item of `$in` and `$nin`), `$and`, `$or`, and for arrays `$all`, `$size`, `$elemMatch`
 - Update operators: `$set`, `$inc`, `$mul`, `$min`, `$max`, `$unset`, `$rename`, `$push` (with `$each`, `$position`, `$sort` and `$slice`), `$addToSet`, `$pop`, `$pull`, `$pullAll`, `$bit` and `$currentDate`. `$setOnInsert`, and `"upsert": true` on an update, which inserts a document built from the equalities of the filter when nothing matches. Paths can use the positional `$`, `$[]` and `$[name]` with `arrayFilters` (which can have `$and` and `$or`), as in MongoDB
+- `aggregate` pipelines: `$match`, `$project`, `$addFields`, `$set`, `$unset`, `$sort`, `$skip`, `$limit`, `$count`, `$group`, `$unwind`, `$lookup`, `$replaceRoot`, `$replaceWith` and `$sortByCount`, with the usual expression operators
 - Users with roles, logging in with SCRAM-SHA-256, and a token for an admin
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
 - An append-only log, in a compact binary format with a checksum on every record, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
@@ -38,6 +39,7 @@ Then type one request per line:
 {"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25,"address":{"city":"Leeds"}}}
 {"cmd":"find","collection":"users","filter":{"age":{"$gt":18}},"sort":{"age":-1},"skip":0,"limit":10}
 {"cmd":"count","collection":"users","filter":{"address.city":"Leeds"}}
+{"cmd":"aggregate","collection":"users","pipeline":[{"$match":{"age":{"$gte":18}}},{"$group":{"_id":"$address.city","people":{"$sum":1},"oldest":{"$max":"$age"}}},{"$sort":{"people":-1}}]}
 {"cmd":"get","collection":"users","id":{"$oid":"<id from the insert>"}}
 {"cmd":"update","collection":"users","filter":{"name":"Dylan"},"update":{"$inc":{"age":1}},"limit":1}
 {"cmd":"delete","collection":"users","id":{"$oid":"<id from the insert>"}}
@@ -52,6 +54,7 @@ Then type one request per line:
 - **`sort` with a `limit`** on an indexed field is read straight off the index.
 - **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
 - **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. An array sorts by its smallest element going up and its largest going down, and an empty one comes before null going up. Equal values go by id, so `skip` and `limit` pages never overlap.
+- **`aggregate`** takes a `pipeline` list and replies with `docs`, cut off at the same reply size as `find`. A leading `$match` (and a `$sort`, `$skip` and `$limit` right after it) is run as a `find`, so indexes are used. `$group` takes `_id` as `null`, a path, an expression or a document of expressions, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. `$lookup` takes `from`, `localField`, `foreignField` and `as`, and is quick with an index on `foreignField`. `$sort` with more than one field is a list, as in `find`. A stage that has to hold documents (`$sort`, `$group`, and what comes before a `$lookup`) holds at most 100 MiB. Whole numbers stay whole in `$add`, `$subtract`, `$multiply` and `$sum`, and become floats if they would overflow.
 - **Field names** can't be empty, contain a `.`, or start with `$`.
 - **`delete`** takes an `id` or a `filter`, not both. An empty filter `{}` deletes everything in the collection.
 - **`insert`** takes `docs`, a list, instead of `doc`: one request, one log write, all or nothing, and the reply has `ids`.
@@ -104,7 +107,7 @@ A wrong token gets an error and the connection is closed. A client that doesn't 
 
 ## Users
 
-Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count, distinct, listCollections), `readWrite` (also insert, update, delete, createIndex, findOneAndUpdate, findOneAndDelete, replace, drop) and `admin` (also dropDatabase, compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
+Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count, aggregate, distinct, listCollections), `readWrite` (also insert, update, delete, createIndex, findOneAndUpdate, findOneAndDelete, replace, drop) and `admin` (also dropDatabase, compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
 
 An admin, the token for the first one, manages them:
 

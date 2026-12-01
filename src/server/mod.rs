@@ -1980,6 +1980,32 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_user_can_aggregate() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("reader", "reader password", Role::Read),
+            ]
+        );
+        let sums =
+            r#"{"cmd":"aggregate","collection":"u","pipeline":[{"$group":{"_id":null,"total":{"$sum":"$a"}}}]}"#;
+
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+        assert!(boss.ask(INSERT).contains(r#""ok":true"#));
+
+        let mut reader = Client::connect(addr);
+        assert!(login_as(&mut reader, "reader", "reader password"));
+        let reply = reader.ask(sums);
+        assert!(reply.contains(r#""docs":[{"_id":null,"total":1}]"#), "{}", reply);
+        assert!(reader.ask(INSERT).contains("unauthorized"));
+
+        let mut stranger = Client::connect(addr);
+        assert!(stranger.ask(sums).contains("authentication required"));
+    }
+
+    #[test]
     fn nothing_is_answered_before_a_login_when_there_are_users() {
         let addr = start_with_users(None, &[("boss", "boss password", Role::Admin)]);
 

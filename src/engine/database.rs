@@ -759,6 +759,14 @@ impl Database {
         }
     }
 
+    // `f` runs with the collection's read lock held, and gets None if there is no such collection
+    pub fn collection_with<R>(&self, name: &str, f: impl FnOnce(Option<&Collection>) -> R) -> R {
+        match self.collections.get(name) {
+            Some(c) => f(Some(&reading(c))),
+            None => f(None),
+        }
+    }
+
     #[cfg(test)]
     pub fn get(&self, collection: &str, id: &ObjectId) -> Option<Document> {
         self.get_with(collection, id, |doc| doc.cloned())
