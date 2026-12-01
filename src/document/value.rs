@@ -92,6 +92,20 @@ impl Value {
         }
     }
 
+    // What a sort on a field looks at, as MongoDB does it: an array stands for its smallest
+    // element going up and its largest going down, and an empty one for nothing, which
+    // comes before null. Anything else is itself. A nested array is an element like any other.
+    pub fn sort_key(&self, descending: bool) -> Option<&Value> {
+        let Value::Array(items) = self else {
+            return Some(self);
+        };
+        if descending {
+            items.iter().max_by(|a, b| a.sort_cmp(b))
+        } else {
+            items.iter().min_by(|a, b| a.sort_cmp(b))
+        }
+    }
+
     fn sort_rank(&self) -> u8 {
         match self {
             Value::Null => 0,

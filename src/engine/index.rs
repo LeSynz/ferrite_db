@@ -353,6 +353,13 @@ impl Index {
             self.dates.is_empty()
     }
 
+    // A sort puts an array where its smallest or largest element goes, among the other
+    // types, and the groups of `in_order` have each array in one place. So with an array in
+    // the index the caller has to sort the documents itself.
+    pub fn can_walk_in_order(&self) -> bool {
+        self.arrays.is_empty()
+    }
+
     // Hands the ids of every document to `visit` in the order a sort on this
     // field gives, the same as `arrange` does, and stops when it says false.
     // `docs` is only read for values that are not alike inside one slot.

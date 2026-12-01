@@ -59,17 +59,28 @@ pub fn arrange<'a>(mut found: Vec<Found<'a>>, options: &FindOptions) -> Vec<&'a 
 fn compare(a: &Found, b: &Found, sort: &[(String, Direction)]) -> Ordering {
     for (field, direction) in sort {
         // a missing field sorts as null
-        let x = a.1.get_path(field).unwrap_or(&NULL);
-        let y = b.1.get_path(field).unwrap_or(&NULL);
+        let descending = *direction == Direction::Descending;
+        let x = a.1.get_path(field).unwrap_or(&NULL).sort_key(descending);
+        let y = b.1.get_path(field).unwrap_or(&NULL).sort_key(descending);
         let order = match direction {
-            Direction::Ascending => x.sort_cmp(y),
-            Direction::Descending => y.sort_cmp(x),
+            Direction::Ascending => key_cmp(x, y),
+            Direction::Descending => key_cmp(y, x),
         };
         if order != Ordering::Equal {
             return order;
         }
     }
     a.0.cmp(b.0)
+}
+
+// the key of an empty array is nothing, which is before everything
+fn key_cmp(x: Option<&Value>, y: Option<&Value>) -> Ordering {
+    match (x, y) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) => x.sort_cmp(y),
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +258,70 @@ mod tests {
             "a",
             "x",
         ]);
+    }
+
+    fn tagged(tags: Option<Value>, name: &str) -> (ObjectId, Document) {
+        let mut pairs = vec![("name", Value::String(name.to_string()))];
+        if let Some(tags) = tags {
+            pairs.push(("tags", tags));
+        }
+        (ObjectId::new(), Document::from_pairs(pairs))
+    }
+
+    fn ints(items: &[i64]) -> Value {
+        Value::Array(
+            items
+                .iter()
+                .map(|n| Value::Int(*n))
+                .collect()
+        )
+    }
+
+    #[test]
+    fn an_array_sorts_by_its_smallest_element_going_up_and_its_largest_going_down() {
+        let p = vec![
+            tagged(Some(ints(&[5, 1])), "a"),
+            tagged(Some(ints(&[3])), "b"),
+            tagged(Some(Value::Int(2)), "c"),
+            tagged(Some(ints(&[])), "d"),
+            tagged(None, "e"),
+            tagged(Some(Value::Array(vec![Value::String(String::from("x")), Value::Int(0)])), "f")
+        ];
+        // keys going up: d nothing, e null, f 0, a 1, c 2, b 3
+        let up = run(&p, vec![("tags", Direction::Ascending)], 0, None);
+        assert_eq!(up, ["d", "e", "f", "a", "c", "b"]);
+        // keys going down: f "x", a 5, b 3, c 2, e null, d nothing
+        let down = run(&p, vec![("tags", Direction::Descending)], 0, None);
+        assert_eq!(down, ["f", "a", "b", "c", "e", "d"]);
+    }
+
+    #[test]
+    fn arrays_with_the_same_key_go_by_id_and_a_second_field_breaks_the_tie() {
+        let mut p = vec![
+            tagged(Some(ints(&[1, 9])), "x"),
+            tagged(Some(ints(&[1, 2])), "y"),
+            tagged(Some(ints(&[1])), "z")
+        ];
+        // all three are 1 going up, so ids decide, which is the order they were made in
+        p.sort_by_key(|(id, _)| *id);
+        let by_id: Vec<String> = p
+            .iter()
+            .map(|(_, d)| d.text_field("name").unwrap())
+            .collect();
+        assert_eq!(run(&p, vec![("tags", Direction::Ascending)], 0, None), by_id);
+        // going down the keys are 9, 2, 1
+        assert_eq!(run(&p, vec![("tags", Direction::Descending)], 0, None), ["x", "y", "z"]);
+    }
+
+    #[test]
+    fn a_nested_array_is_one_element() {
+        let inner = |n: i64| Value::Array(vec![Value::Int(n)]);
+        let p = vec![
+            tagged(Some(Value::Array(vec![inner(5), Value::Int(9)])), "a"),
+            tagged(Some(Value::Array(vec![Value::Int(7)])), "b")
+        ];
+        // a's elements are 9 and [5], and a number is before an array, so its smallest is 9
+        assert_eq!(run(&p, vec![("tags", Direction::Ascending)], 0, None), ["b", "a"]);
+        assert_eq!(run(&p, vec![("tags", Direction::Descending)], 0, None), ["a", "b"]);
     }
 }

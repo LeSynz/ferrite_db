@@ -51,7 +51,7 @@ Then type one request per line:
 - **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through, and `"scores.2"` sets that position of an array, or adds to its end if it is the next one. Two targets can't overlap (`a` and `a.b`, or `a` under both `$set` and `$inc`), since the result would depend on which went first. An update is checked even if nothing matches it.
 - **`sort` with a `limit`** on an indexed field is read straight off the index.
 - **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
-- **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. Equal values go by id, so `skip` and `limit` pages never overlap.
+- **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. An array sorts by its smallest element going up and its largest going down, and an empty one comes before null going up. Equal values go by id, so `skip` and `limit` pages never overlap.
 - **Field names** can't be empty, contain a `.`, or start with `$`.
 - **`delete`** takes an `id` or a `filter`, not both. An empty filter `{}` deletes everything in the collection.
 

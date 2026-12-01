@@ -113,7 +113,7 @@ impl Collection {
         let Some(index) = self.indexes.get(field) else {
             return Ok(None);
         };
-        if self.candidates(filter).is_some() {
+        if !index.can_walk_in_order() || self.candidates(filter).is_some() {
             return Ok(None);
         }
 
@@ -984,12 +984,22 @@ mod tests {
             .collect()
     }
 
-    // the same documents with the same ids, one with an index and one without
+    // the same documents with the same ids, one with an index and one without, of every
+    // kind but arrays, which the index can't hand out in order
     fn pair() -> (Collection, Collection) {
+        pair_of(
+            values_of_every_kind()
+                .into_iter()
+                .filter(|v| !matches!(v, Value::Array(_)))
+                .collect()
+        )
+    }
+
+    fn pair_of(values: Vec<Value>) -> (Collection, Collection) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         indexed.create_index("v");
 
-        let mut docs: Vec<Document> = values_of_every_kind()
+        let mut docs: Vec<Document> = values
             .into_iter()
             .enumerate()
             .map(|(i, v)| Document::from_pairs(vec![("v", v), ("g", Value::Int((i as i64) % 3))]))
@@ -1061,6 +1071,19 @@ mod tests {
         };
         assert!(indexed.find_in_index_order(&Document::new(), &options).unwrap().is_some());
         assert!(plain.find_in_index_order(&Document::new(), &options).unwrap().is_none());
+    }
+
+    #[test]
+    fn with_arrays_in_the_field_a_sort_is_done_without_the_index_and_is_the_same() {
+        let (plain, indexed) = pair_of(values_of_every_kind());
+        same_answers(&plain, &indexed);
+
+        let options = FindOptions {
+            sort: vec![(String::from("v"), Direction::Ascending)],
+            limit: Some(5),
+            ..FindOptions::default()
+        };
+        assert!(indexed.find_in_index_order(&Document::new(), &options).unwrap().is_none());
     }
 
     #[test]
@@ -1397,18 +1420,13 @@ mod tests {
             limit: Some(10),
             ..FindOptions::default()
         };
-        assert!(c.find_in_index_order(&Document::new(), &options).unwrap().is_some());
+        // arrays are in it, so the documents are sorted without the index
+        assert!(c.find_in_index_order(&Document::new(), &options).unwrap().is_none());
         let found = c.find(&Document::new(), &options).unwrap();
         assert_eq!(found.len(), 4);
-        // missing, then the string, then the two arrays
+        // missing, then the three that are "a" going up, whichever way they are held
         assert!(found[0].fields.get("tags").is_none());
-        assert!(matches!(found[1].fields.get("tags"), Some(Value::String(_))));
-        assert!(
-            matches!(found[2].fields.get("tags"), Some(Value::Array(items)) if items.len() == 1)
-        );
-        assert!(
-            matches!(found[3].fields.get("tags"), Some(Value::Array(items)) if items.len() == 2)
-        );
+        assert!(found[1..].iter().all(|d| d.fields.get("tags").is_some()));
     }
 
     #[test]
