@@ -44,6 +44,14 @@ pub enum Entry {
     DropUser {
         name: String,
     },
+    Replace {
+        collection: String,
+        doc: Document,
+    },
+    Drop {
+        collection: String,
+    },
+    DropDatabase,
 }
 
 const INSERT: u8 = 1;
@@ -53,6 +61,9 @@ const DELETE_MANY: u8 = 4;
 const CREATE_INDEX: u8 = 5;
 const PUT_USER: u8 = 6;
 const DROP_USER: u8 = 7;
+const REPLACE: u8 = 8;
+const DROP: u8 = 9;
+const DROP_DATABASE: u8 = 10;
 
 impl Entry {
     #[cfg(test)]
@@ -107,6 +118,19 @@ impl Entry {
                 out.push(DROP_USER);
                 put_string(out, name);
             }
+            Entry::Replace { collection, doc } => {
+                out.push(REPLACE);
+                put_string(out, collection);
+                put_document(out, doc);
+            }
+            Entry::Drop { collection } => {
+                out.push(DROP);
+                put_string(out, collection);
+            }
+            Entry::DropDatabase => {
+                out.push(DROP_DATABASE);
+                put_string(out, "");
+            }
         }
     }
 
@@ -135,6 +159,9 @@ impl Entry {
             // the first name in an entry is a user's here, not a collection's
             PUT_USER => Entry::PutUser { name: collection, user: read_user(&mut reader)? },
             DROP_USER => Entry::DropUser { name: collection },
+            REPLACE => Entry::Replace { collection, doc: reader.document()? },
+            DROP => Entry::Drop { collection },
+            DROP_DATABASE => Entry::DropDatabase,
             op => {
                 return Err(Error::storage(format!("unknown op {}", op)));
             }
@@ -579,13 +606,27 @@ impl Log {
         self.healthy()?;
 
         let record = record(entry)?;
-        if let Err(e) = self.write_record(&record) {
+        self.append_record(&record, 1)
+    }
+
+    pub fn append_all(&mut self, entries: &[Entry]) -> Result<(), Error> {
+        self.healthy()?;
+
+        let mut records = Vec::new();
+        for entry in entries {
+            record_into(&mut records, entry)?;
+        }
+        self.append_record(&records, entries.len())
+    }
+
+    fn append_record(&mut self, record: &[u8], entries: usize) -> Result<(), Error> {
+        if let Err(e) = self.write_record(record) {
             // part of it may be in the file, and the next entry would be glued on to it
             let _ = self.file.set_len(self.bytes);
             return Err(self.break_log(format!("cannot write log: {}", e)));
         }
         self.bytes += record.len() as u64;
-        self.entries += 1;
+        self.entries += entries;
 
         match self.policy {
             SyncPolicy::Every(_) if self.syncer.is_some() => {
@@ -594,7 +635,7 @@ impl Log {
             }
             SyncPolicy::Group if self.shared.is_some() => {
                 if let Some(shared) = &self.shared {
-                    locked(&shared.state).appended += 1;
+                    locked(&shared.state).appended += entries as u64;
                     shared.work.notify_one();
                 }
                 Ok(())
@@ -979,7 +1020,10 @@ mod tests {
             Entry::DeleteMany { collection: String::from("c"), ids: vec![] },
             Entry::CreateIndex { collection: String::from("c"), field: String::from("a.b") },
             Entry::PutUser { name: String::from("alice"), user: a_user(Role::ReadWrite) },
-            Entry::DropUser { name: String::from("alice") }
+            Entry::DropUser { name: String::from("alice") },
+            Entry::Replace { collection: String::from("c"), doc: doc(3) },
+            Entry::Drop { collection: String::from("c") },
+            Entry::DropDatabase
         ];
         let mut file = MAGIC.to_vec();
         for entry in &entries {
@@ -1003,6 +1047,50 @@ mod tests {
             matches!(&back[6], Entry::PutUser { name, user } if name == "alice" && *user == a_user(Role::ReadWrite))
         );
         assert!(matches!(&back[7], Entry::DropUser { name } if name == "alice"));
+        assert!(
+            matches!(&back[8], Entry::Replace { collection, doc } if collection == "c" && doc.fields.len() == 1)
+        );
+        assert!(matches!(&back[9], Entry::Drop { collection } if collection == "c"));
+        assert!(matches!(&back[10], Entry::DropDatabase));
+    }
+
+    #[test]
+    fn the_tags_of_old_entries_did_not_change_when_new_ones_came() {
+        let id = ObjectId::new();
+        let doc = Document::new();
+        let c = || String::from("c");
+        let tags = [
+            (Entry::Insert { collection: c(), doc: doc.clone() }, 1),
+            (Entry::Update { collection: c(), filter: doc.clone(), update: doc.clone() }, 2),
+            (Entry::Delete { collection: c(), id }, 3),
+            (Entry::DeleteMany { collection: c(), ids: vec![id] }, 4),
+            (Entry::CreateIndex { collection: c(), field: c() }, 5),
+            (Entry::PutUser { name: c(), user: a_user(Role::Read) }, 6),
+            (Entry::DropUser { name: c() }, 7),
+            (Entry::Replace { collection: c(), doc }, 8),
+            (Entry::Drop { collection: c() }, 9),
+            (Entry::DropDatabase, 10),
+        ];
+        for (entry, tag) in tags {
+            assert_eq!(entry.encode()[0], tag);
+        }
+    }
+
+    #[test]
+    fn many_entries_in_one_append_read_back_like_single_ones() {
+        let path = temp("append_all");
+        let (mut log, _) = open(&path).unwrap();
+        log.append(&insert(1, "a")).unwrap();
+        log.append_all(&[insert(2, "b"), insert(3, "c")]).unwrap();
+        log.append_all(&[]).unwrap();
+        log.append(&insert(4, "d")).unwrap();
+        assert_eq!(log.len(), 4);
+        drop(log);
+
+        let (log, entries) = open(&path).unwrap();
+        assert_eq!(numbers(&entries), vec![1, 2, 3, 4]);
+        assert_eq!(log.len(), 4);
+        fs::remove_file(&path).unwrap();
     }
 
     fn a_user(role: Role) -> User {

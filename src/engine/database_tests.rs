@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::server::{ exclusive, shared };
 use crate::document::value::Value;
+use crate::query::find::Direction;
 
 fn person(age: i64) -> Document {
     Document::from_pairs(vec![("age", Value::Int(age))])
@@ -1526,5 +1527,370 @@ fn the_count_that_decides_on_compaction_follows_the_changes() {
     let db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(db.live.load(Ordering::Relaxed), 6 + 1);
     assert_eq!(db.logged.load(Ordering::Relaxed), db.log_len());
+    fs::remove_file(&path).unwrap();
+}
+
+fn first_by(field: &str, direction: Direction) -> FindOptions {
+    FindOptions { sort: vec![(field.to_string(), direction)], skip: 0, limit: Some(1) }
+}
+
+fn first_one() -> FindOptions {
+    FindOptions { limit: Some(1), ..FindOptions::default() }
+}
+
+fn ids_of(db: &Database, filter: &str) -> Vec<ObjectId> {
+    let found = db.find("c", &json(filter), &FindOptions::default()).unwrap();
+    found
+        .iter()
+        .map(|doc| doc.id_field("_id").unwrap())
+        .collect()
+}
+
+#[test]
+fn a_replacement_keeps_the_id_follows_the_indexes_and_is_the_same_after_a_restart_and_a_compaction() {
+    let path = temp_log("replace");
+    let id = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("c", "name").unwrap();
+        db.create_index("c", "tags").unwrap();
+        db.insert("c", json(r#"{"name":"a","n":1,"tags":["x","y"]}"#)).unwrap();
+        db.insert("c", json(r#"{"name":"b","n":2}"#)).unwrap();
+        let id = ids_of(&db, r#"{"name":"a"}"#)[0];
+
+        let new = json(r#"{"name":"z","tags":["y","w"]}"#);
+        let filter = json(r#"{"name":"a"}"#);
+        let done = db.replace_in("c", &filter, new, &first_one(), false).unwrap();
+        assert_eq!(done, (1, None));
+        assert_eq!(db.count("c", &json(r#"{"name":"a"}"#)).unwrap(), 0);
+        assert_eq!(ids_of(&db, r#"{"name":"z"}"#), vec![id]);
+        assert_eq!(ids_of(&db, r#"{"tags":"w"}"#), vec![id]);
+        assert_eq!(db.count("c", &json(r#"{"tags":"x"}"#)).unwrap(), 0);
+        assert_eq!(db.count("c", &json(r#"{"n":1}"#)).unwrap(), 0);
+        id
+    };
+
+    for compact in [false, true] {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        if compact {
+            db.compact().unwrap();
+            drop(db);
+            db = Database::open(&path, SyncPolicy::Always).unwrap();
+        }
+        let expected = vec![r#"{"n":2,"name":"b"}"#, r#"{"name":"z","tags":["y","w"]}"#];
+        assert_eq!(ages_json(&db), expected);
+        assert_eq!(ids_of(&db, r#"{"name":"z"}"#), vec![id]);
+        assert_eq!(ids_of(&db, r#"{"tags":"w"}"#), vec![id]);
+        assert!(db.collections["c"].read().unwrap().has_index("tags"));
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_replacement_with_another_id_or_a_bad_name_changes_nothing() {
+    let mut db = Database::new();
+    db.create_index("c", "name").unwrap();
+    db.insert("c", json(r#"{"name":"a"}"#)).unwrap();
+    let before = ages_json(&db);
+    let all = json("{}");
+
+    let other = Value::ObjectId(ObjectId::new());
+    let with_id = Document::from_pairs(vec![("_id", other), ("name", Value::String("q".into()))]);
+    let err = db.replace_in("c", &all, with_id, &first_one(), false).unwrap_err();
+    assert_eq!(err.code(), "invalid");
+    for bad in [r#"{"$set":{"a":1}}"#, r#"{"a.b":1}"#, r#"{"x":{"$y":1}}"#] {
+        let err = db.replace_in("c", &all, json(bad), &first_one(), false).unwrap_err();
+        assert_eq!(err.code(), "invalid", "{}", bad);
+    }
+    let wrong_type = Document::from_pairs(vec![("_id", Value::Int(1))]);
+    assert!(db.replace_in("c", &all, wrong_type, &first_one(), false).is_err());
+    assert_eq!(ages_json(&db), before);
+    assert_eq!(db.count("c", &json(r#"{"name":"a"}"#)).unwrap(), 1);
+
+    let same = ids_of(&db, r#"{"name":"a"}"#)[0];
+    let own = Document::from_pairs(vec![("_id", Value::ObjectId(same)), ("k", Value::Int(1))]);
+    assert_eq!(db.replace_in("c", &all, own, &first_one(), false).unwrap(), (1, None));
+    assert_eq!(ages_json(&db), vec![r#"{"k":1}"#]);
+}
+
+#[test]
+fn a_replacement_takes_the_first_after_the_sort_and_an_upsert_makes_one_when_nothing_matches() {
+    let path = temp_log("replace_upsert");
+    let made = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        for n in [3, 1, 2] {
+            db.insert("c", json(&format!(r#"{{"n":{},"old":true}}"#, n))).unwrap();
+        }
+        let all = json("{}");
+        let last = first_by("n", Direction::Descending);
+        db.replace_in("c", &all, json(r#"{"n":10}"#), &last, false).unwrap();
+        let first = first_by("n", Direction::Ascending);
+        db.replace_in("c", &all, json(r#"{"n":0}"#), &first, false).unwrap();
+        let expected = vec![r#"{"n":0}"#, r#"{"n":10}"#, r#"{"n":2,"old":true}"#];
+        assert_eq!(ages_json(&db), expected);
+
+        let none = json(r#"{"n":99}"#);
+        let new = || json(r#"{"m":1}"#);
+        assert_eq!(db.replace_in("c", &none, new(), &first_one(), false).unwrap(), (0, None));
+        let (count, made) = db.replace_in("c", &none, new(), &first_one(), true).unwrap();
+        assert_eq!(count, 1);
+
+        let wanted = ObjectId::new();
+        let by_id = Document::from_pairs(vec![("_id", Value::ObjectId(wanted))]);
+        let (_, named) = db
+            .replace_in("c", &by_id, json(r#"{"m":2}"#), &first_one(), true)
+            .unwrap();
+        assert_eq!(named, Some(wanted));
+        made.unwrap()
+    };
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(ids_of(&db, r#"{"m":1}"#), vec![made]);
+    assert_eq!(db.count("c", &json("{}")).unwrap(), 5);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn find_one_and_update_gives_the_document_before_or_after_and_replays_the_same() {
+    let path = temp_log("one_and_update");
+    let expected = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("c", "n").unwrap();
+        for n in 1..=3 {
+            db.insert("c", json(&format!(r#"{{"n":{},"all":true}}"#, n))).unwrap();
+        }
+        let all = json(r#"{"all":true}"#);
+        let bump = json(r#"{"$inc":{"n":10}}"#);
+
+        let top = first_by("n", Direction::Descending);
+        let before = db.find_one_and_update_in("c", &all, &bump, &top, false, false).unwrap();
+        assert!(before.unwrap().get_path("n") == Some(&Value::Int(3)));
+        let bottom = first_by("n", Direction::Ascending);
+        let after = db.find_one_and_update_in("c", &all, &bump, &bottom, false, true).unwrap();
+        assert!(after.unwrap().get_path("n") == Some(&Value::Int(11)));
+
+        let none = json(r#"{"n":-5}"#);
+        let found = db.find_one_and_update_in("c", &none, &bump, &first_one(), false, true);
+        assert!(found.unwrap().is_none());
+        let bad = json(r#"{"$nope":{"n":1}}"#);
+        assert!(db.find_one_and_update_in("c", &none, &bad, &first_one(), false, true).is_err());
+
+        let made = json(r#"{"$set":{"made":true}}"#);
+        let found = db.find_one_and_update_in("c", &none, &made, &first_one(), true, false);
+        assert!(found.unwrap().is_none());
+        let filter = json(r#"{"k":1}"#);
+        let made = json(r#"{"$set":{"made":2}}"#);
+        let found = db.find_one_and_update_in("c", &filter, &made, &first_one(), true, true);
+        let found = found.unwrap().unwrap();
+        assert!(found.get_path("k") == Some(&Value::Int(1)));
+        assert!(found.get_path("made") == Some(&Value::Int(2)));
+
+        db.insert("c", json(r#"{"xs":[1,2,3],"p":1}"#)).unwrap();
+        let on_array = json(r#"{"$set":{"xs.$":9}}"#);
+        let filter = json(r#"{"xs":2}"#);
+        db.find_one_and_update_in("c", &filter, &on_array, &first_one(), false, false).unwrap();
+        ages_json(&db)
+    };
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(ages_json(&db), expected);
+    assert!(expected.contains(&r#"{"all":true,"n":13}"#.to_string()));
+    assert!(expected.contains(&r#"{"p":1,"xs":[1,9,3]}"#.to_string()));
+    assert!(expected.contains(&r#"{"k":1,"made":2}"#.to_string()));
+    assert!(expected.iter().any(|doc| doc.contains(r#""made":true"#)));
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn find_one_and_delete_removes_the_first_after_the_sort_and_replays_the_same() {
+    let path = temp_log("one_and_delete");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("c", "n").unwrap();
+        for n in 1..=3 {
+            db.insert("c", json(&format!(r#"{{"n":{}}}"#, n))).unwrap();
+        }
+        let all = json("{}");
+        let top = first_by("n", Direction::Descending);
+        let gone = db.find_one_and_delete_in("c", &all, &top).unwrap();
+        assert!(gone.unwrap().get_path("n") == Some(&Value::Int(3)));
+        let none = json(r#"{"n":50}"#);
+        assert!(db.find_one_and_delete_in("c", &none, &first_one()).unwrap().is_none());
+        assert!(db.find_one_and_delete_in("c", &json(r#"{"$bad":1}"#), &first_one()).is_err());
+        assert!(db.find_one_and_delete_in("nothing", &none, &first_one()).unwrap().is_none());
+        assert_eq!(db.live.load(Ordering::Relaxed), 2 + 1);
+        assert_eq!(db.count("c", &json(r#"{"n":3}"#)).unwrap(), 0);
+    }
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(ages_json(&db), vec![r#"{"n":1}"#, r#"{"n":2}"#]);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_dropped_collection_is_gone_with_its_indexes_after_a_restart_and_a_compaction() {
+    let path = temp_log("drop");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("a", "n").unwrap();
+        db.insert("a", json(r#"{"n":1}"#)).unwrap();
+        db.insert("b", json(r#"{"n":2}"#)).unwrap();
+        db.create_user("u", user(Role::Admin)).unwrap();
+        assert_eq!(db.collection_names(), vec!["a", "b"]);
+
+        assert!(db.drop_collection("a").unwrap());
+        assert!(!db.drop_collection("a").unwrap());
+        assert!(!db.drop_collection("never").unwrap());
+        assert_eq!(db.collection_names(), vec!["b"]);
+        assert_eq!(db.live.load(Ordering::Relaxed), 1);
+
+        db.insert("a", json(r#"{"n":3}"#)).unwrap();
+        assert_eq!(db.count("a", &json("{}")).unwrap(), 1);
+        assert!(!db.collections["a"].read().unwrap().has_index("n"));
+        assert!(db.drop_collection("a").unwrap());
+    }
+
+    for compact in [false, true] {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        if compact {
+            db.compact().unwrap();
+            drop(db);
+            db = Database::open(&path, SyncPolicy::Always).unwrap();
+        }
+        assert_eq!(db.collection_names(), vec!["b"]);
+        assert_eq!(db.count("a", &json("{}")).unwrap(), 0);
+        assert!(db.has_users());
+        assert_eq!(db.live.load(Ordering::Relaxed), 1);
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn dropping_the_database_keeps_the_users_and_a_later_insert_starts_again() {
+    let path = temp_log("drop_database");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("a", "n").unwrap();
+        db.insert("a", json(r#"{"n":1}"#)).unwrap();
+        db.insert("b", json(r#"{"n":2}"#)).unwrap();
+        db.create_user("u", user(Role::Admin)).unwrap();
+        assert_eq!(db.drop_database().unwrap(), 2);
+        assert_eq!(db.drop_database().unwrap(), 0);
+        assert!(db.collection_names().is_empty());
+        assert_eq!(db.live.load(Ordering::Relaxed), 0);
+        db.insert("c", json(r#"{"n":3}"#)).unwrap();
+    }
+
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.collection_names(), vec!["c"]);
+    assert!(db.has_users());
+    db.compact().unwrap();
+    drop(db);
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.collection_names(), vec!["c"]);
+    assert!(db.has_users());
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_empty_collection_is_not_listed() {
+    let mut db = Database::new();
+    let id = db.insert("a", Document::new()).unwrap();
+    db.ensure_collection("b");
+    assert_eq!(db.collection_names(), vec!["a"]);
+    db.delete("a", &id).unwrap();
+    assert!(db.collection_names().is_empty());
+    assert!(!db.drop_collection("a").unwrap());
+    assert!(!db.has_collection("a"));
+}
+
+#[test]
+fn many_inserts_are_all_or_nothing_and_one_log_append() {
+    let path = temp_log("insert_many");
+    let ids = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("c", "n").unwrap();
+        let taken = db.insert("c", json(r#"{"n":0}"#)).unwrap();
+        let logged = db.log_len();
+
+        let mut clash = vec![json(r#"{"n":1}"#), json(r#"{"n":2}"#)];
+        clash.push(Document::from_pairs(vec![("_id", Value::ObjectId(taken))]));
+        assert_eq!(db.insert_many_in("c", clash).unwrap_err().code(), "duplicate");
+        assert_eq!(db.count("c", &json("{}")).unwrap(), 1);
+        assert_eq!(db.count("c", &json(r#"{"n":1}"#)).unwrap(), 0);
+        assert_eq!(db.log_len(), logged);
+
+        assert!(db.insert_many_in("c", vec![json(r#"{"a":1}"#), json(r#"{"$a":1}"#)]).is_err());
+        assert_eq!(db.count("c", &json("{}")).unwrap(), 1);
+
+        let ids = db.insert_many_in("c", vec![json(r#"{"n":1}"#), json(r#"{"n":2}"#)]).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(db.log_len(), logged + 2);
+        assert_eq!(db.live.load(Ordering::Relaxed), 3 + 1);
+        ids
+    };
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.count("c", &json("{}")).unwrap(), 3);
+    assert_eq!(ids_of(&db, r#"{"n":2}"#), vec![ids[1]]);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn distinct_gives_each_value_once_in_order_and_takes_array_elements() {
+    let mut db = Database::new();
+    for text in [
+        r#"{"c":"b","t":["x","y"],"k":{"a":1}}"#,
+        r#"{"c":"a","t":["y","z"],"k":{"a":1}}"#,
+        r#"{"c":"b","t":[],"k":{"a":2}}"#,
+        r#"{"c":3,"k":null}"#,
+        r#"{"other":1}"#,
+    ] {
+        db.insert("c", json(text)).unwrap();
+    }
+    let show = |field: &str, filter: &str| {
+        let values = db.distinct("c", field, &json(filter)).unwrap();
+        crate::document::json::to_json(&Value::Array(values))
+    };
+    assert_eq!(show("c", "{}"), r#"[3,"a","b"]"#);
+    assert_eq!(show("t", "{}"), r#"["x","y","z"]"#);
+    assert_eq!(show("k.a", "{}"), "[1,2]");
+    assert_eq!(show("k", r#"{"k.a":{"$gt":1}}"#), r#"[{"a":2}]"#);
+    assert_eq!(show("c", r#"{"c":"b"}"#), r#"["b"]"#);
+    assert_eq!(show("missing", "{}"), "[]");
+    db.insert("c", json(r#"{"c":3.0}"#)).unwrap();
+    assert_eq!(db.distinct("c", "c", &json("{}")).unwrap().len(), 3);
+    assert!(db.distinct("c", "c", &json(r#"{"$bad":1}"#)).is_err());
+    assert!(db.distinct("nothing", "c", &json(r#"{"$bad":1}"#)).is_err());
+    assert!(db.distinct("nothing", "c", &json("{}")).unwrap().is_empty());
+}
+
+#[test]
+fn a_log_of_the_entries_from_before_the_new_ones_still_replays() {
+    let path = temp_log("old_entries");
+    let id = ObjectId::new();
+    let gone = ObjectId::new();
+    {
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+        let c = || String::from("c");
+        let doc = |id: ObjectId, n: i64| {
+            Document::from_pairs(vec![("_id", Value::ObjectId(id)), ("n", Value::Int(n))])
+        };
+        log.append(&(Entry::CreateIndex { collection: c(), field: String::from("n") })).unwrap();
+        log.append(&(Entry::Insert { collection: c(), doc: doc(id, 1) })).unwrap();
+        log.append(&(Entry::Insert { collection: c(), doc: doc(gone, 2) })).unwrap();
+        let update = Entry::Update {
+            collection: c(),
+            filter: json(r#"{"n":1}"#),
+            update: json(r#"{"$inc":{"n":5}}"#),
+        };
+        log.append(&update).unwrap();
+        log.append(&(Entry::Delete { collection: c(), id: gone })).unwrap();
+        log.append(&(Entry::DeleteMany { collection: c(), ids: vec![] })).unwrap();
+    }
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(ids_of(&db, r#"{"n":6}"#), vec![id]);
+    assert_eq!(db.count("c", &json("{}")).unwrap(), 1);
+    assert!(db.collections["c"].read().unwrap().has_index("n"));
     fs::remove_file(&path).unwrap();
 }

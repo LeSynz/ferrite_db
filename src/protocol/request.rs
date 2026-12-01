@@ -74,6 +74,42 @@ pub enum Request {
         name: String,
     },
     Users,
+    InsertMany {
+        collection: String,
+        docs: Vec<Document>,
+    },
+    Distinct {
+        collection: String,
+        field: String,
+        filter: Document,
+    },
+    FindOneAndUpdate {
+        collection: String,
+        filter: Document,
+        update: Document,
+        options: FindOptions,
+        upsert: bool,
+        after: bool,
+        projection: Option<Projection>,
+    },
+    FindOneAndDelete {
+        collection: String,
+        filter: Document,
+        options: FindOptions,
+        projection: Option<Projection>,
+    },
+    Replace {
+        collection: String,
+        filter: Document,
+        doc: Document,
+        options: FindOptions,
+        upsert: bool,
+    },
+    Drop {
+        collection: String,
+    },
+    DropDatabase,
+    ListCollections,
 }
 
 impl Request {
@@ -102,6 +138,12 @@ impl Request {
             }
             "users" => {
                 return Ok(Request::Users);
+            }
+            "dropDatabase" => {
+                return Ok(Request::DropDatabase);
+            }
+            "listCollections" => {
+                return Ok(Request::ListCollections);
             }
             "createUser" => {
                 return Ok(Request::CreateUser {
@@ -132,6 +174,48 @@ impl Request {
 
         let collection = take_text(&mut msg, "collection")?;
         match cmd.as_str() {
+            "insert" if msg.fields.contains_key("docs") => {
+                if msg.fields.contains_key("doc") {
+                    return Err(Error::bad_request("insert takes doc or docs, not both"));
+                }
+                Ok(Request::InsertMany { collection, docs: take_documents(&mut msg, "docs")? })
+            }
+            "distinct" => {
+                Ok(Request::Distinct {
+                    collection,
+                    field: take_text(&mut msg, "field")?,
+                    filter: optional_filter(&mut msg)?,
+                })
+            }
+            "findOneAndUpdate" => {
+                Ok(Request::FindOneAndUpdate {
+                    collection,
+                    options: one_match(&msg)?,
+                    upsert: read_flag(&msg, "upsert")?,
+                    after: returns_after(&msg)?,
+                    projection: read_projection(&msg)?,
+                    filter: take_document(&mut msg, "filter")?,
+                    update: take_document(&mut msg, "update")?,
+                })
+            }
+            "findOneAndDelete" => {
+                Ok(Request::FindOneAndDelete {
+                    collection,
+                    options: one_match(&msg)?,
+                    projection: read_projection(&msg)?,
+                    filter: take_document(&mut msg, "filter")?,
+                })
+            }
+            "replace" => {
+                Ok(Request::Replace {
+                    collection,
+                    options: one_match(&msg)?,
+                    upsert: read_flag(&msg, "upsert")?,
+                    filter: take_document(&mut msg, "filter")?,
+                    doc: take_document(&mut msg, "doc")?,
+                })
+            }
+            "drop" => Ok(Request::Drop { collection }),
             "insert" => Ok(Request::Insert { collection, doc: take_document(&mut msg, "doc")? }),
             "find" => {
                 let options = FindOptions {
@@ -164,13 +248,7 @@ impl Request {
                     }
                     update.fields.insert("$arrayFilters", filters);
                 }
-                let upsert = match msg.fields.get("upsert") {
-                    None => false,
-                    Some(Value::Bool(upsert)) => *upsert,
-                    Some(_) => {
-                        return Err(Error::bad_request("upsert must be true or false"));
-                    }
-                };
+                let upsert = read_flag(&msg, "upsert")?;
                 Ok(Request::Update {
                     collection,
                     filter: take_document(&mut msg, "filter")?,
@@ -203,14 +281,25 @@ impl Request {
     pub fn is_write(&self) -> bool {
         !matches!(
             self,
-            Request::Find { .. } | Request::Get { .. } | Request::Count { .. } | Request::Users
+            Request::Find { .. } |
+                Request::Get { .. } |
+                Request::Count { .. } |
+                Request::Users |
+                Request::Distinct { .. } |
+                Request::ListCollections
         )
     }
 
     pub fn needs(&self) -> Role {
         match self {
             Request::Find { .. } | Request::Get { .. } | Request::Count { .. } => Role::Read,
+            Request::Distinct { .. } | Request::ListCollections => Role::Read,
             | Request::Insert { .. }
+            | Request::InsertMany { .. }
+            | Request::FindOneAndUpdate { .. }
+            | Request::FindOneAndDelete { .. }
+            | Request::Replace { .. }
+            | Request::Drop { .. }
             | Request::Update { .. }
             | Request::Delete { .. }
             | Request::DeleteMany { .. }
@@ -235,11 +324,50 @@ fn take_text(msg: &mut Document, name: &str) -> Result<String, Error> {
     }
 }
 
+fn take_documents(msg: &mut Document, name: &str) -> Result<Vec<Document>, Error> {
+    let Some(Value::Array(items)) = msg.fields.remove(name) else {
+        return Err(Error::bad_request(format!("{} must be a list of documents", name)));
+    };
+    if items.is_empty() {
+        return Err(Error::bad_request(format!("{} can't be empty", name)));
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            match item {
+                Value::Document(doc) => Ok(doc),
+                _ => Err(Error::bad_request(format!("{} must be a list of documents", name))),
+            }
+        })
+        .collect()
+}
+
 fn take_document(msg: &mut Document, name: &str) -> Result<Document, Error> {
     match msg.fields.remove(name) {
         Some(Value::Document(doc)) => Ok(doc),
         _ => Err(Error::bad_request(format!("missing document field {}", name))),
     }
+}
+
+fn read_flag(msg: &Document, name: &str) -> Result<bool, Error> {
+    match msg.fields.get(name) {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(Error::bad_request(format!("{} must be true or false", name))),
+    }
+}
+
+fn returns_after(msg: &Document) -> Result<bool, Error> {
+    match msg.fields.get("return") {
+        None => Ok(false),
+        Some(Value::String(when)) if when == "before" => Ok(false),
+        Some(Value::String(when)) if when == "after" => Ok(true),
+        Some(_) => Err(Error::bad_request("return must be \"before\" or \"after\"")),
+    }
+}
+
+fn one_match(msg: &Document) -> Result<FindOptions, Error> {
+    Ok(FindOptions { sort: sort_spec(msg)?, skip: 0, limit: Some(1) })
 }
 
 fn optional_text(msg: &mut Document, name: &str) -> Result<Option<String>, Error> {
@@ -362,6 +490,26 @@ pub fn read(db: &Database, request: &Request) -> Document {
                 Ok(count) => ok("count", Value::Int(count as i64)),
                 Err(e) => error(&e),
             }
+        Request::Distinct { collection, field, filter } => {
+            let values = match db.distinct(collection, field, filter) {
+                Ok(values) => values,
+                Err(e) => {
+                    return error(&e);
+                }
+            };
+            if values.iter().map(weigh).sum::<usize>() > MAX_REPLY {
+                return too_big();
+            }
+            ok("values", Value::Array(values))
+        }
+        Request::ListCollections => {
+            let names = db
+                .collection_names()
+                .into_iter()
+                .map(|name| Value::String(name.to_string()))
+                .collect();
+            ok("collections", Value::Array(names))
+        }
         Request::Users => {
             let users = db
                 .users()
@@ -426,7 +574,9 @@ impl Request {
             Request::Compact |
                 Request::CreateUser { .. } |
                 Request::UpdateUser { .. } |
-                Request::DropUser { .. }
+                Request::DropUser { .. } |
+                Request::Drop { .. } |
+                Request::DropDatabase
         )
     }
 
@@ -443,10 +593,12 @@ impl Request {
     // the collection that has to exist before it runs, since only a caller with the whole database makes one
     pub fn creates(&self) -> Option<&str> {
         match self {
-            Request::Insert { collection, .. } | Request::CreateIndex { collection, .. } => {
-                Some(collection)
-            }
-            Request::Update { collection, upsert: true, .. } => Some(collection),
+            | Request::Insert { collection, .. }
+            | Request::InsertMany { collection, .. }
+            | Request::CreateIndex { collection, .. } => Some(collection),
+            | Request::Update { collection, upsert: true, .. }
+            | Request::FindOneAndUpdate { collection, upsert: true, .. }
+            | Request::Replace { collection, upsert: true, .. } => Some(collection),
             _ => None,
         }
     }
@@ -489,6 +641,12 @@ pub fn write_exclusive(
             ))
         }
         Request::DropUser { name } => db.drop_user(&name).map(|_| ("dropped", Value::Bool(true))),
+        Request::Drop { collection } => {
+            db.drop_collection(&collection).map(|dropped| ("dropped", Value::Bool(dropped)))
+        }
+        Request::DropDatabase => {
+            db.drop_database().map(|count| ("dropped", Value::Int(count as i64)))
+        }
         _ => Err(Error::bad_request("not a write that needs the whole database")),
     };
 
@@ -510,15 +668,35 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
             } else {
                 db.update_in(&collection, &filter, &update, limit).map(|count| (count, None))
             };
-            return match result {
-                Ok((count, Some(id))) => {
-                    ok_all(
-                        vec![("count", Value::Int(count as i64)), ("upserted", Value::ObjectId(id))]
-                    )
-                }
-                Ok((count, None)) => ok("count", Value::Int(count as i64)),
-                Err(e) => error(&e),
-            };
+            return counted(result);
+        }
+        Request::InsertMany { collection, docs } => {
+            db.insert_many_in(&collection, docs).map(|ids| (
+                "ids",
+                Value::Array(ids.into_iter().map(Value::ObjectId).collect()),
+            ))
+        }
+        Request::FindOneAndUpdate {
+            collection,
+            filter,
+            update,
+            options,
+            upsert,
+            after,
+            projection,
+        } => {
+            db.find_one_and_update_in(&collection, &filter, &update, &options, upsert, after).map(
+                |doc| ("doc", projected(doc, &projection))
+            )
+        }
+        Request::FindOneAndDelete { collection, filter, options, projection } => {
+            db.find_one_and_delete_in(&collection, &filter, &options).map(|doc| (
+                "doc",
+                projected(doc, &projection),
+            ))
+        }
+        Request::Replace { collection, filter, doc, options, upsert } => {
+            return counted(db.replace_in(&collection, &filter, doc, &options, upsert));
         }
         Request::Delete { collection, id } => {
             db.delete_in(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
@@ -538,6 +716,24 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
     match result {
         Ok((name, value)) => ok(name, value),
         Err(e) => error(&e),
+    }
+}
+
+fn counted(result: Result<(usize, Option<ObjectId>), Error>) -> Document {
+    match result {
+        Ok((count, Some(id))) => {
+            ok_all(vec![("count", Value::Int(count as i64)), ("upserted", Value::ObjectId(id))])
+        }
+        Ok((count, None)) => ok("count", Value::Int(count as i64)),
+        Err(e) => error(&e),
+    }
+}
+
+fn projected(doc: Option<Document>, projection: &Option<Projection>) -> Value {
+    match (doc, projection) {
+        (Some(doc), Some(projection)) => Value::Document(projection.apply(&doc)),
+        (Some(doc), None) => Value::Document(doc),
+        (None, _) => Value::Null,
     }
 }
 
@@ -1594,5 +1790,273 @@ mod tests {
         let password = parse(r#"{"cmd":"updateUser","user":"a","password":"another horse"}"#);
         assert!(matches!(password.keys(), Ok(Some(_))));
         assert!(matches!(parse(r#"{"cmd":"compact"}"#).keys(), Ok(None)));
+    }
+
+    fn field_json(reply: &Document, name: &str) -> String {
+        to_json(&reply.fields[name])
+    }
+
+    #[test]
+    fn insert_takes_many_documents_and_answers_with_their_ids() {
+        let mut db = Database::new();
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","docs":[{"n":1},{"n":2},{"n":3}]}"#
+        );
+        assert!(succeeded(&reply));
+        let Some(Value::Array(ids)) = reply.fields.get("ids") else { panic!("no ids") };
+        assert_eq!(ids.len(), 3);
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"c"}"#), "count"), 3);
+        let one = format!(r#"{{"cmd":"get","collection":"c","id":{}}}"#, to_json(&ids[1]));
+        assert!(to_json(&run(&mut db, &one).fields["doc"]).contains(r#""n":2"#));
+
+        for line in [
+            r#"{"cmd":"insert","collection":"c","docs":[]}"#,
+            r#"{"cmd":"insert","collection":"c","docs":{}}"#,
+            r#"{"cmd":"insert","collection":"c","docs":[{"a":1},5]}"#,
+            r#"{"cmd":"insert","collection":"c","doc":{},"docs":[{}]}"#,
+        ] {
+            assert_eq!(reply_code(&run(&mut db, line)), "bad_request", "{}", line);
+        }
+        let reply = run(&mut db, r#"{"cmd":"insert","collection":"c","docs":[{"a":1},{"$a":1}]}"#);
+        assert_eq!(reply_code(&reply), "invalid");
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"c"}"#), "count"), 3);
+    }
+
+    #[test]
+    fn distinct_lists_the_values_of_a_field() {
+        let mut db = Database::new();
+        run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","docs":[{"t":["a","b"],"n":1},{"t":["b","c"],"n":2},{"t":"a","n":3}]}"#
+        );
+        let all = run(&mut db, r#"{"cmd":"distinct","collection":"c","field":"t"}"#);
+        assert_eq!(field_json(&all, "values"), r#"["a","b","c"]"#);
+        let some = run(
+            &mut db,
+            r#"{"cmd":"distinct","collection":"c","field":"t","filter":{"n":{"$gt":1}}}"#
+        );
+        assert_eq!(field_json(&some, "values"), r#"["a","b","c"]"#);
+        let some = run(
+            &mut db,
+            r#"{"cmd":"distinct","collection":"c","field":"n","filter":{"n":{"$lt":3}}}"#
+        );
+        assert_eq!(field_json(&some, "values"), "[1,2]");
+        let none = run(&mut db, r#"{"cmd":"distinct","collection":"nothing","field":"t"}"#);
+        assert_eq!(field_json(&none, "values"), "[]");
+        let bad = run(&mut db, r#"{"cmd":"distinct","collection":"c"}"#);
+        assert_eq!(reply_code(&bad), "bad_request");
+        let bad = run(
+            &mut db,
+            r#"{"cmd":"distinct","collection":"c","field":"t","filter":{"$x":1}}"#
+        );
+        assert_eq!(reply_code(&bad), "invalid");
+    }
+
+    #[test]
+    fn find_one_and_update_answers_with_the_document_before_or_after() {
+        let mut db = Database::new();
+        run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","docs":[{"n":1,"s":"x"},{"n":2,"s":"y"},{"n":3,"s":"z"}]}"#
+        );
+        let line = |extra: &str| {
+            format!(r#"{{"cmd":"findOneAndUpdate","collection":"c","filter":{{"n":{{"$gte":2}}}},"update":{{"$set":{{"s":"new"}}}}{}}}"#, extra)
+        };
+        let reply = run(&mut db, &line(r#","sort":{"n":-1}"#));
+        let Some(Value::Document(doc)) = reply.fields.get("doc") else { panic!("no doc") };
+        assert!(matches!(doc.fields.get("s"), Some(Value::String(s)) if s == "z"));
+        assert!(matches!(doc.fields.get("n"), Some(Value::Int(3))));
+
+        let reply = run(
+            &mut db,
+            &line(r#","sort":{"n":1},"return":"after","projection":{"s":1,"_id":0}"#)
+        );
+        assert_eq!(field_json(&reply, "doc"), r#"{"s":"new"}"#);
+        assert_eq!(
+            number(
+                &run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"s":"new"}}"#),
+                "count"
+            ),
+            2
+        );
+
+        let missing = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{"n":9},"update":{"$set":{"s":1}}}"#
+        );
+        assert!(succeeded(&missing) && matches!(missing.fields.get("doc"), Some(Value::Null)));
+        let nowhere = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"nowhere","filter":{"n":9},"update":{"$set":{"s":1}},"upsert":false}"#
+        );
+        assert!(succeeded(&nowhere) && matches!(nowhere.fields.get("doc"), Some(Value::Null)));
+        assert!(!db.has_collection("nowhere"));
+
+        let upserted = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"made","filter":{"k":1},"update":{"$set":{"s":2}},"upsert":true,"return":"after"}"#
+        );
+        assert!(field_json(&upserted, "doc").contains(r#""k":1"#));
+        let before = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"made","filter":{"k":2},"update":{"$set":{"s":2}},"upsert":true}"#
+        );
+        assert!(matches!(before.fields.get("doc"), Some(Value::Null)));
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"made"}"#), "count"), 2);
+
+        for line in [
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"a":1}},"return":"later"}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"a":1}},"return":1}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"a":1}},"upsert":"yes"}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"a":1}},"sort":5}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{}}"#,
+        ] {
+            assert_eq!(reply_code(&run(&mut db, line)), "bad_request", "{}", line);
+        }
+        let bad = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$nope":{"a":1}}}"#
+        );
+        assert_eq!(reply_code(&bad), "invalid");
+    }
+
+    #[test]
+    fn find_one_and_delete_answers_with_the_removed_document() {
+        let mut db = Database::new();
+        run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","docs":[{"n":1,"s":"x"},{"n":2,"s":"y"}]}"#
+        );
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"findOneAndDelete","collection":"c","filter":{},"sort":{"n":-1},"projection":{"n":1,"_id":0}}"#
+        );
+        assert_eq!(field_json(&reply, "doc"), r#"{"n":2}"#);
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"c"}"#), "count"), 1);
+        let none = run(&mut db, r#"{"cmd":"findOneAndDelete","collection":"c","filter":{"n":2}}"#);
+        assert!(succeeded(&none) && matches!(none.fields.get("doc"), Some(Value::Null)));
+        let bad = run(&mut db, r#"{"cmd":"findOneAndDelete","collection":"c"}"#);
+        assert_eq!(reply_code(&bad), "bad_request");
+    }
+
+    #[test]
+    fn replace_answers_like_update_and_keeps_the_id() {
+        let mut db = Database::new();
+        let id = inserted_id(&mut db, r#"{"name":"a","old":1}"#);
+        let line =
+            format!(r#"{{"cmd":"replace","collection":"users","filter":{{"_id":{}}},"doc":{{"name":"b"}}}}"#, id);
+        let reply = run(&mut db, &line);
+        assert!(matches!(reply.fields.get("count"), Some(Value::Int(1))));
+        assert!(!reply.fields.contains_key("upserted"));
+        let got = run(&mut db, &format!(r#"{{"cmd":"get","collection":"users","id":{}}}"#, id));
+        assert_eq!(field_json(&got, "doc"), format!(r#"{{"_id":{},"name":"b"}}"#, id));
+
+        let nothing = run(
+            &mut db,
+            r#"{"cmd":"replace","collection":"users","filter":{"name":"zz"},"doc":{"name":"c"}}"#
+        );
+        assert!(matches!(nothing.fields.get("count"), Some(Value::Int(0))));
+        let made = run(
+            &mut db,
+            r#"{"cmd":"replace","collection":"users","filter":{"name":"zz"},"doc":{"name":"c"},"upsert":true}"#
+        );
+        assert!(matches!(made.fields.get("count"), Some(Value::Int(1))));
+        assert!(matches!(made.fields.get("upserted"), Some(Value::ObjectId(_))));
+        assert_eq!(number(&run(&mut db, r#"{"cmd":"count","collection":"users"}"#), "count"), 2);
+
+        let other = run(
+            &mut db,
+            r#"{"cmd":"replace","collection":"users","filter":{"name":"c"},"doc":{"_id":{"$oid":"000000000000000000000001"}}}"#
+        );
+        assert_eq!(reply_code(&other), "invalid");
+        for doc in [r#"{"$set":{"a":1}}"#, r#"{"a.b":1}"#] {
+            let line =
+                format!(r#"{{"cmd":"replace","collection":"users","filter":{{}},"doc":{}}}"#, doc);
+            assert_eq!(reply_code(&run(&mut db, &line)), "invalid", "{}", doc);
+        }
+        let missing = run(&mut db, r#"{"cmd":"replace","collection":"users","filter":{}}"#);
+        assert_eq!(reply_code(&missing), "bad_request");
+        assert_eq!(
+            number(
+                &run(&mut db, r#"{"cmd":"count","collection":"users","filter":{"name":"c"}}"#),
+                "count"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn collections_are_listed_and_dropped() {
+        let mut db = Database::new();
+        for name in ["b", "a", "c"] {
+            let line = format!(r#"{{"cmd":"insert","collection":"{}","doc":{{}}}}"#, name);
+            run(&mut db, &line);
+        }
+        let list = run(&mut db, r#"{"cmd":"listCollections"}"#);
+        assert_eq!(field_json(&list, "collections"), r#"["a","b","c"]"#);
+
+        let dropped = run(&mut db, r#"{"cmd":"drop","collection":"b"}"#);
+        assert!(matches!(dropped.fields.get("dropped"), Some(Value::Bool(true))));
+        let again = run(&mut db, r#"{"cmd":"drop","collection":"b"}"#);
+        assert!(
+            succeeded(&again) && matches!(again.fields.get("dropped"), Some(Value::Bool(false)))
+        );
+        assert_eq!(
+            field_json(&run(&mut db, r#"{"cmd":"listCollections"}"#), "collections"),
+            r#"["a","c"]"#
+        );
+        assert_eq!(reply_code(&run(&mut db, r#"{"cmd":"drop"}"#)), "bad_request");
+
+        let all = run(&mut db, r#"{"cmd":"dropDatabase"}"#);
+        assert!(matches!(all.fields.get("dropped"), Some(Value::Int(2))));
+        assert_eq!(field_json(&run(&mut db, r#"{"cmd":"listCollections"}"#), "collections"), "[]");
+        let inserted = run(&mut db, r#"{"cmd":"insert","collection":"a","doc":{"n":1}}"#);
+        assert!(succeeded(&inserted));
+        assert_eq!(
+            field_json(&run(&mut db, r#"{"cmd":"listCollections"}"#), "collections"),
+            r#"["a"]"#
+        );
+    }
+
+    #[test]
+    fn the_new_commands_need_the_roles_they_should() {
+        let needs = |line: &str| Request::parse(line).ok().unwrap().needs();
+        for line in [
+            r#"{"cmd":"distinct","collection":"c","field":"a"}"#,
+            r#"{"cmd":"listCollections"}"#,
+        ] {
+            assert_eq!(needs(line), Role::Read, "{}", line);
+            assert!(!Request::parse(line).ok().unwrap().is_write());
+        }
+        for line in [
+            r#"{"cmd":"insert","collection":"c","docs":[{}]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"a":1}}}"#,
+            r#"{"cmd":"findOneAndDelete","collection":"c","filter":{}}"#,
+            r#"{"cmd":"replace","collection":"c","filter":{},"doc":{}}"#,
+            r#"{"cmd":"drop","collection":"c"}"#,
+        ] {
+            assert_eq!(needs(line), Role::ReadWrite, "{}", line);
+            assert!(Request::parse(line).ok().unwrap().is_write());
+        }
+        assert_eq!(needs(r#"{"cmd":"dropDatabase"}"#), Role::Admin);
+        for line in [r#"{"cmd":"drop","collection":"c"}"#, r#"{"cmd":"dropDatabase"}"#] {
+            assert!(Request::parse(line).ok().unwrap().exclusive(), "{}", line);
+        }
+        for line in [
+            r#"{"cmd":"insert","collection":"c","docs":[{}]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{},"upsert":true}"#,
+            r#"{"cmd":"replace","collection":"c","filter":{},"doc":{},"upsert":true}"#,
+        ] {
+            assert_eq!(Request::parse(line).ok().unwrap().creates(), Some("c"), "{}", line);
+        }
+        for line in [
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{}}"#,
+            r#"{"cmd":"findOneAndDelete","collection":"c","filter":{}}"#,
+            r#"{"cmd":"replace","collection":"c","filter":{},"doc":{}}"#,
+        ] {
+            let request = Request::parse(line).ok().unwrap();
+            assert!(request.creates().is_none() && !request.exclusive(), "{}", line);
+        }
     }
 }

@@ -142,6 +142,16 @@ impl Database {
             Entry::DropUser { name } => {
                 self.users.remove(&name);
             }
+            Entry::Replace { collection, doc } => {
+                let id = doc.id_field("_id")?;
+                self.collection(&collection).replace(&id, doc);
+            }
+            Entry::Drop { collection } => {
+                self.collections.remove(&collection);
+            }
+            Entry::DropDatabase => {
+                self.collections = HashMap::new();
+            }
         }
         Ok(())
     }
@@ -193,6 +203,17 @@ impl Database {
         log.append(&entry)?;
         self.logged.store(log.len(), Ordering::Relaxed);
         // with the log still locked, so nothing else has been appended since
+        POSITION.set(self.durable.as_ref().map(Durable::appended));
+        Ok(())
+    }
+
+    fn log_all(&self, entries: &[Entry]) -> Result<(), Error> {
+        let Some(log) = &self.log else {
+            return Ok(());
+        };
+        let mut log = logging(log);
+        log.append_all(entries)?;
+        self.logged.store(log.len(), Ordering::Relaxed);
         POSITION.set(self.durable.as_ref().map(Durable::appended));
         Ok(())
     }
@@ -450,13 +471,23 @@ impl Database {
             return Ok((ids.len(), None));
         }
 
+        let id = self.insert_seeded(&mut target, collection, filter, update)?;
+        Ok((1, Some(id)))
+    }
+
+    fn insert_seeded(
+        &self,
+        target: &mut Collection,
+        collection: &str,
+        filter: &Document,
+        update: &Document
+    ) -> Result<ObjectId, Error> {
         let mut doc = seed(filter)?;
         let for_new = for_insert(update);
         apply_validated(&mut doc, for_new.as_ref().unwrap_or(update), filter)?;
         doc.check_names()?;
         doc.ensure_id();
-        let id = self.insert_locked(&mut target, collection, doc)?;
-        Ok((1, Some(id)))
+        self.insert_locked(target, collection, doc)
     }
 
     pub fn delete_in(&self, collection: &str, id: &ObjectId) -> Result<bool, Error> {
@@ -510,6 +541,188 @@ impl Database {
             field: field.to_string(),
         })?;
         Ok(true)
+    }
+
+    pub fn insert_many_in(
+        &self,
+        collection: &str,
+        mut docs: Vec<Document>
+    ) -> Result<Vec<ObjectId>, Error> {
+        self.begin()?;
+        self.has_room()?;
+        for doc in &mut docs {
+            doc.check_names()?;
+            doc.ensure_id();
+        }
+        let mut target = writing(self.cell(collection)?, collection)?;
+        let mut ids = Vec::with_capacity(docs.len());
+        for doc in &docs {
+            match target.insert(doc.clone()) {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    for id in &ids {
+                        target.delete(id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.live.fetch_add(ids.len(), Ordering::Relaxed);
+        let entries: Vec<Entry> = docs
+            .into_iter()
+            .map(|doc| Entry::Insert { collection: collection.to_string(), doc })
+            .collect();
+        self.log_all(&entries)?;
+        Ok(ids)
+    }
+
+    // the document as it was, or as it is now with `after`. An upsert has no document from before
+    pub fn find_one_and_update_in(
+        &self,
+        collection: &str,
+        filter: &Document,
+        update: &Document,
+        options: &FindOptions,
+        upsert: bool,
+        after: bool
+    ) -> Result<Option<Document>, Error> {
+        self.begin()?;
+        self.has_room()?;
+        let stamped = stamp_time(update, now_ms())?;
+        let update = stamped.as_ref().unwrap_or(update);
+        let Some(cell) = self.collections.get(collection) else {
+            validate(filter)?;
+            validate_update(update)?;
+            return Ok(None);
+        };
+        let mut target = writing(cell, collection)?;
+        let Some(id) = target.first(filter, options)? else {
+            validate_update(update)?;
+            if !upsert {
+                return Ok(None);
+            }
+            let id = self.insert_seeded(&mut target, collection, filter, update)?;
+            return Ok(if after { target.get(&id).cloned() } else { None });
+        };
+
+        let before = target.get(&id).cloned();
+        let only = logged_filter(&[id], filter, uses_filter(update));
+        target.update(&only, update, Some(1))?;
+        self.log_update(collection, filter, update, Some(1), &[id])?;
+        Ok(if after { target.get(&id).cloned() } else { before })
+    }
+
+    pub fn find_one_and_delete_in(
+        &self,
+        collection: &str,
+        filter: &Document,
+        options: &FindOptions
+    ) -> Result<Option<Document>, Error> {
+        self.begin()?;
+        let Some(cell) = self.collections.get(collection) else {
+            validate(filter)?;
+            return Ok(None);
+        };
+        let mut target = writing(cell, collection)?;
+        let Some(id) = target.first(filter, options)? else {
+            return Ok(None);
+        };
+        let doc = target.delete(&id);
+        self.live.fetch_sub(1, Ordering::Relaxed);
+        self.log(Entry::Delete { collection: collection.to_string(), id })?;
+        Ok(doc)
+    }
+
+    pub fn replace_in(
+        &self,
+        collection: &str,
+        filter: &Document,
+        mut doc: Document,
+        options: &FindOptions,
+        upsert: bool
+    ) -> Result<(usize, Option<ObjectId>), Error> {
+        self.begin()?;
+        self.has_room()?;
+        doc.check_names()?;
+        let Some(cell) = self.collections.get(collection) else {
+            validate(filter)?;
+            return Ok((0, None));
+        };
+        let mut target = writing(cell, collection)?;
+        let Some(id) = target.first(filter, options)? else {
+            if !upsert {
+                return Ok((0, None));
+            }
+            if !doc.fields.contains_key("_id") {
+                if let Some(id) = seed(filter)?.fields.get("_id") {
+                    doc.fields.insert("_id", id.clone());
+                }
+            }
+            doc.ensure_id();
+            let id = self.insert_locked(&mut target, collection, doc)?;
+            return Ok((1, Some(id)));
+        };
+
+        match doc.fields.get("_id") {
+            None => {
+                doc.fields.insert("_id", Value::ObjectId(id));
+            }
+            Some(Value::ObjectId(own)) if *own == id => {}
+            Some(_) => {
+                return Err(Error::invalid("_id of the replacement is not the _id it replaces"));
+            }
+        }
+        target.replace(&id, doc.clone());
+        self.log(Entry::Replace { collection: collection.to_string(), doc })?;
+        Ok((1, None))
+    }
+
+    pub fn distinct(
+        &self,
+        collection: &str,
+        field: &str,
+        filter: &Document
+    ) -> Result<Vec<Value>, Error> {
+        match self.collections.get(collection) {
+            Some(c) => reading(c).distinct(field, filter),
+            None => validate(filter).map(|_| Vec::new()),
+        }
+    }
+
+    // a collection with nothing in it is not one, a restart would not bring it back
+    pub fn collection_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.collections
+            .iter()
+            .filter(|(_, c)| !reading(c).holds_nothing())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn drop_collection(&mut self, name: &str) -> Result<bool, Error> {
+        self.begin()?;
+        let Some(cell) = self.collections.remove(name) else {
+            return Ok(false);
+        };
+        let dropped = cell.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dropped.holds_nothing() {
+            return Ok(false);
+        }
+        self.live.fetch_sub(dropped.len() + dropped.index_fields().count(), Ordering::Relaxed);
+        self.log(Entry::Drop { collection: name.to_string() })?;
+        Ok(true)
+    }
+
+    pub fn drop_database(&mut self) -> Result<usize, Error> {
+        self.begin()?;
+        let count = self.collection_names().len();
+        self.collections = HashMap::new();
+        self.live.store(0, Ordering::Relaxed);
+        if count > 0 {
+            self.log(Entry::DropDatabase)?;
+        }
+        Ok(count)
     }
 
     pub fn count(&self, collection: &str, filter: &Document) -> Result<usize, Error> {

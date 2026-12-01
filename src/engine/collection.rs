@@ -225,6 +225,47 @@ impl Collection {
         Ok(ids)
     }
 
+    pub fn first(
+        &self,
+        filter: &Document,
+        options: &FindOptions
+    ) -> Result<Option<ObjectId>, Error> {
+        let found = self.find(filter, options)?;
+        Ok(found.first().and_then(|doc| doc.id_field("_id").ok()))
+    }
+
+    // `doc` has to carry the id it replaces
+    pub fn replace(&mut self, id: &ObjectId, mut doc: Document) -> bool {
+        doc.fields.share_names(&mut self.names, NAMES_MAX);
+        let Some(slot) = self.docs.get_mut(id) else {
+            return false;
+        };
+        let old = std::mem::replace(slot, doc);
+        for index in self.indexes.values_mut() {
+            index.update(id, &old, slot);
+        }
+        true
+    }
+
+    pub fn distinct(&self, field: &str, filter: &Document) -> Result<Vec<Value>, Error> {
+        let mut values: Vec<&Value> = Vec::new();
+        for doc in self.find(filter, &FindOptions::default())? {
+            for value in doc.resolve(field) {
+                match value {
+                    Value::Array(items) => values.extend(items),
+                    _ => values.push(value),
+                }
+            }
+        }
+        values.sort_by(|a, b| a.sort_cmp(b));
+        values.dedup_by(|a, b| a.equals(b));
+        Ok(values.into_iter().cloned().collect())
+    }
+
+    pub fn holds_nothing(&self) -> bool {
+        self.docs.is_empty() && self.indexes.is_empty()
+    }
+
     fn matching(
         &self,
         filter: &Document,

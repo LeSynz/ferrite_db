@@ -54,6 +54,11 @@ Then type one request per line:
 - **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. An array sorts by its smallest element going up and its largest going down, and an empty one comes before null going up. Equal values go by id, so `skip` and `limit` pages never overlap.
 - **Field names** can't be empty, contain a `.`, or start with `$`.
 - **`delete`** takes an `id` or a `filter`, not both. An empty filter `{}` deletes everything in the collection.
+- **`insert`** takes `docs`, a list, instead of `doc`: one request, one log write, all or nothing, and the reply has `ids`.
+- **`distinct`** (`field`, optional `filter`) replies with `values`: each value once, in sort order, the elements of an array each.
+- **`findOneAndUpdate`** (`filter`, `update`, optional `sort`, `upsert`, `projection`, `"return": "before"|"after"`, default before) and **`findOneAndDelete`** (`filter`, optional `sort`, `projection`) reply with `doc`, or `null` if nothing matched. The find and the change happen under one lock. With `upsert` and no match, `before` gives `null`.
+- **`replace`** (`filter`, `doc`, optional `sort`, `upsert`) replaces the first match with `doc` and keeps its `_id`. A `doc` with another `_id` is an error, and so are field names that start with `$`. The reply is as for `update`: `count` and, for an upsert, `upserted`.
+- **`listCollections`** replies with the sorted `collections` that hold a document or an index. **`drop`** (`collection`) replies `dropped` true or false and removes the collection and its indexes. **`dropDatabase`** removes every collection (the users stay) and replies with how many.
 
 Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`. The log is `ferrite.log` in the directory the server runs in, or the file named by the `FERRITE_LOG` environment variable.
 
@@ -99,7 +104,7 @@ A wrong token gets an error and the connection is closed. A client that doesn't 
 
 ## Users
 
-Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count), `readWrite` (also insert, update, delete, createIndex) and `admin` (also compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
+Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count, distinct, listCollections), `readWrite` (also insert, update, delete, createIndex, findOneAndUpdate, findOneAndDelete, replace, drop) and `admin` (also dropDatabase, compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
 
 An admin, the token for the first one, manages them:
 

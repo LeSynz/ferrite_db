@@ -2866,4 +2866,59 @@ mod tests {
         assert!(tls::load(&cert, &key, Some(&ca_file), Some(&crl)).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn the_collection_commands_are_refused_for_a_role_that_cannot_write_and_drop_database_for_one_that_is_not_admin() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("reader", "reader password", Role::Read),
+                ("writer", "writer password", Role::ReadWrite),
+            ]
+        );
+        let writes = [
+            r#"{"cmd":"insert","collection":"u","docs":[{"a":1}]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"u","filter":{},"update":{"$set":{"a":2}}}"#,
+            r#"{"cmd":"findOneAndDelete","collection":"u","filter":{}}"#,
+            r#"{"cmd":"replace","collection":"u","filter":{},"doc":{"a":3}}"#,
+            r#"{"cmd":"drop","collection":"u"}"#,
+            r#"{"cmd":"dropDatabase"}"#,
+        ];
+
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+        assert!(boss.ask(INSERT).contains(r#""ok":true"#));
+
+        let mut reader = Client::connect(addr);
+        assert!(login_as(&mut reader, "reader", "reader password"));
+        for line in writes {
+            let reply = reader.ask(line);
+            assert!(reply.contains(r#""code":"unauthorized""#), "{} gave {}", line, reply);
+        }
+        assert!(
+            reader
+                .ask(r#"{"cmd":"distinct","collection":"u","field":"a"}"#)
+                .contains(r#""values":[1]"#)
+        );
+        assert!(reader.ask(r#"{"cmd":"listCollections"}"#).contains(r#""collections":["u"]"#));
+        assert!(reader.ask(FIND).contains(r#""a":1"#));
+
+        let mut writer = Client::connect(addr);
+        assert!(login_as(&mut writer, "writer", "writer password"));
+        let reply = writer.ask(writes[5]);
+        assert!(
+            reply.contains(r#""code":"unauthorized""#) && reply.contains("needs admin"),
+            "{}",
+            reply
+        );
+        assert!(writer.ask(writes[0]).contains(r#""ids":["#));
+        assert!(writer.ask(writes[3]).contains(r#""count":1"#));
+        assert!(writer.ask(writes[4]).contains(r#""dropped":true"#));
+        assert!(boss.ask(FIND).contains(r#""docs":[]"#));
+
+        assert!(boss.ask(writes[0]).contains(r#""ids":["#));
+        assert!(boss.ask(writes[5]).contains(r#""dropped":1"#));
+        assert!(boss.ask(r#"{"cmd":"listCollections"}"#).contains(r#""collections":[]"#));
+    }
 }
