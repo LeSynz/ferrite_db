@@ -1,6 +1,6 @@
 [package]
 name = "ferrite_db"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Work in progress: a Mongo-style document database server, built while learning Rust"
 license = "MIT"
@@ -8,7 +8,13 @@ license = "MIT"
 [dependencies]
 regex = "1"
 ring = "0.17.14"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = [
+    "ring",
+    "std",
+] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14.10", default-features = false, features = [
+    "ring",
+    "pem",
+] }
