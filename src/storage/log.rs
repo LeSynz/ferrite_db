@@ -31,7 +31,12 @@ pub enum Entry {
     },
     CreateIndex {
         collection: String,
-        field: String,
+        fields: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        collection: String,
+        fields: Vec<String>,
     },
     DeleteMany {
         collection: String,
@@ -64,6 +69,8 @@ const DROP_USER: u8 = 7;
 const REPLACE: u8 = 8;
 const DROP: u8 = 9;
 const DROP_DATABASE: u8 = 10;
+const CREATE_INDEX_WITH: u8 = 20;
+const DROP_INDEX: u8 = 21;
 
 impl Entry {
     #[cfg(test)]
@@ -99,10 +106,23 @@ impl Entry {
                     put_id(out, id);
                 }
             }
-            Entry::CreateIndex { collection, field } => {
-                out.push(CREATE_INDEX);
+            Entry::CreateIndex { collection, fields, unique } => {
+                // a plain index on one field keeps the shape older versions wrote
+                if let ([field], false) = (fields.as_slice(), unique) {
+                    out.push(CREATE_INDEX);
+                    put_string(out, collection);
+                    put_string(out, field);
+                    return;
+                }
+                out.push(CREATE_INDEX_WITH);
                 put_string(out, collection);
-                put_string(out, field);
+                out.push(*unique as u8);
+                put_fields(out, fields);
+            }
+            Entry::DropIndex { collection, fields } => {
+                out.push(DROP_INDEX);
+                put_string(out, collection);
+                put_fields(out, fields);
             }
             Entry::PutUser { name, user } => {
                 out.push(PUT_USER);
@@ -155,7 +175,19 @@ impl Entry {
                 }
                 Entry::DeleteMany { collection, ids }
             }
-            CREATE_INDEX => Entry::CreateIndex { collection, field: reader.string()? },
+            CREATE_INDEX =>
+                Entry::CreateIndex { collection, fields: vec![reader.string()?], unique: false },
+            CREATE_INDEX_WITH => {
+                let unique = match reader.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        return Err(Error::storage("bad index flags"));
+                    }
+                };
+                Entry::CreateIndex { collection, unique, fields: read_fields(&mut reader)? }
+            }
+            DROP_INDEX => Entry::DropIndex { collection, fields: read_fields(&mut reader)? },
             // the first name in an entry is a user's here, not a collection's
             PUT_USER => Entry::PutUser { name: collection, user: read_user(&mut reader)? },
             DROP_USER => Entry::DropUser { name: collection },
@@ -169,6 +201,18 @@ impl Entry {
         reader.finish()?;
         Ok(entry)
     }
+}
+
+fn put_fields(out: &mut Vec<u8>, fields: &[String]) {
+    put_u32(out, fields.len() as u32);
+    for field in fields {
+        put_string(out, field);
+    }
+}
+
+fn read_fields(reader: &mut Reader) -> Result<Vec<String>, Error> {
+    let count = reader.count(4)?;
+    (0..count).map(|_| reader.string()).collect()
 }
 
 fn read_user(reader: &mut Reader) -> Result<User, Error> {
@@ -1018,7 +1062,11 @@ mod tests {
             Entry::Delete { collection: String::from("é"), id },
             Entry::DeleteMany { collection: String::from("c"), ids: vec![id, ObjectId::new()] },
             Entry::DeleteMany { collection: String::from("c"), ids: vec![] },
-            Entry::CreateIndex { collection: String::from("c"), field: String::from("a.b") },
+            Entry::CreateIndex {
+                collection: String::from("c"),
+                fields: vec![String::from("a.b")],
+                unique: false,
+            },
             Entry::PutUser { name: String::from("alice"), user: a_user(Role::ReadWrite) },
             Entry::DropUser { name: String::from("alice") },
             Entry::Replace { collection: String::from("c"), doc: doc(3) },
@@ -1042,7 +1090,9 @@ mod tests {
             matches!(&back[3], Entry::DeleteMany { ids, .. } if ids.len() == 2 && ids[0] == id)
         );
         assert!(matches!(&back[4], Entry::DeleteMany { ids, .. } if ids.is_empty()));
-        assert!(matches!(&back[5], Entry::CreateIndex { field, .. } if field == "a.b"));
+        assert!(
+            matches!(&back[5], Entry::CreateIndex { fields, unique: false, .. } if fields == &["a.b"])
+        );
         assert!(
             matches!(&back[6], Entry::PutUser { name, user } if name == "alice" && *user == a_user(Role::ReadWrite))
         );
@@ -1064,7 +1114,7 @@ mod tests {
             (Entry::Update { collection: c(), filter: doc.clone(), update: doc.clone() }, 2),
             (Entry::Delete { collection: c(), id }, 3),
             (Entry::DeleteMany { collection: c(), ids: vec![id] }, 4),
-            (Entry::CreateIndex { collection: c(), field: c() }, 5),
+            (Entry::CreateIndex { collection: c(), fields: vec![c()], unique: false }, 5),
             (Entry::PutUser { name: c(), user: a_user(Role::Read) }, 6),
             (Entry::DropUser { name: c() }, 7),
             (Entry::Replace { collection: c(), doc }, 8),
@@ -1091,6 +1141,67 @@ mod tests {
         assert_eq!(numbers(&entries), vec![1, 2, 3, 4]);
         assert_eq!(log.len(), 4);
         fs::remove_file(&path).unwrap();
+    }
+
+    fn names(fields: &[&str]) -> Vec<String> {
+        fields
+            .iter()
+            .map(|field| field.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_create_index_entry_from_before_unique_and_compound_still_reads() {
+        let mut old = vec![5];
+        put_string(&mut old, "users");
+        put_string(&mut old, "address.zip");
+        let entry = Entry::decode(&old).unwrap();
+        assert!(
+            matches!(&entry, Entry::CreateIndex { collection, fields, unique: false }
+                if collection == "users" && fields == &["address.zip"])
+        );
+        assert_eq!(entry.encode(), old);
+
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&raw_record(&old));
+        let (entries, whole) = read_all(&file).unwrap();
+        assert_eq!(whole, file.len());
+        assert!(
+            matches!(&entries[0], Entry::CreateIndex { fields, unique: false, .. } if fields.len() == 1)
+        );
+    }
+
+    #[test]
+    fn unique_compound_and_dropped_indexes_read_back() {
+        let create = |fields: &[&str], unique: bool| Entry::CreateIndex {
+            collection: String::from("c"),
+            fields: names(fields),
+            unique,
+        };
+        let entries = [
+            create(&["a"], true),
+            create(&["a", "b.c"], false),
+            create(&["a", "b", "c"], true),
+            Entry::DropIndex { collection: String::from("c"), fields: names(&["a"]) },
+            Entry::DropIndex { collection: String::from("c"), fields: names(&["a", "b"]) },
+        ];
+        for entry in &entries {
+            let back = Entry::decode(&entry.encode()).unwrap();
+            assert_eq!(back.encode(), entry.encode());
+        }
+        let back = Entry::decode(&entries[2].encode()).unwrap();
+        assert!(
+            matches!(&back, Entry::CreateIndex { fields, unique: true, .. } if fields == &["a", "b", "c"])
+        );
+        let back = Entry::decode(&entries[4].encode()).unwrap();
+        assert!(matches!(&back, Entry::DropIndex { fields, .. } if fields == &["a", "b"]));
+
+        let mut bad = entries[0].encode();
+        bad[6] = 2;
+        assert!(Entry::decode(&bad).is_err());
+        let mut short = entries[1].encode();
+        short.truncate(short.len() - 2);
+        assert!(Entry::decode(&short).is_err());
     }
 
     fn a_user(role: Role) -> User {

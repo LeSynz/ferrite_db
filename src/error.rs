@@ -11,6 +11,8 @@ pub enum Error {
     // a filter, update or document that can't be used as it is
     Invalid(String),
     Duplicate(String),
+    // a second document under the key of a unique index
+    DuplicateKey(String),
     Unauthorized(String),
     Limit(String),
     // the disk, or the log on it. Not the client's doing
@@ -28,6 +30,10 @@ impl Error {
 
     pub fn duplicate(message: impl Into<String>) -> Error {
         Error::Duplicate(message.into())
+    }
+
+    pub fn duplicate_key(message: impl Into<String>) -> Error {
+        Error::DuplicateKey(message.into())
     }
 
     pub fn unauthorized(message: impl Into<String>) -> Error {
@@ -48,6 +54,7 @@ impl Error {
             Error::BadRequest(_) => "bad_request",
             Error::Invalid(_) => "invalid",
             Error::Duplicate(_) => "duplicate",
+            Error::DuplicateKey(_) => "duplicate_key",
             Error::Unauthorized(_) => "unauthorized",
             Error::Limit(_) => "limit",
             Error::Storage(_) => "storage",
@@ -59,6 +66,7 @@ impl Error {
             | Error::BadRequest(m)
             | Error::Invalid(m)
             | Error::Duplicate(m)
+            | Error::DuplicateKey(m)
             | Error::Unauthorized(m)
             | Error::Limit(m)
             | Error::Storage(m) => m,
@@ -109,6 +117,7 @@ mod tests {
             (Error::bad_request("a"), "bad_request"),
             (Error::invalid("b"), "invalid"),
             (Error::duplicate("c"), "duplicate"),
+            (Error::duplicate_key("g"), "duplicate_key"),
             (Error::unauthorized("d"), "unauthorized"),
             (Error::limit("e"), "limit"),
             (Error::storage("f"), "storage"),

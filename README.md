@@ -45,6 +45,9 @@ Then type one request per line:
 {"cmd":"delete","collection":"users","id":{"$oid":"<id from the insert>"}}
 {"cmd":"delete","collection":"users","filter":{"age":{"$lt":18}},"limit":5}
 {"cmd":"createIndex","collection":"users","field":"address.city"}
+{"cmd":"createIndex","collection":"users","fields":["address.city","age"],"unique":true}
+{"cmd":"dropIndex","collection":"users","fields":["address.city","age"]}
+{"cmd":"listIndexes","collection":"users"}
 {"cmd":"compact"}
 ```
 
@@ -52,6 +55,7 @@ Then type one request per line:
 - **Arrays:** `{"tags": "red"}` finds `["red", "blue"]`, and `{"scores": {"$gt": 5}}` finds `[1, 9]`, since it is enough for one element to match. `$all`, `$size` and `$elemMatch` are there for arrays. A path goes into an array at a position, `"scores.0"`, and `"items.price"` is the price of every item. `$ne` means no element matches.
 - **Updates:** `$set` and `$inc`, also with paths. A path creates the documents it goes through, and `"scores.2"` sets that position of an array, or adds to its end if it is the next one. Two targets can't overlap (`a` and `a.b`, or `a` under both `$set` and `$inc`), since the result would depend on which went first. An update is checked even if nothing matches it.
 - **`sort` with a `limit`** on an indexed field is read straight off the index.
+- **Indexes:** `createIndex` takes `field`, or `fields` for a compound index (two or more paths), and `"unique": true`. A unique index refuses an insert, update or upsert that would give a second document the same key, with the code `duplicate_key`, and a missing field counts as null. Creating one over duplicates fails. A compound index serves equality on its leading fields and a range on the next one, and a sort on the fields after the fixed ones. It can't hold arrays in two of its fields in one document. `dropIndex` takes the same fields and replies `dropped`, `listIndexes` replies `indexes`, a list of `{"fields": [...], "unique": bool}`, and needs only the `read` role.
 - **`limit`** (at least 1) works on `find`, `update` and `delete`. Without it they act on every match. Which documents a limit picks is not defined unless the `find` has a `sort`.
 - **`sort`** is `{"age": -1}` for one field, or `[["age", -1], ["name", 1]]` for several, since the fields of a document have no order. 1 is ascending. Values sort as null, numbers, strings, documents, arrays, ids, then bools, and a missing field counts as null. An array sorts by its smallest element going up and its largest going down, and an empty one comes before null going up. Equal values go by id, so `skip` and `limit` pages never overlap.
 - **`aggregate`** takes a `pipeline` list and replies with `docs`, cut off at the same reply size as `find`. A leading `$match` (and a `$sort`, `$skip` and `$limit` right after it) is run as a `find`, so indexes are used. `$group` takes `_id` as `null`, a path, an expression or a document of expressions, with `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`, `$addToSet` and `$count`. `$lookup` takes `from`, `localField`, `foreignField` and `as`, and is quick with an index on `foreignField`. `$sort` with more than one field is a list, as in `find`. A stage that has to hold documents (`$sort`, `$group`, and what comes before a `$lookup`) holds at most 100 MiB. Whole numbers stay whole in `$add`, `$subtract`, `$multiply` and `$sum`, and become floats if they would overflow.

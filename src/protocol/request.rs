@@ -52,7 +52,15 @@ pub enum Request {
     },
     CreateIndex {
         collection: String,
-        field: String,
+        fields: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        collection: String,
+        fields: Vec<String>,
+    },
+    ListIndexes {
+        collection: String,
     },
     Compact,
     Auth {
@@ -283,8 +291,18 @@ impl Request {
                     (false, false) => Err(Error::bad_request("delete needs an id or a filter")),
                 }
             }
-            "createIndex" =>
-                Ok(Request::CreateIndex { collection, field: take_text(&mut msg, "field")? }),
+            "createIndex" => {
+                let unique = match msg.fields.get("unique") {
+                    None => false,
+                    Some(Value::Bool(unique)) => *unique,
+                    Some(_) => {
+                        return Err(Error::bad_request("unique must be true or false"));
+                    }
+                };
+                Ok(Request::CreateIndex { collection, fields: index_fields(&mut msg)?, unique })
+            }
+            "dropIndex" => Ok(Request::DropIndex { collection, fields: index_fields(&mut msg)? }),
+            "listIndexes" => Ok(Request::ListIndexes { collection }),
             cmd => Err(Error::bad_request(format!("unknown command {}", shortened(cmd)))),
         }
     }
@@ -296,6 +314,7 @@ impl Request {
                 Request::Get { .. } |
                 Request::Count { .. } |
                 Request::Aggregate { .. } |
+                Request::ListIndexes { .. } |
                 Request::Users |
                 Request::Distinct { .. } |
                 Request::ListCollections
@@ -304,7 +323,10 @@ impl Request {
 
     pub fn needs(&self) -> Role {
         match self {
-            Request::Find { .. } | Request::Get { .. } | Request::Count { .. } => Role::Read,
+            | Request::Find { .. }
+            | Request::Get { .. }
+            | Request::Count { .. }
+            | Request::ListIndexes { .. } => Role::Read,
             Request::Distinct { .. } | Request::ListCollections => Role::Read,
             Request::Aggregate { .. } => Role::Read,
             | Request::Insert { .. }
@@ -316,10 +338,34 @@ impl Request {
             | Request::Update { .. }
             | Request::Delete { .. }
             | Request::DeleteMany { .. }
-            | Request::CreateIndex { .. } => Role::ReadWrite,
+            | Request::CreateIndex { .. }
+            | Request::DropIndex { .. } => Role::ReadWrite,
             _ => Role::Admin,
         }
     }
+}
+
+fn index_fields(msg: &mut Document) -> Result<Vec<String>, Error> {
+    let list = match msg.fields.remove("fields") {
+        None => {
+            return take_text(msg, "field").map(|field| vec![field]);
+        }
+        Some(Value::Array(list)) => list,
+        Some(_) => {
+            return Err(Error::bad_request("fields must be a list of text"));
+        }
+    };
+    if msg.fields.contains_key("field") {
+        return Err(Error::bad_request("an index takes field or fields, not both"));
+    }
+    list.into_iter()
+        .map(|item| {
+            match item {
+                Value::String(field) => Ok(field),
+                _ => Err(Error::bad_request("fields must be a list of text")),
+            }
+        })
+        .collect()
 }
 
 fn read_projection(msg: &Document) -> Result<Option<Projection>, Error> {
@@ -542,6 +588,21 @@ pub fn read(db: &Database, request: &Request) -> Document {
                 Ok(Err(e)) | Err(e) => error(&e),
             }
         }
+        Request::ListIndexes { collection } => {
+            let indexes = db
+                .list_indexes(collection)
+                .into_iter()
+                .map(|(fields, unique)| {
+                    let fields = fields.into_iter().map(Value::String).collect();
+                    Value::Document(
+                        Document::from_pairs(
+                            vec![("fields", Value::Array(fields)), ("unique", Value::Bool(unique))]
+                        )
+                    )
+                })
+                .collect();
+            ok("indexes", Value::Array(indexes))
+        }
         Request::Users => {
             let users = db
                 .users()
@@ -739,8 +800,14 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
                 Value::Int(count as i64),
             ))
         }
-        Request::CreateIndex { collection, field } => {
-            db.create_index_in(&collection, &field).map(|created| ("created", Value::Bool(created)))
+        Request::CreateIndex { collection, fields, unique } => {
+            db.create_index_in(&collection, &fields, unique).map(|created| (
+                "created",
+                Value::Bool(created),
+            ))
+        }
+        Request::DropIndex { collection, fields } => {
+            db.drop_index_in(&collection, &fields).map(|dropped| ("dropped", Value::Bool(dropped)))
         }
         _ => Err(Error::bad_request("not a write to a collection")),
     };
@@ -938,6 +1005,109 @@ mod tests {
         inserted_id(&mut db, r#"{"age":30}"#);
         let found = run(&mut db, r#"{"cmd":"find","collection":"users","filter":{"age":30}}"#);
         assert!(matches!(found.fields.get("docs"), Some(Value::Array(docs)) if docs.len() == 1));
+    }
+
+    fn listed(reply: &Document) -> Vec<(Vec<String>, bool)> {
+        let Some(Value::Array(indexes)) = reply.fields.get("indexes") else {
+            panic!("no indexes in the reply");
+        };
+        indexes
+            .iter()
+            .map(|index| {
+                let Value::Document(index) = index else {
+                    panic!("an index is a document");
+                };
+                let Some(Value::Array(fields)) = index.fields.get("fields") else {
+                    panic!("an index has fields");
+                };
+                let fields = fields
+                    .iter()
+                    .map(|field| to_json(field).trim_matches('"').to_string())
+                    .collect();
+                (fields, matches!(index.fields.get("unique"), Some(Value::Bool(true))))
+            })
+            .collect()
+    }
+
+    fn flag(reply: &Document, name: &str) -> bool {
+        matches!(reply.fields.get(name), Some(Value::Bool(true)))
+    }
+
+    #[test]
+    fn indexes_can_be_unique_or_compound_and_are_listed_and_dropped() {
+        let mut db = Database::new();
+        let make = |extra: &str| {
+            format!(r#"{{"cmd":"createIndex","collection":"users","fields":["a","b"]{}}}"#, extra)
+        };
+        let unique = make(r#","unique":true"#);
+
+        let reply = run(&mut db, &unique);
+        assert!(succeeded(&reply) && flag(&reply, "created"));
+        let reply = run(&mut db, &unique);
+        assert!(succeeded(&reply) && !flag(&reply, "created"));
+        assert_eq!(code(&run(&mut db, &make(""))), "invalid");
+        let one = r#"{"cmd":"createIndex","collection":"users","field":"c","unique":false}"#;
+        assert!(flag(&run(&mut db, one), "created"));
+        assert!(!flag(&run(&mut db, one), "created"));
+
+        let list = r#"{"cmd":"listIndexes","collection":"users"}"#;
+        let names = |names: &[&str]|
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+        assert_eq!(
+            listed(&run(&mut db, list)),
+            vec![(names(&["a", "b"]), true), (names(&["c"]), false)]
+        );
+        inserted_id(&mut db, r#"{"a":1,"b":2}"#);
+        let insert = r#"{"cmd":"insert","collection":"users","doc":{"a":1,"b":2}}"#;
+        assert_eq!(code(&run(&mut db, insert)), "duplicate_key");
+
+        let drop = r#"{"cmd":"dropIndex","collection":"users","fields":["a","b"]}"#;
+        assert!(flag(&run(&mut db, drop), "dropped"));
+        let reply = run(&mut db, drop);
+        assert!(succeeded(&reply) && !flag(&reply, "dropped"));
+        inserted_id(&mut db, r#"{"a":1,"b":2}"#);
+        let drop_one = r#"{"cmd":"dropIndex","collection":"users","field":"c"}"#;
+        assert!(flag(&run(&mut db, drop_one), "dropped"));
+        assert!(listed(&run(&mut db, list)).is_empty());
+        let nothing = run(&mut db, r#"{"cmd":"listIndexes","collection":"nope"}"#);
+        assert!(listed(&nothing).is_empty());
+        let missing = run(&mut db, r#"{"cmd":"dropIndex","collection":"nope","field":"a"}"#);
+        assert!(succeeded(&missing) && !flag(&missing, "dropped"));
+    }
+
+    #[test]
+    fn a_unique_index_cannot_be_made_over_duplicates_and_nothing_is_made() {
+        let mut db = Database::new();
+        inserted_id(&mut db, r#"{"a":1}"#);
+        inserted_id(&mut db, r#"{"a":1}"#);
+        let line = r#"{"cmd":"createIndex","collection":"users","field":"a","unique":true}"#;
+        assert_eq!(code(&run(&mut db, line)), "duplicate_key");
+        let list = run(&mut db, r#"{"cmd":"listIndexes","collection":"users"}"#);
+        assert!(
+            matches!(list.fields.get("indexes"), Some(Value::Array(found)) if found.is_empty())
+        );
+    }
+
+    #[test]
+    fn bad_index_requests_are_refused() {
+        let mut db = Database::new();
+        for line in [
+            r#"{"cmd":"createIndex","collection":"c","field":"a","fields":["a","b"]}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":"a"}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":["a",1]}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":[]}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":["a","a"]}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":["a","$b"]}"#,
+            r#"{"cmd":"createIndex","collection":"c","field":"a","unique":1}"#,
+            r#"{"cmd":"dropIndex","collection":"c"}"#,
+            r#"{"cmd":"dropIndex","collection":"c","fields":[]}"#,
+            r#"{"cmd":"listIndexes"}"#,
+        ] {
+            assert!(!succeeded(&run(&mut db, line)), "{}", line);
+        }
     }
 
     #[test]
@@ -1537,6 +1707,7 @@ mod tests {
             r#"{"cmd":"count","collection":"c"}"#,
             r#"{"cmd":"aggregate","collection":"c","pipeline":[]}"#,
             r#"{"cmd":"get","collection":"c","id":{"$oid":"000000000000000000000000"}}"#,
+            r#"{"cmd":"listIndexes","collection":"c"}"#,
         ] {
             assert_eq!(needs(line), Role::Read, "{}", line);
         }
@@ -1546,6 +1717,8 @@ mod tests {
             r#"{"cmd":"delete","collection":"c","filter":{}}"#,
             r#"{"cmd":"delete","collection":"c","id":{"$oid":"000000000000000000000000"}}"#,
             r#"{"cmd":"createIndex","collection":"c","field":"a"}"#,
+            r#"{"cmd":"createIndex","collection":"c","fields":["a","b"],"unique":true}"#,
+            r#"{"cmd":"dropIndex","collection":"c","field":"a"}"#,
         ] {
             assert_eq!(needs(line), Role::ReadWrite, "{}", line);
         }

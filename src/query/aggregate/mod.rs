@@ -54,6 +54,7 @@ pub fn named(stage: &str, error: Error) -> Error {
         Error::BadRequest(_) => Error::BadRequest(message),
         Error::Invalid(_) => Error::Invalid(message),
         Error::Duplicate(_) => Error::Duplicate(message),
+        Error::DuplicateKey(_) => Error::DuplicateKey(message),
         Error::Unauthorized(_) => Error::Unauthorized(message),
         Error::Limit(_) => Error::Limit(message),
         Error::Storage(_) => Error::Storage(message),

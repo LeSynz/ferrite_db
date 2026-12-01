@@ -1,6 +1,7 @@
 use std::collections::{ HashMap, HashSet };
 
-use super::index::{ Found, Index };
+use super::compound::{ Compound, Keys, Probe };
+use super::index::{ Found, Index, key_values };
 use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::fields::Name;
@@ -19,15 +20,31 @@ const SHRINK_ABOVE: usize = 1024;
 pub struct Collection {
     docs: HashMap<ObjectId, Document>,
     indexes: HashMap<String, Index>,
+    compounds: Vec<Compound>,
+    guarded: bool,
     names: HashSet<Name>,
 }
 
 impl Collection {
     pub fn new() -> Self {
-        Collection { docs: HashMap::new(), indexes: HashMap::new(), names: HashSet::new() }
+        Collection {
+            docs: HashMap::new(),
+            indexes: HashMap::new(),
+            compounds: Vec::new(),
+            guarded: false,
+            names: HashSet::new(),
+        }
     }
 
-    pub fn insert(&mut self, mut doc: Document) -> Result<ObjectId, Error> {
+    pub fn insert(&mut self, doc: Document) -> Result<ObjectId, Error> {
+        self.insert_with(doc, true)
+    }
+
+    pub fn replay_insert(&mut self, doc: Document) -> Result<ObjectId, Error> {
+        self.insert_with(doc, false)
+    }
+
+    fn insert_with(&mut self, mut doc: Document, enforce: bool) -> Result<ObjectId, Error> {
         doc.ensure_id();
 
         let id = match doc.fields.get("_id") {
@@ -42,11 +59,81 @@ impl Collection {
         }
 
         doc.fields.share_names(&mut self.names, NAMES_MAX);
+        let keys = if self.guarded { self.check_insert(&id, &doc, enforce)? } else { Vec::new() };
         for index in self.indexes.values_mut() {
             index.add(id, &doc);
         }
+        for (compound, keys) in self.compounds.iter_mut().zip(keys) {
+            compound.add(id, keys);
+        }
         self.docs.insert(id, doc);
         Ok(id)
+    }
+
+    fn check_insert(
+        &self,
+        id: &ObjectId,
+        doc: &Document,
+        enforce: bool
+    ) -> Result<Vec<Keys>, Error> {
+        if enforce {
+            self.check_unique_fields(id, doc)?;
+        }
+        let mut all = Vec::with_capacity(self.compounds.len());
+        for compound in &self.compounds {
+            let keys = match compound.keys(doc) {
+                Ok(keys) => keys,
+                Err(e) if enforce => {
+                    return Err(e);
+                }
+                Err(_) => Keys::default(),
+            };
+            if enforce && compound.unique() && compound.clash(id, &keys) {
+                return Err(duplicate_key(compound.fields()));
+            }
+            all.push(keys);
+        }
+        Ok(all)
+    }
+
+    fn check_unique_fields(&self, id: &ObjectId, doc: &Document) -> Result<(), Error> {
+        for index in self.indexes.values() {
+            if index.unique && self.clashes(index, id, doc) {
+                return Err(duplicate_key(&[index.field().to_string()]));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_unique(&self, id: &ObjectId, doc: &Document) -> Result<(), Error> {
+        self.check_unique_fields(id, doc)?;
+        for compound in &self.compounds {
+            let keys = compound.keys(doc)?;
+            if compound.unique() && compound.clash(id, &keys) {
+                return Err(duplicate_key(compound.fields()));
+            }
+        }
+        Ok(())
+    }
+
+    // the index only says who may share a key, so their keys are compared
+    fn clashes(&self, index: &Index, id: &ObjectId, doc: &Document) -> bool {
+        let field = index.field();
+        let (keys, _) = key_values(doc, field);
+        let shares = |other: &Document| {
+            let (theirs, _) = key_values(other, field);
+            keys.iter().any(|key| theirs.iter().any(|their| their.equals(key)))
+        };
+        keys.iter().any(|key| {
+            match index.holders(key) {
+                Some(ids) => {
+                    ids.iter()
+                        .filter(|other| *other != id)
+                        .any(|other| self.docs.get(other).is_some_and(&shares))
+                }
+                None => self.docs.iter().any(|(other, doc)| other != id && shares(doc)),
+            }
+        })
     }
 
     pub fn get(&self, id: &ObjectId) -> Option<&Document> {
@@ -57,6 +144,11 @@ impl Collection {
         let doc = self.docs.remove(id)?;
         for index in self.indexes.values_mut() {
             index.remove(id, &doc);
+        }
+        for compound in &mut self.compounds {
+            if let Ok(keys) = compound.keys(&doc) {
+                compound.remove(id, &keys);
+            }
         }
         self.shrink();
         Some(doc)
@@ -84,18 +176,105 @@ impl Collection {
         self.indexes.keys().map(|field| field.as_str())
     }
 
-    // false if the field already had an index
-    pub fn create_index(&mut self, field: &str) -> bool {
-        if self.indexes.contains_key(field) {
-            return false;
+    pub fn index_count(&self) -> usize {
+        self.indexes.len() + self.compounds.len()
+    }
+
+    pub fn index_specs(&self) -> Vec<(Vec<String>, bool)> {
+        let single = self.indexes
+            .values()
+            .map(|index| (vec![index.field().to_string()], index.unique));
+        let compound = self.compounds.iter().map(|c| (c.fields().to_vec(), c.unique()));
+        let mut specs: Vec<_> = single.chain(compound).collect();
+        specs.sort();
+        specs
+    }
+
+    pub fn create_index(&mut self, fields: &[String], unique: bool) -> Result<bool, Error> {
+        self.create_index_with(fields, unique, true)
+    }
+
+    pub fn replay_create_index(&mut self, fields: &[String], unique: bool) -> Result<bool, Error> {
+        self.create_index_with(fields, unique, false)
+    }
+
+    fn create_index_with(
+        &mut self,
+        fields: &[String],
+        unique: bool,
+        enforce: bool
+    ) -> Result<bool, Error> {
+        let existing = match fields {
+            [field] => self.indexes.get(field).map(|index| index.unique),
+            _ =>
+                self.compounds
+                    .iter()
+                    .find(|c| c.fields() == fields)
+                    .map(|c| c.unique()),
+        };
+        match existing {
+            Some(same) if same == unique => {
+                return Ok(false);
+            }
+            Some(_) => {
+                return Err(
+                    Error::invalid(
+                        format!(
+                            "an index on {} exists with another unique setting",
+                            fields.join(", ")
+                        )
+                    )
+                );
+            }
+            None => {}
         }
 
-        let mut index = Index::new(field);
-        for (id, doc) in &self.docs {
-            index.add(*id, doc);
+        if let [field] = fields {
+            let mut index = Index::new(field);
+            index.unique = unique;
+            for (id, doc) in &self.docs {
+                if unique && enforce && self.clashes(&index, id, doc) {
+                    return Err(duplicate_key(fields));
+                }
+                index.add(*id, doc);
+            }
+            self.indexes.insert(field.clone(), index);
+        } else {
+            let mut compound = Compound::new(fields.to_vec(), unique);
+            for (id, doc) in &self.docs {
+                let keys = match compound.keys(doc) {
+                    Ok(keys) => keys,
+                    Err(e) if enforce => {
+                        return Err(e);
+                    }
+                    Err(_) => Keys::default(),
+                };
+                if unique && enforce && compound.clash(id, &keys) {
+                    return Err(duplicate_key(fields));
+                }
+                compound.add(*id, keys);
+            }
+            self.compounds.push(compound);
         }
-        self.indexes.insert(field.to_string(), index);
-        true
+        self.guard();
+        Ok(true)
+    }
+
+    fn guard(&mut self) {
+        self.guarded = !self.compounds.is_empty() || self.indexes.values().any(|i| i.unique);
+    }
+
+    pub fn drop_index(&mut self, fields: &[String]) -> bool {
+        let dropped = match fields {
+            [field] => self.indexes.remove(field).is_some(),
+            _ => {
+                let before = self.compounds.len();
+                self.compounds.retain(|c| c.fields() != fields);
+                self.compounds.len() < before
+            }
+        };
+        self.guard();
+        dropped
     }
 
     #[cfg(test)]
@@ -107,6 +286,9 @@ impl Collection {
         let compiled = Filter::compile(filter)?;
         let plan = self.plan(filter);
         if let Some(found) = self.walk_index(&compiled, options, plan.as_ref())? {
+            return Ok(found);
+        }
+        if let Some(found) = self.walk_compound(&compiled, filter, options, plan.as_ref()) {
             return Ok(found);
         }
 
@@ -130,7 +312,7 @@ impl Collection {
         if !index.can_walk_in_order() {
             return Ok(None);
         }
-        let candidates = plan.and_then(|plan| self.estimate(plan.field, plan.condition));
+        let candidates = plan.and_then(|plan| self.plan_size(plan));
         let needed = options.skip.saturating_add(limit);
         if
             candidates.is_some_and(
@@ -166,6 +348,55 @@ impl Collection {
         Ok(Some(found))
     }
 
+    fn walk_compound(
+        &self,
+        filter: &Filter,
+        source: &Document,
+        options: &FindOptions,
+        plan: Option<&Plan>
+    ) -> Option<Vec<&Document>> {
+        let limit = options.limit?;
+        for compound in self.compounds.iter().filter(|c| c.can_walk_in_order()) {
+            let probe = compound.probe(source);
+            let Some(descending) = compound.sorts_as(&probe, &options.sort) else {
+                continue;
+            };
+            let needed = options.skip.saturating_add(limit);
+            let reached = compound.count(&probe, PROBE);
+            let candidates = plan
+                .and_then(|plan| self.plan_size(plan))
+                .map_or(reached, |n| n.min(reached));
+            if candidates.saturating_mul(candidates) <= needed.saturating_mul(self.docs.len()) {
+                return None;
+            }
+
+            let mut skip = options.skip;
+            let mut found = Vec::new();
+            if limit > 0 {
+                compound.in_order(
+                    &probe,
+                    descending,
+                    &mut (|id| {
+                        let Some(doc) = self.docs.get(id) else {
+                            return true;
+                        };
+                        if !filter.matches(doc) {
+                            return true;
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            return true;
+                        }
+                        found.push(doc);
+                        found.len() < limit
+                    })
+                );
+            }
+            return Some(found);
+        }
+        None
+    }
+
     pub fn count(&self, filter: &Document) -> Result<usize, Error> {
         if filter.fields.is_empty() {
             return Ok(self.docs.len());
@@ -187,6 +418,25 @@ impl Collection {
         update: &Document,
         limit: Option<usize>
     ) -> Result<Vec<ObjectId>, Error> {
+        self.update_with(filter, update, limit, true)
+    }
+
+    pub fn replay_update(
+        &mut self,
+        filter: &Document,
+        update: &Document,
+        limit: Option<usize>
+    ) -> Result<Vec<ObjectId>, Error> {
+        self.update_with(filter, update, limit, false)
+    }
+
+    fn update_with(
+        &mut self,
+        filter: &Document,
+        update: &Document,
+        limit: Option<usize>,
+        enforce: bool
+    ) -> Result<Vec<ObjectId>, Error> {
         validate_update(update)?;
         let mut changed = Vec::new();
         for (id, doc) in self.matching(filter, limit)? {
@@ -196,17 +446,44 @@ impl Collection {
         }
 
         let mut ids = Vec::with_capacity(changed.len());
+        let mut done = Vec::new();
         for (id, mut new_doc) in changed {
             new_doc.fields.share_names(&mut self.names, NAMES_MAX);
+            if self.guarded && enforce {
+                if let Err(e) = self.check_unique(&id, &new_doc) {
+                    self.undo(done);
+                    return Err(e);
+                }
+            }
             if let Some(slot) = self.docs.get_mut(&id) {
                 let old = std::mem::replace(slot, new_doc);
                 for index in self.indexes.values_mut() {
                     index.update(&id, &old, slot);
                 }
+                for compound in &mut self.compounds {
+                    compound.update(&id, &old, slot);
+                }
+                if self.guarded {
+                    done.push((id, old));
+                }
             }
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    fn undo(&mut self, done: Vec<(ObjectId, Document)>) {
+        for (id, old) in done.into_iter().rev() {
+            if let Some(slot) = self.docs.get_mut(&id) {
+                let new = std::mem::replace(slot, old);
+                for index in self.indexes.values_mut() {
+                    index.update(&id, &new, slot);
+                }
+                for compound in &mut self.compounds {
+                    compound.update(&id, &new, slot);
+                }
+            }
+        }
     }
 
     pub fn delete_many(
@@ -235,16 +512,35 @@ impl Collection {
     }
 
     // `doc` has to carry the id it replaces
-    pub fn replace(&mut self, id: &ObjectId, mut doc: Document) -> bool {
+    pub fn replace(&mut self, id: &ObjectId, doc: Document) -> Result<bool, Error> {
+        self.replace_with(id, doc, true)
+    }
+
+    pub fn replay_replace(&mut self, id: &ObjectId, doc: Document) -> Result<bool, Error> {
+        self.replace_with(id, doc, false)
+    }
+
+    fn replace_with(
+        &mut self,
+        id: &ObjectId,
+        mut doc: Document,
+        enforce: bool
+    ) -> Result<bool, Error> {
         doc.fields.share_names(&mut self.names, NAMES_MAX);
+        if self.guarded && enforce && self.docs.contains_key(id) {
+            self.check_unique(id, &doc)?;
+        }
         let Some(slot) = self.docs.get_mut(id) else {
-            return false;
+            return Ok(false);
         };
         let old = std::mem::replace(slot, doc);
         for index in self.indexes.values_mut() {
             index.update(id, &old, slot);
         }
-        true
+        for compound in &mut self.compounds {
+            compound.update(id, &old, slot);
+        }
+        Ok(true)
     }
 
     pub fn distinct(&self, field: &str, filter: &Document) -> Result<Vec<Value>, Error> {
@@ -263,7 +559,7 @@ impl Collection {
     }
 
     pub fn holds_nothing(&self) -> bool {
-        self.docs.is_empty() && self.indexes.is_empty()
+        self.docs.is_empty() && self.indexes.is_empty() && self.compounds.is_empty()
     }
 
     fn matching(
@@ -321,10 +617,46 @@ impl Collection {
     }
 
     fn plan<'a>(&self, filter: &'a Document) -> Option<Plan<'a>> {
+        let single = self.field_plan(filter);
+        if self.compounds.is_empty() {
+            return single;
+        }
+
+        // a compound index that fixes one condition finds what the index on that field finds, so it has to fix two
+        let single_size = single.as_ref().map(|plan| self.plan_size(plan).unwrap_or(usize::MAX));
+        let cap = single_size.map_or(PROBE, |size| size.min(PROBE));
+        let mut best: Option<(Plan, usize, usize)> = None;
+        for (index, compound) in self.compounds.iter().enumerate() {
+            let probe = compound.probe(filter);
+            if !probe.is_useful() || (single_size.is_some() && probe.covers() < 2) {
+                continue;
+            }
+            let (size, covers) = (compound.count(&probe, cap), probe.covers());
+            let better = match &best {
+                Some((_, best_size, best_covers)) => {
+                    size < *best_size || (size == *best_size && covers > *best_covers)
+                }
+                None => size < single_size.unwrap_or(usize::MAX),
+            };
+            if better {
+                best = Some((Plan::Compound { index, probe }, size, covers));
+            }
+        }
+        best.map(|(plan, _, _)| plan).or(single)
+    }
+
+    fn plan_size(&self, plan: &Plan) -> Option<usize> {
+        match plan {
+            Plan::Field { field, condition } => self.estimate(field, condition),
+            Plan::Compound { index, probe } => Some(self.compounds[*index].count(probe, PROBE)),
+        }
+    }
+
+    fn field_plan<'a>(&self, filter: &'a Document) -> Option<Plan<'a>> {
         let mut usable = filter.fields.iter().filter(|(name, _)| self.can_answer(name));
         let (field, condition) = usable.next()?;
         let Some(second) = usable.next() else {
-            return Some(Plan { field, condition });
+            return Some(Plan::Field { field, condition });
         };
 
         let mut best = None;
@@ -332,7 +664,7 @@ impl Collection {
         for (field, condition) in [(field, condition), second].into_iter().chain(usable) {
             if let Some(size) = self.estimate(field, condition) {
                 if size < best_size {
-                    best = Some(Plan { field, condition });
+                    best = Some(Plan::Field { field, condition });
                     best_size = size;
                 }
             }
@@ -381,7 +713,12 @@ impl Collection {
     }
 
     fn ids_for(&self, plan: &Plan) -> Option<Found<'_>> {
-        let (field, condition) = (plan.field, plan.condition);
+        let (field, condition) = match plan {
+            Plan::Field { field, condition } => (*field, *condition),
+            Plan::Compound { index, probe } => {
+                return Some(self.compounds[*index].ids(probe));
+            }
+        };
         if field == "_id" {
             match condition {
                 Value::ObjectId(id) => {
@@ -428,9 +765,19 @@ impl Collection {
     }
 }
 
-struct Plan<'a> {
-    field: &'a str,
-    condition: &'a Value,
+enum Plan<'a> {
+    Field {
+        field: &'a str,
+        condition: &'a Value,
+    },
+    Compound {
+        index: usize,
+        probe: Probe,
+    },
+}
+
+fn duplicate_key(fields: &[String]) -> Error {
+    Error::duplicate_key(format!("duplicate key in the unique index on {}", fields.join(", ")))
 }
 
 #[cfg(test)]
@@ -439,6 +786,10 @@ mod tests {
     use crate::query::find::Direction;
 
     impl Collection {
+        fn index(&mut self, field: &str) -> bool {
+            self.create_index(&[field.to_string()], false).unwrap()
+        }
+
         fn candidates(&self, filter: &Document) -> Option<Found<'_>> {
             self.ids_for(&self.plan(filter)?)
         }
@@ -450,6 +801,13 @@ mod tests {
         ) -> Result<Option<Vec<&Document>>, Error> {
             let compiled = Filter::compile(filter)?;
             self.walk_index(&compiled, options, self.plan(filter).as_ref())
+        }
+    }
+
+    fn plan_field<'a>(plan: &Plan<'a>) -> &'a str {
+        match plan {
+            Plan::Field { field, .. } => field,
+            Plan::Compound { .. } => "compound",
         }
     }
 
@@ -576,8 +934,8 @@ mod tests {
     fn index_gives_the_same_answers_as_a_scan() {
         let mut plain = Collection::new();
         let mut indexed = Collection::new();
-        indexed.create_index("age");
-        indexed.create_index("name");
+        indexed.index("age");
+        indexed.index("name");
 
         let ages = [
             Value::Int(10),
@@ -671,7 +1029,7 @@ mod tests {
     #[test]
     fn indexes_are_used_when_they_can_be() {
         let mut c = people();
-        c.create_index("name");
+        c.index("name");
 
         assert!(c.candidates(&eq("name", s("Sam"))).is_some());
         assert!(
@@ -681,7 +1039,7 @@ mod tests {
         );
         assert!(c.candidates(&eq("age", Value::Int(25))).is_none());
 
-        c.create_index("age");
+        c.index("age");
         let over = |n| eq("age", Value::Document(eq("$gt", Value::Int(n))));
         assert!(c.candidates(&over(18)).is_some());
         assert_eq!(c.find(&over(18), &FindOptions::default()).unwrap().len(), 2);
@@ -693,7 +1051,7 @@ mod tests {
     #[test]
     fn index_follows_updates_and_deletes() {
         let mut c = people();
-        c.create_index("age");
+        c.index("age");
 
         let filter = Document::from_pairs(vec![("age", gt(18))]);
         c.update(&filter, &inc_age(), None).unwrap();
@@ -739,8 +1097,8 @@ mod tests {
     #[test]
     fn index_can_be_made_after_the_data() {
         let mut c = people();
-        assert!(c.create_index("name"));
-        assert!(!c.create_index("name"));
+        assert!(c.index("name"));
+        assert!(!c.index("name"));
         assert!(c.has_index("name"));
         assert_eq!(
             c
@@ -778,7 +1136,7 @@ mod tests {
     #[test]
     fn bad_filter_is_an_error_even_when_nothing_can_match() {
         let mut c = people();
-        c.create_index("name");
+        c.index("name");
         let mut filter = eq("name", s("nobody"));
         filter.fields.insert(String::from("$nope"), Value::Int(1));
         assert!(c.find(&filter, &FindOptions::default()).is_err());
@@ -788,7 +1146,7 @@ mod tests {
     #[test]
     fn count_matches_find() {
         let mut c = people();
-        c.create_index("name");
+        c.index("name");
         assert_eq!(c.count(&Document::new()).unwrap(), 3);
         assert_eq!(c.count(&Document::from_pairs(vec![("age", gt(18))])).unwrap(), 2);
         assert_eq!(c.count(&eq("name", s("Sam"))).unwrap(), 1);
@@ -814,7 +1172,7 @@ mod tests {
     #[test]
     fn delete_many_removes_matches_and_keeps_indexes_right() {
         let mut c = people();
-        c.create_index("age");
+        c.index("age");
 
         let adults = Document::from_pairs(vec![("age", gt(18))]);
         let ids = c.delete_many(&adults, None).unwrap();
@@ -979,7 +1337,7 @@ mod tests {
     #[test]
     fn find_options_work_through_an_index() {
         let mut c = Collection::new();
-        c.create_index("n");
+        c.index("n");
         for i in 0..50 {
             c.insert(eq("n", Value::Int(i % 5))).unwrap();
         }
@@ -1000,8 +1358,8 @@ mod tests {
     fn an_index_on_a_path_gives_the_same_answers_as_a_scan() {
         let mut plain = Collection::new();
         let mut indexed = Collection::new();
-        indexed.create_index("address.zip");
-        indexed.create_index("address.city.name");
+        indexed.index("address.zip");
+        indexed.index("address.city.name");
 
         for zip in [5, 10, 10, 15, 20, 25, 30] {
             let mut doc = resident(zip, "n");
@@ -1044,7 +1402,7 @@ mod tests {
     #[test]
     fn an_index_on_a_path_follows_updates() {
         let mut c = Collection::new();
-        c.create_index("address.zip");
+        c.index("address.zip");
         c.insert(resident(10, "a")).unwrap();
         c.insert(resident(20, "b")).unwrap();
 
@@ -1093,7 +1451,7 @@ mod tests {
         let mut c = Collection::new();
         c.insert(resident(10, "a")).unwrap();
         c.insert(resident(20, "b")).unwrap();
-        c.create_index("address.zip");
+        c.index("address.zip");
         let over = eq("address.zip", Value::Document(eq("$gt", Value::Int(15))));
         assert_eq!(c.find(&over, &FindOptions::default()).unwrap().len(), 1);
         assert!(c.candidates(&over).is_some());
@@ -1157,7 +1515,7 @@ mod tests {
 
     fn pair_of(values: Vec<Value>) -> (Collection, Collection) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
-        indexed.create_index("v");
+        indexed.index("v");
 
         let mut docs: Vec<Document> = values
             .into_iter()
@@ -1305,8 +1663,8 @@ mod tests {
         assert!(indexed.find_in_index_order(&none, &two).unwrap().is_none());
 
         let mut c = Collection::new();
-        c.create_index("v");
-        c.create_index("g");
+        c.index("v");
+        c.index("g");
         for i in 0..1000 {
             let group = if i == 0 { 1 } else { 0 };
             c.insert(
@@ -1372,7 +1730,7 @@ mod tests {
     fn collections_with_arrays() -> (Collection, Collection) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in ["tags", "scores", "items.price", "one"] {
-            indexed.create_index(field);
+            indexed.index(field);
         }
 
         let docs = vec![
@@ -1570,7 +1928,7 @@ mod tests {
     #[test]
     fn sorting_through_an_index_still_works_when_values_are_arrays() {
         let mut c = Collection::new();
-        c.create_index("tags");
+        c.index("tags");
         for pairs in [
             vec![("tags", list(vec![s("b"), s("a")]))],
             vec![("tags", s("a"))],
@@ -1596,7 +1954,7 @@ mod tests {
     #[test]
     fn an_index_still_answers_for_ranges_over_values_it_cannot_sort() {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
-        indexed.create_index("v");
+        indexed.index("v");
         let mut sorted: Vec<ObjectId> = (0..6).map(|_| ObjectId::new()).collect();
         sorted.sort();
 
@@ -1671,7 +2029,7 @@ mod tests {
     fn indexed_equals_scan(fields: &[&str], docs: Vec<Document>, filters: Vec<Document>) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in fields {
-            indexed.create_index(field);
+            indexed.index(field);
         }
         for mut doc in docs {
             doc.ensure_id();
@@ -1697,7 +2055,7 @@ mod tests {
 
         indexed_equals_scan(&["arr"], vec![doc.clone(), scalar.clone()], vec![filter.clone()]);
         let mut c = Collection::new();
-        c.create_index("arr");
+        c.index("arr");
         c.insert(doc).unwrap();
         c.insert(scalar).unwrap();
         assert_eq!(c.find(&filter, &FindOptions::default()).unwrap().len(), 1);
@@ -1817,7 +2175,7 @@ mod tests {
     fn the_new_updates_keep_every_index_as_right_as_a_scan() {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in ["a", "tags", "n.v"] {
-            indexed.create_index(field);
+            indexed.index(field);
         }
         for mut doc in many_docs() {
             doc.ensure_id();
@@ -1917,7 +2275,7 @@ mod tests {
         indexed_equals_scan(&["d"], docs.clone(), filters);
 
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
-        indexed.create_index("d");
+        indexed.index("d");
         for mut doc in docs {
             doc.ensure_id();
             plain.insert(doc.clone()).unwrap();
@@ -1948,7 +2306,7 @@ mod tests {
     fn spread() -> (Collection, Collection) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in ["v", "g", "h"] {
-            indexed.create_index(field);
+            indexed.index(field);
         }
         for i in 0..1000i64 {
             let pairs = vec![
@@ -2032,12 +2390,12 @@ mod tests {
             for field in [first, second] {
                 filter.fields.insert(field, Value::Int(1));
             }
-            assert_eq!(indexed.plan(&filter).unwrap().field, "v");
+            assert_eq!(plan_field(&indexed.plan(&filter).unwrap()), "v");
         }
         let wide = eq("v", Value::Document(eq("$gte", Value::Int(0))));
         let mut filter = eq("g", Value::Int(2));
         filter.fields.insert("v", wide.fields["v"].clone());
-        assert_eq!(indexed.plan(&filter).unwrap().field, "g");
+        assert_eq!(plan_field(&indexed.plan(&filter).unwrap()), "g");
         assert_eq!(indexed.candidates(&filter).unwrap().count(), 25);
     }
 
@@ -2078,5 +2436,566 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    fn names(fields: &[&str]) -> Vec<String> {
+        fields
+            .iter()
+            .map(|field| field.to_string())
+            .collect()
+    }
+
+    fn ab(a: Value, b: Value, n: i64) -> Document {
+        Document::from_pairs(vec![("a", a), ("b", b), ("n", Value::Int(n))])
+    }
+
+    fn found(c: &Collection, filter: &Document, options: &FindOptions) -> Vec<String> {
+        c.find(filter, options)
+            .unwrap()
+            .iter()
+            .map(|doc| doc.id_field("_id").unwrap().to_string())
+            .collect()
+    }
+
+    fn pairs_of_every_kind() -> Vec<Document> {
+        let values = [
+            Value::Null,
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Int(2),
+            Value::Float(-0.5),
+            Value::Int(9007199254740992),
+            Value::Int(9007199254740993),
+            Value::Float(9007199254740992.0),
+            s("x"),
+            s("x\0y"),
+            s("y"),
+            s(""),
+            Value::Bool(true),
+            Value::Date(5),
+            Value::Document(eq("k", Value::Int(1))),
+        ];
+        let mut docs = Vec::new();
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                let mut doc = ab(a.clone(), b.clone(), (i * 100 + j) as i64);
+                doc.ensure_id();
+                docs.push(doc);
+            }
+        }
+        let mut only_a = Document::from_pairs(vec![("a", Value::Int(1)), ("n", Value::Int(-1))]);
+        only_a.ensure_id();
+        let mut nothing = Document::from_pairs(vec![("n", Value::Int(-2))]);
+        nothing.ensure_id();
+        docs.push(only_a);
+        docs.push(nothing);
+        docs
+    }
+
+    fn range(ops: Vec<(&str, Value)>) -> Value {
+        Value::Document(Document::from_pairs(ops))
+    }
+
+    #[test]
+    fn a_compound_index_gives_the_same_answers_as_a_scan() {
+        let mut plain = Collection::new();
+        let mut indexed = Collection::new();
+        for doc in pairs_of_every_kind() {
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        indexed.create_index(&names(&["a", "b"]), false).unwrap();
+
+        let both = |a: Value, b: Value| Document::from_pairs(vec![("a", a), ("b", b)]);
+        let mut filters = vec![
+            Document::new(),
+            eq("a", Value::Int(1)),
+            eq("a", Value::Float(1.0)),
+            eq("a", Value::Null),
+            eq("a", s("x")),
+            eq("a", s("x\0y")),
+            eq("a", Value::Int(9007199254740993)),
+            eq("a", Value::Float(9007199254740992.0)),
+            eq("a", Value::Document(eq("k", Value::Float(1.0)))),
+            eq("a", Value::Array(vec![])),
+            eq("b", Value::Int(1)),
+            both(Value::Int(1), Value::Int(2)),
+            both(Value::Int(1), Value::Null),
+            both(Value::Null, Value::Null),
+            both(s("x"), s("y")),
+            both(Value::Int(9007199254740992), Value::Int(9007199254740993)),
+            both(Value::Int(1), range(vec![("$gt", Value::Int(1))])),
+            both(Value::Int(1), range(vec![("$gte", Value::Int(1)), ("$lt", Value::Int(2))])),
+            both(Value::Int(1), range(vec![("$lt", s("x"))])),
+            both(s("x"), range(vec![("$gte", s("x")), ("$lte", s("x\0y"))])),
+            both(Value::Int(1), range(vec![("$gt", Value::Int(5)), ("$lt", Value::Int(0))])),
+            both(Value::Int(1), range(vec![("$gt", Value::Int(0)), ("$lt", s("z"))])),
+            both(Value::Int(1), range(vec![("$gt", Value::Null)])),
+            both(Value::Int(1), range(vec![("$gt", Value::Float(f64::NAN))])),
+            both(Value::Int(1), range(vec![("$gte", Value::Bool(false))])),
+            both(Value::Int(1), range(vec![("$gte", Value::Date(1))])),
+            both(Value::Int(1), range(vec![("$ne", Value::Int(2))])),
+            both(Value::Int(1), range(vec![("$in", Value::Array(vec![Value::Int(1)]))])),
+            eq("a", range(vec![("$gt", Value::Int(0))])),
+            eq("a", range(vec![("$gte", Value::Int(9007199254740993))])),
+            eq("a", range(vec![("$lt", Value::Int(9007199254740993))])),
+            eq("a", range(vec![("$gt", s("")), ("$lte", s("x"))])),
+            eq("a", range(vec![("$gte", Value::Date(5))])),
+            eq("a", range(vec![("$gt", Value::Float(f64::NEG_INFINITY))])),
+            eq("a", range(vec![("$in", Value::Array(vec![Value::Int(1), s("x")]))]))
+        ];
+        let mut with_n = both(Value::Int(1), range(vec![("$gt", Value::Null)]));
+        with_n.fields.insert("n", gt(100));
+        filters.push(with_n);
+
+        for filter in &filters {
+            let options = FindOptions::default();
+            assert_eq!(
+                ids(plain.find(filter, &options).unwrap()),
+                ids(indexed.find(filter, &options).unwrap())
+            );
+            assert_eq!(plain.count(filter).unwrap(), indexed.count(filter).unwrap());
+        }
+        assert!(indexed.candidates(&eq("a", Value::Int(1))).is_some());
+        assert!(indexed.candidates(&eq("b", Value::Int(1))).is_none());
+        assert!(indexed.candidates(&eq("a", Value::Array(vec![]))).is_none());
+    }
+
+    #[test]
+    fn a_sort_through_a_compound_index_gives_what_a_sort_gives() {
+        let mut plain = Collection::new();
+        let mut indexed = Collection::new();
+        for doc in pairs_of_every_kind() {
+            let has_document = |name: &str|
+                matches!(doc.fields.get(name), Some(Value::Document(_)));
+            if has_document("a") || has_document("b") {
+                continue;
+            }
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        indexed.create_index(&names(&["a", "b"]), false).unwrap();
+
+        let sorted = |fields: &[&str], way: Direction, skip: usize, limit: usize| FindOptions {
+            sort: fields
+                .iter()
+                .map(|field| (field.to_string(), way))
+                .collect(),
+            skip,
+            limit: Some(limit),
+        };
+        let mut a_one = eq("a", Value::Int(1));
+        a_one.fields.insert("n", gt(-5));
+        let filters = vec![
+            Document::new(),
+            eq("a", Value::Int(1)),
+            eq("a", s("x")),
+            eq("a", Value::Null),
+            eq("a", Value::Int(7)),
+            a_one,
+            eq("a", range(vec![("$gt", Value::Int(0))]))
+        ];
+        for filter in &filters {
+            for way in [Direction::Ascending, Direction::Descending] {
+                for (skip, limit) in [
+                    (0, 1),
+                    (0, 2),
+                    (3, 2),
+                    (0, 5),
+                    (3, 4),
+                    (0, 1000),
+                    (200, 7),
+                    (0, 0),
+                ] {
+                    for fields in [&["a", "b"][..], &["b"][..]] {
+                        let options = sorted(fields, way, skip, limit);
+                        assert_eq!(
+                            found(&plain, filter, &options),
+                            found(&indexed, filter, &options),
+                            "{:?} {:?}",
+                            fields,
+                            way
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_page_of_a_big_group_is_read_off_the_compound_index() {
+        let mut c = Collection::new();
+        c.create_index(&names(&["a", "b"]), false).unwrap();
+        for n in 0..1000 {
+            c.insert(ab(Value::Int(n % 2), Value::Int((n / 2) % 7), n)).unwrap();
+        }
+        let options = |fields: &[&str]| FindOptions {
+            sort: fields
+                .iter()
+                .map(|field| (field.to_string(), Direction::Descending))
+                .collect(),
+            limit: Some(5),
+            ..FindOptions::default()
+        };
+        let filter = eq("a", Value::Int(1));
+        let compiled = Filter::compile(&filter).unwrap();
+        let plan = c.plan(&filter);
+        let walked = c.walk_compound(&compiled, &filter, &options(&["b"]), plan.as_ref()).unwrap();
+        assert_eq!(walked.len(), 5);
+        assert!(walked.iter().all(|doc| doc.fields.get("b") == Some(&Value::Int(6))));
+        assert!(
+            c.walk_compound(&compiled, &filter, &options(&["a", "b"]), plan.as_ref()).is_none()
+        );
+        assert!(c.walk_compound(&compiled, &filter, &options(&["n"]), plan.as_ref()).is_none());
+
+        let mut with_n = filter.clone();
+        with_n.fields.insert("n", gt(900));
+        let page = c.find(&with_n, &options(&["b"])).unwrap();
+        assert_eq!(page.len(), 5);
+        assert!(page.iter().all(|doc| doc.fields.get("b") == Some(&Value::Int(6))));
+    }
+
+    #[test]
+    fn a_compound_index_over_an_array_finds_each_document_once() {
+        let mut plain = Collection::new();
+        let mut indexed = Collection::new();
+        let tags = |items: Vec<Value>| Value::Array(items);
+        let docs = vec![
+            ab(Value::Int(1), tags(vec![s("x"), s("y"), s("x")]), 1),
+            ab(Value::Int(1), tags(vec![s("y")]), 2),
+            ab(Value::Int(2), tags(vec![s("x")]), 3),
+            ab(Value::Int(1), tags(vec![]), 4),
+            ab(Value::Int(1), s("x"), 5),
+            ab(tags(vec![Value::Int(1), Value::Int(9)]), s("y"), 6),
+            ab(Value::Int(1), Value::Null, 7)
+        ];
+        for mut doc in docs {
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        indexed.create_index(&names(&["a", "b"]), false).unwrap();
+
+        let a_one = |b: Value| Document::from_pairs(vec![("a", Value::Int(1)), ("b", b)]);
+        let filters = vec![
+            eq("a", Value::Int(1)),
+            eq("a", Value::Int(9)),
+            a_one(s("x")),
+            a_one(s("y")),
+            a_one(range(vec![("$gte", s("x"))])),
+            a_one(range(vec![("$gt", s("a")), ("$lt", s("b"))])),
+            eq("a", range(vec![("$gt", Value::Int(1)), ("$lt", Value::Int(5))])),
+            eq("a", range(vec![("$gt", Value::Int(2)), ("$lt", Value::Int(5))]))
+        ];
+        for filter in &filters {
+            let options = FindOptions::default();
+            assert_eq!(
+                ids(plain.find(filter, &options).unwrap()),
+                ids(indexed.find(filter, &options).unwrap())
+            );
+        }
+        let by_b = FindOptions {
+            sort: vec![(String::from("b"), Direction::Ascending)],
+            limit: Some(3),
+            ..FindOptions::default()
+        };
+        assert_eq!(
+            found(&plain, &eq("a", Value::Int(1)), &by_b),
+            found(&indexed, &eq("a", Value::Int(1)), &by_b)
+        );
+    }
+
+    #[test]
+    fn a_compound_index_refuses_two_arrays_in_one_document() {
+        let mut c = Collection::new();
+        let list = |n: i64| Value::Array(vec![Value::Int(n)]);
+        c.insert(ab(list(1), Value::Int(1), 1)).unwrap();
+        c.insert(ab(Value::Int(1), list(2), 2)).unwrap();
+        c.insert(ab(list(1), list(2), 3)).unwrap();
+        assert!(c.create_index(&names(&["a", "b"]), false).is_err());
+        assert!(c.create_index(&names(&["n", "b"]), false).unwrap());
+        assert_eq!(c.index_count(), 1);
+
+        let mut c = Collection::new();
+        c.create_index(&names(&["a", "b"]), false).unwrap();
+        c.insert(ab(list(1), Value::Int(1), 1)).unwrap();
+        let error = c.insert(ab(list(1), list(2), 2)).unwrap_err();
+        assert!(error.message().contains("parallel arrays"));
+        assert_eq!(c.len(), 1);
+
+        let set_b = Document::from_pairs(vec![("$set", Value::Document(eq("b", list(3))))]);
+        assert!(c.update(&Document::new(), &set_b, None).is_err());
+        let found = c.find(&eq("b", Value::Int(1)), &FindOptions::default()).unwrap();
+        assert_eq!(found.len(), 1);
+    }
+
+    fn unique(c: &mut Collection, fields: &[&str]) {
+        assert!(c.create_index(&names(fields), true).unwrap());
+    }
+
+    fn taken(result: Result<ObjectId, Error>) -> bool {
+        matches!(result, Err(Error::DuplicateKey(_)))
+    }
+
+    fn taken_update(result: Result<Vec<ObjectId>, Error>) -> bool {
+        matches!(result, Err(Error::DuplicateKey(_)))
+    }
+
+    fn set(name: &str, value: Value) -> Document {
+        Document::from_pairs(vec![("$set", Value::Document(eq(name, value)))])
+    }
+
+    #[test]
+    fn a_unique_index_refuses_a_second_document_with_the_key() {
+        let mut c = Collection::new();
+        unique(&mut c, &["email"]);
+        c.insert(eq("email", s("a@x"))).unwrap();
+        c.insert(eq("email", s("b@x"))).unwrap();
+        assert!(taken(c.insert(eq("email", s("a@x")))));
+        assert_eq!(c.len(), 2);
+
+        c.insert(eq("email", Value::Int(1))).unwrap();
+        assert!(taken(c.insert(eq("email", Value::Float(1.0)))));
+        c.insert(eq("email", Value::Document(eq("k", Value::Int(1))))).unwrap();
+        assert!(taken(c.insert(eq("email", Value::Document(eq("k", Value::Float(1.0)))))));
+        c.insert(eq("email", Value::Int(9007199254740992))).unwrap();
+        c.insert(eq("email", Value::Int(9007199254740993))).unwrap();
+        assert!(taken(c.insert(eq("email", Value::Float(9007199254740992.0)))));
+        assert_eq!(c.len(), 6);
+
+        let a = c
+            .find(&eq("email", s("a@x")), &FindOptions::default())
+            .unwrap()[0]
+            .id_field("_id")
+            .unwrap();
+        c.delete(&a);
+        c.insert(eq("email", s("a@x"))).unwrap();
+    }
+
+    #[test]
+    fn a_missing_field_is_one_null_key() {
+        let mut c = Collection::new();
+        unique(&mut c, &["email"]);
+        c.insert(eq("name", s("one"))).unwrap();
+        assert!(taken(c.insert(eq("name", s("two")))));
+        assert!(taken(c.insert(eq("email", Value::Null))));
+        c.insert(eq("email", s("a"))).unwrap();
+
+        let mut c = Collection::new();
+        unique(&mut c, &["email"]);
+        c.insert(eq("email", Value::Null)).unwrap();
+        assert!(taken(c.insert(Document::new())));
+    }
+
+    #[test]
+    fn a_unique_index_looks_across_documents_and_not_inside_one() {
+        let mut c = Collection::new();
+        unique(&mut c, &["tags"]);
+        let list = |items: &[&str]|
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| s(item))
+                    .collect()
+            );
+        c.insert(eq("tags", list(&["a", "a", "b"]))).unwrap();
+        assert!(taken(c.insert(eq("tags", list(&["b", "c"])))));
+        assert!(taken(c.insert(eq("tags", s("a")))));
+        c.insert(eq("tags", list(&["c"]))).unwrap();
+        c.insert(eq("tags", list(&[]))).unwrap();
+        assert!(taken(c.insert(eq("tags", list(&[])))));
+
+        let mut c = Collection::new();
+        unique(&mut c, &["items.sku"]);
+        let item = |sku: &str| Value::Document(eq("sku", s(sku)));
+        c.insert(eq("items", Value::Array(vec![item("1"), item("2")]))).unwrap();
+        assert!(taken(c.insert(eq("items", Value::Array(vec![item("3"), item("2")])))));
+    }
+
+    fn pairs_of_k_and_n(c: &Collection) -> Vec<(i64, i64)> {
+        let mut pairs: Vec<(i64, i64)> = c
+            .docs()
+            .map(|doc| {
+                match (doc.fields.get("k"), doc.fields.get("n")) {
+                    (Some(Value::Int(k)), Some(Value::Int(n))) => (*k, *n),
+                    _ => (0, 0),
+                }
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[test]
+    fn an_update_that_makes_a_duplicate_changes_nothing() {
+        let mut c = Collection::new();
+        unique(&mut c, &["k"]);
+        c.index("n");
+        c.create_index(&names(&["n", "k"]), false).unwrap();
+        for n in 1..=4 {
+            let doc = Document::from_pairs(vec![("k", Value::Int(n)), ("n", Value::Int(n))]);
+            c.insert(doc).unwrap();
+        }
+        let state = pairs_of_k_and_n(&c);
+
+        let inc = |name: &str|
+            Document::from_pairs(vec![("$inc", Value::Document(eq(name, Value::Int(1))))]);
+        assert!(taken_update(c.update(&Document::new(), &inc("k"), None)));
+        assert_eq!(pairs_of_k_and_n(&c), state);
+
+        let from_three = Document::from_pairs(vec![("n", gt(2))]);
+        assert!(taken_update(c.update(&from_three, &set("k", Value::Int(2)), None)));
+        assert_eq!(pairs_of_k_and_n(&c), state);
+        for n in 1..=4 {
+            let by_k = c.find(&eq("k", Value::Int(n)), &FindOptions::default()).unwrap();
+            assert_eq!(by_k.len(), 1);
+            let by_n = c.find(&eq("n", Value::Int(n)), &FindOptions::default()).unwrap();
+            assert_eq!(by_n.len(), 1);
+        }
+        let both = Document::from_pairs(vec![("n", Value::Int(1)), ("k", Value::Int(1))]);
+        assert!(c.candidates(&both).is_some());
+        assert_eq!(c.find(&both, &FindOptions::default()).unwrap().len(), 1);
+
+        assert_eq!(c.update(&Document::new(), &inc("n"), None).unwrap().len(), 4);
+        let one = eq("n", Value::Int(2));
+        assert_eq!(
+            c
+                .update(&one, &set("k", Value::Int(5)), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            c
+                .find(&eq("k", Value::Int(1)), &FindOptions::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(taken_update(c.update(&eq("n", Value::Int(3)), &set("k", Value::Int(5)), None)));
+    }
+
+    #[test]
+    fn a_unique_index_cannot_be_made_over_duplicates() {
+        let mut c = Collection::new();
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        assert!(matches!(c.create_index(&names(&["k"]), true), Err(Error::DuplicateKey(_))));
+        assert_eq!(c.index_count(), 0);
+        assert!(c.insert(eq("k", Value::Int(1))).is_ok());
+
+        assert!(matches!(c.create_index(&names(&["k", "n"]), true), Err(Error::DuplicateKey(_))));
+        assert!(matches!(c.create_index(&names(&["n"]), true), Err(Error::DuplicateKey(_))));
+        assert_eq!(c.index_count(), 0);
+        assert!(c.create_index(&names(&["k", "_id"]), true).unwrap());
+    }
+
+    #[test]
+    fn a_unique_compound_index_looks_at_all_the_fields() {
+        let mut c = Collection::new();
+        unique(&mut c, &["a", "b"]);
+        c.insert(ab(Value::Int(1), Value::Int(1), 1)).unwrap();
+        c.insert(ab(Value::Int(1), Value::Int(2), 2)).unwrap();
+        c.insert(ab(Value::Int(2), Value::Int(1), 3)).unwrap();
+        assert!(taken(c.insert(ab(Value::Int(1), Value::Float(2.0), 4))));
+        c.insert(Document::from_pairs(vec![("a", Value::Int(1))])).unwrap();
+        let null_b = Document::from_pairs(vec![("a", Value::Int(1)), ("b", Value::Null)]);
+        assert!(taken(c.insert(null_b)));
+        assert!(taken(c.insert(ab(Value::Int(1), Value::Int(1), 5))));
+
+        assert!(taken_update(c.update(&eq("n", Value::Int(2)), &set("b", Value::Int(1)), None)));
+        assert_eq!(
+            c
+                .update(&eq("n", Value::Int(2)), &set("b", Value::Int(3)), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        c.insert(ab(Value::Int(1), Value::Int(2), 6)).unwrap();
+    }
+
+    #[test]
+    fn the_same_fields_with_another_unique_setting_is_an_error() {
+        let mut c = Collection::new();
+        assert!(c.create_index(&names(&["a"]), false).unwrap());
+        assert!(!c.create_index(&names(&["a"]), false).unwrap());
+        assert!(c.create_index(&names(&["a"]), true).is_err());
+        assert!(c.create_index(&names(&["a", "b"]), true).unwrap());
+        assert!(!c.create_index(&names(&["a", "b"]), true).unwrap());
+        assert!(c.create_index(&names(&["a", "b"]), false).is_err());
+        assert!(c.create_index(&names(&["b", "a"]), false).unwrap());
+        assert_eq!(
+            c.index_specs(),
+            vec![(names(&["a"]), false), (names(&["a", "b"]), true), (names(&["b", "a"]), false)]
+        );
+    }
+
+    #[test]
+    fn a_dropped_index_is_gone_and_its_constraint_with_it() {
+        let mut c = Collection::new();
+        unique(&mut c, &["k"]);
+        unique(&mut c, &["k", "n"]);
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        assert!(taken(c.insert(eq("k", Value::Int(1)))));
+
+        assert!(c.drop_index(&names(&["k"])));
+        assert!(!c.drop_index(&names(&["k"])));
+        assert!(taken(c.insert(eq("k", Value::Int(1)))));
+        assert!(c.drop_index(&names(&["k", "n"])));
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        assert_eq!(c.index_count(), 0);
+        assert!(!c.guarded);
+    }
+
+    #[test]
+    fn replaying_never_refuses_for_a_key() {
+        let mut c = Collection::new();
+        c.replay_create_index(&names(&["k"]), true).unwrap();
+        c.replay_create_index(&names(&["k", "n"]), true).unwrap();
+        c.replay_insert(eq("k", Value::Int(1))).unwrap();
+        c.replay_insert(eq("k", Value::Int(1))).unwrap();
+        assert_eq!(c.len(), 2);
+        c.replay_update(&Document::new(), &set("k", Value::Int(2)), None).unwrap();
+        assert_eq!(
+            c
+                .find(&eq("k", Value::Int(2)), &FindOptions::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(taken(c.insert(eq("k", Value::Int(2)))));
+
+        let mut c = Collection::new();
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        c.insert(eq("k", Value::Int(1))).unwrap();
+        assert!(c.replay_create_index(&names(&["k"]), true).unwrap());
+        assert!(c.replay_create_index(&names(&["k", "n"]), true).unwrap());
+    }
+
+    #[test]
+    fn the_plan_uses_a_compound_index_when_it_beats_the_single_ones() {
+        let mut c = Collection::new();
+        for n in 0..2000 {
+            c.insert(ab(Value::Int(n % 4), Value::Int(n % 50), n)).unwrap();
+        }
+        c.index("a");
+        c.index("n");
+        c.create_index(&names(&["a", "b"]), false).unwrap();
+        let which = |filter: &Document| {
+            match c.plan(filter) {
+                Some(Plan::Field { field, .. }) => field.to_string(),
+                Some(Plan::Compound { .. }) => String::from("a, b"),
+                None => String::from("none"),
+            }
+        };
+
+        assert_eq!(which(&eq("a", Value::Int(1))), "a");
+        let both = Document::from_pairs(vec![("a", Value::Int(1)), ("b", Value::Int(1))]);
+        assert_eq!(which(&both), "a, b");
+        let mut with_n = both.clone();
+        with_n.fields.insert("n", Value::Int(1));
+        assert_eq!(which(&with_n), "n");
+        let in_range = Document::from_pairs(vec![("a", Value::Int(1)), ("b", gt(40))]);
+        assert_eq!(which(&in_range), "a, b");
+        assert_eq!(which(&eq("b", Value::Int(2))), "none");
     }
 }

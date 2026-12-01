@@ -1164,7 +1164,7 @@ fn a_collection_that_is_busy_does_not_hold_up_another() {
         other.insert_in("free", json(r#"{"a":2}"#)).unwrap();
         other.update_in("free", &json(r#"{"a":1}"#), &json(r#"{"$inc":{"a":10}}"#), None).unwrap();
         other.delete_many_in("free", &json(r#"{"a":2}"#), None).unwrap();
-        other.create_index_in("free", "a").unwrap();
+        other.create_index_in("free", &[String::from("a")], false).unwrap();
         assert_eq!(other.count("free", &Document::new()).unwrap(), 1);
         let found = other.find("free", &Document::new(), &FindOptions::default()).unwrap();
         assert!(matches!(found[0].get_path("a"), Some(Value::Int(11))));
@@ -1296,7 +1296,13 @@ fn a_full_database_takes_deletes_and_nothing_that_grows_it() {
     assert_eq!(db.insert_in("users", person(31)).unwrap_err().code(), "limit");
     let update = db.update_in("users", &Document::new(), &add_to_age(1), None);
     assert_eq!(update.unwrap_err().code(), "limit");
-    assert_eq!(db.create_index_in("users", "age").unwrap_err().code(), "limit");
+    assert_eq!(
+        db
+            .create_index_in("users", &[String::from("age")], false)
+            .unwrap_err()
+            .code(),
+        "limit"
+    );
     assert_eq!(db.upsert("users", &age_over(100), &add_to_age(1)).unwrap_err().code(), "limit");
     assert!(db.get("users", &id).is_some());
     assert!(db.delete_in("users", &id).unwrap());
@@ -1875,7 +1881,13 @@ fn a_log_of_the_entries_from_before_the_new_ones_still_replays() {
         let doc = |id: ObjectId, n: i64| {
             Document::from_pairs(vec![("_id", Value::ObjectId(id)), ("n", Value::Int(n))])
         };
-        log.append(&(Entry::CreateIndex { collection: c(), field: String::from("n") })).unwrap();
+        log.append(
+            &(Entry::CreateIndex {
+                collection: c(),
+                fields: vec![String::from("n")],
+                unique: false,
+            })
+        ).unwrap();
         log.append(&(Entry::Insert { collection: c(), doc: doc(id, 1) })).unwrap();
         log.append(&(Entry::Insert { collection: c(), doc: doc(gone, 2) })).unwrap();
         let update = Entry::Update {
@@ -1892,5 +1904,223 @@ fn a_log_of_the_entries_from_before_the_new_ones_still_replays() {
     assert_eq!(ids_of(&db, r#"{"n":6}"#), vec![id]);
     assert_eq!(db.count("c", &json("{}")).unwrap(), 1);
     assert!(db.collections["c"].read().unwrap().has_index("n"));
+    fs::remove_file(&path).unwrap();
+}
+
+fn fields(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+fn row(a: i64, b: i64) -> Document {
+    Document::from_pairs(vec![("a", Value::Int(a)), ("b", Value::Int(b))])
+}
+
+fn made(db: &Database, names: &[&str], unique: bool) -> bool {
+    db.create_index_in("c", &fields(names), unique).unwrap()
+}
+
+#[test]
+fn unique_and_compound_indexes_survive_a_restart_and_a_compaction() {
+    let path = temp_log("index_kinds");
+
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.ensure_collection("c");
+        assert!(made(&db, &["a"], true));
+        assert!(made(&db, &["b"], false));
+        assert!(made(&db, &["a", "b"], false));
+        assert!(made(&db, &["b", "a"], true));
+        assert!(made(&db, &["a", "b", "x"], false));
+        assert!(db.drop_index_in("c", &fields(&["a", "b", "x"])).unwrap());
+        assert!(!db.drop_index_in("c", &fields(&["a", "b", "x"])).unwrap());
+        assert!(db.drop_index_in("c", &fields(&["b"])).unwrap());
+        db.insert("c", row(1, 1)).unwrap();
+        db.insert("c", row(2, 1)).unwrap();
+        assert!(db.insert("c", row(1, 5)).is_err());
+    }
+
+    let expected = vec![
+        (fields(&["a"]), true),
+        (fields(&["a", "b"]), false),
+        (fields(&["b", "a"]), true)
+    ];
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.list_indexes("c"), expected);
+    assert_eq!(db.insert("c", row(1, 9)).unwrap_err().code(), "duplicate_key");
+    db.insert("c", row(3, 1)).unwrap();
+    assert_eq!(count(&db, "c"), 3);
+
+    db.compact().unwrap();
+    assert_eq!(db.list_indexes("c"), expected);
+    drop(db);
+
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.list_indexes("c"), expected);
+    assert_eq!(db.insert("c", row(3, 2)).unwrap_err().code(), "duplicate_key");
+    assert_eq!(count(&db, "c"), 3);
+    assert!(db.drop_index_in("c", &fields(&["a"])).unwrap());
+    db.insert("c", row(3, 7)).unwrap();
+    db.compact().unwrap();
+    drop(db);
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(
+        db.list_indexes("c"),
+        vec![(fields(&["a", "b"]), false), (fields(&["b", "a"]), true)]
+    );
+    assert_eq!(count(&db, "c"), 4);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_refused_write_is_not_logged() {
+    let path = temp_log("refused");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    db.ensure_collection("c");
+    made(&db, &["a"], true);
+    db.insert("c", row(1, 1)).unwrap();
+    db.insert("c", row(2, 1)).unwrap();
+    let logged = db.log_len();
+
+    assert!(db.insert("c", row(1, 2)).is_err());
+    let set = |a: i64| {
+        let set = Document::from_pairs(vec![("a", Value::Int(a))]);
+        Document::from_pairs(vec![("$set", Value::Document(set))])
+    };
+    assert_eq!(
+        db.update("c", &Document::new(), &set(5), None).unwrap_err().code(),
+        "duplicate_key"
+    );
+    let upsert = Document::from_pairs(vec![("a", Value::Int(1))]);
+    assert!(db.upsert("c", &upsert, &set(2)).is_err());
+    assert!(db.upsert("c", &Document::from_pairs(vec![("a", Value::Int(7))]), &set(2)).is_err());
+    assert_eq!(db.log_len(), logged);
+    assert!(db.create_index("c", "a").is_err());
+    assert!(!db.create_index("c", "b").is_err());
+    drop(db);
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(count(&db, "c"), 2);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_unique_index_over_duplicates_in_the_log_still_opens() {
+    let path = temp_log("replay_duplicates");
+
+    {
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+        let create = |names: &[&str]| Entry::CreateIndex {
+            collection: String::from("c"),
+            fields: fields(names),
+            unique: true,
+        };
+        let insert = |a: i64| Entry::Insert { collection: String::from("c"), doc: row(a, 1) };
+        log.append(&create(&["a"])).unwrap();
+        log.append(&create(&["b", "a"])).unwrap();
+        log.append(&insert(1)).unwrap();
+        log.append(&insert(1)).unwrap();
+        log.append(&insert(2)).unwrap();
+        log.append(&create(&["a", "b"])).unwrap();
+        let update = Entry::Update {
+            collection: String::from("c"),
+            filter: Document::new(),
+            update: Document::from_pairs(
+                vec![("$set", Value::Document(Document::from_pairs(vec![("a", Value::Int(7))])))]
+            ),
+        };
+        log.append(&update).unwrap();
+    }
+
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(count(&db, "c"), 3);
+    assert_eq!(db.list_indexes("c").len(), 3);
+    assert_eq!(db.insert("c", row(7, 1)).unwrap_err().code(), "duplicate_key");
+    db.insert("c", row(8, 1)).unwrap();
+    db.compact().unwrap();
+    drop(db);
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(count(&db, "c"), 4);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn indexes_are_counted_as_live_entries_for_compaction() {
+    let mut db = Database::new();
+    db.ensure_collection("c");
+    made(&db, &["a"], true);
+    made(&db, &["a", "b"], false);
+    db.insert("c", row(1, 1)).unwrap();
+    assert_eq!(db.live.load(Ordering::Relaxed), 3);
+    db.drop_index_in("c", &fields(&["a"])).unwrap();
+    assert_eq!(db.live.load(Ordering::Relaxed), 2);
+    db.count_live();
+    assert_eq!(db.live.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn bad_index_fields_are_refused() {
+    let db = Database::new();
+    let mut db = db;
+    db.ensure_collection("c");
+    for bad in [vec![], fields(&["a", "a"]), fields(&["a", "$b"]), fields(&["a", ""])] {
+        assert!(db.create_index_in("c", &bad, false).is_err());
+        assert!(db.drop_index_in("c", &bad).is_err());
+    }
+    let many: Vec<String> = (0..33).map(|n| format!("f{}", n)).collect();
+    assert!(db.create_index_in("c", &many, false).is_err());
+    assert!(!db.drop_index_in("nope", &fields(&["a"])).unwrap());
+}
+
+#[test]
+fn replacing_and_inserting_many_keep_a_unique_index_true() {
+    let path = temp_log("unique_many");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    db.ensure_collection("c");
+    made(&db, &["a"], true);
+    made(&db, &["a", "b"], true);
+    let first = db.insert("c", row(1, 1)).unwrap();
+    let second = db.insert("c", row(2, 2)).unwrap();
+    let logged = db.log_len();
+
+    let batch = vec![row(3, 3), row(4, 4), row(3, 9)];
+    assert_eq!(db.insert_many_in("c", batch).unwrap_err().code(), "duplicate_key");
+    assert_eq!(count(&db, "c"), 2);
+    assert_eq!(
+        db
+            .insert_many_in("c", vec![row(5, 5), row(2, 7)])
+            .unwrap_err()
+            .code(),
+        "duplicate_key"
+    );
+    assert_eq!(count(&db, "c"), 2);
+    assert_eq!(db.log_len(), logged);
+    db.insert_many_in("c", vec![row(5, 5), row(6, 6)]).unwrap();
+
+    let by_a = |a: i64| Document::from_pairs(vec![("a", Value::Int(a))]);
+    let mut replacement = row(2, 2);
+    replacement.fields.insert("_id", Value::ObjectId(first));
+    let error = db
+        .replace_in("c", &by_a(1), replacement, &FindOptions::default(), false)
+        .unwrap_err();
+    assert_eq!(error.code(), "duplicate_key");
+    assert!(db.get("c", &first).unwrap().fields.get("a") == Some(&Value::Int(1)));
+    assert_eq!(db.log_len(), logged + 2);
+
+    let mut same_key = row(2, 2);
+    same_key.fields.insert("b", Value::Int(22));
+    let replaced = db.replace_in("c", &by_a(2), same_key, &FindOptions::default(), false).unwrap();
+    assert_eq!(replaced.0, 1);
+    assert!(db.get("c", &second).unwrap().fields.get("b") == Some(&Value::Int(22)));
+    drop(db);
+
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(count(&db, "c"), 4);
+    assert!(db.get("c", &second).unwrap().fields.get("b") == Some(&Value::Int(22)));
+    assert_eq!(db.insert("c", row(2, 1)).unwrap_err().code(), "duplicate_key");
     fs::remove_file(&path).unwrap();
 }

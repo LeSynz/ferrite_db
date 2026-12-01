@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{ Duration, Instant };
 
 use super::database::Database;
+use super::memory;
 use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::query::find::{ Direction, FindOptions };
@@ -443,4 +444,83 @@ fn mixed_bench() {
         (reads.load(Ordering::Relaxed) as f64) / (seconds as f64),
         (writes.load(Ordering::Relaxed) as f64) / (seconds as f64)
     );
+}
+
+fn inserting(name: &str, indexes: &[(&[&str], bool)]) {
+    let n = 100_000;
+    let db = {
+        let mut db = Database::new();
+        db.ensure_collection("bench");
+        db
+    };
+    for (fields, unique) in indexes {
+        let fields: Vec<String> = fields
+            .iter()
+            .map(|field| field.to_string())
+            .collect();
+        db.create_index_in("bench", &fields, *unique).unwrap();
+    }
+    let start = Instant::now();
+    for i in 0..n {
+        db.insert_in("bench", rich(i as i64)).unwrap();
+    }
+    report(name, n, start);
+}
+
+#[test]
+#[ignore]
+fn compound_bench() {
+    inserting("insert, no index", &[]);
+    inserting("insert, index on n", &[(&["n"], false)]);
+    inserting("insert, unique index on n", &[(&["n"], true)]);
+    inserting("insert, index on kind, created", &[(&["kind", "created"], false)]);
+    inserting("insert, unique on kind, n", &[(&["kind", "n"], true)]);
+
+    let n = 100_000;
+    let mut db = Database::new();
+    for i in 0..n {
+        db.insert("bench", rich(i as i64)).unwrap();
+    }
+    let mut size = memory::resident().unwrap_or(0);
+    let mut build = |db: &Database, name: &str, fields: &[&str], unique: bool| {
+        let fields: Vec<String> = fields
+            .iter()
+            .map(|field| field.to_string())
+            .collect();
+        let start = Instant::now();
+        db.create_index_in("bench", &fields, unique).unwrap();
+        report(&format!("build {}", name), n, start);
+        let now = memory::resident().unwrap_or(0);
+        println!("    {} KiB more, {} bytes a document", (now - size) / 1024, (now - size) / n);
+        size = now;
+    };
+    build(&db, "index on kind", &["kind"], false);
+    build(&db, "index on created", &["created"], false);
+
+    let from = 1_600_000_000_000 + 40_000 * 1000;
+    let mut window = one("kind", Value::String(String::from("k3")));
+    window.fields.insert(
+        "created",
+        Value::Document(
+            Document::from_pairs(
+                vec![("$gte", Value::Date(from)), ("$lt", Value::Date(from + 1_000_000))]
+            )
+        )
+    );
+    let kind = one("kind", Value::String(String::from("k3")));
+    let newest = sorted("created", Direction::Descending, 10);
+    let run = |db: &Database, label: &str| {
+        timed(&format!("kind and a window, {}", label), 2_000, |_| {
+            assert!(!db.find("bench", &window, &FindOptions::default()).unwrap().is_empty());
+        });
+        timed(&format!("kind, newest 10, {}", label), 2_000, |_| {
+            assert_eq!(db.find("bench", &kind, &newest).unwrap().len(), 10);
+        });
+    };
+    run(&db, "single indexes");
+
+    build(&db, "unique on n", &["n"], true);
+    build(&db, "compound kind, created", &["kind", "created"], false);
+    build(&db, "unique compound kind, n", &["kind", "n"], true);
+    run(&db, "compound index");
 }

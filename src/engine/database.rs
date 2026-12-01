@@ -27,6 +27,8 @@ const COMPACT_MIN: usize = 10_000;
 
 const LOG_IDS_MAX: usize = 64;
 
+const INDEX_FIELDS_MAX: usize = 32;
+
 thread_local! {
     static POSITION: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -118,13 +120,16 @@ impl Database {
     fn apply(&mut self, entry: Entry) -> Result<(), Error> {
         match entry {
             Entry::Insert { collection, doc } => {
-                self.collection(&collection).insert(doc)?;
+                self.collection(&collection).replay_insert(doc)?;
             }
             Entry::Update { collection, filter, update } => {
-                self.collection(&collection).update(&filter, &update, None)?;
+                self.collection(&collection).replay_update(&filter, &update, None)?;
             }
-            Entry::CreateIndex { collection, field } => {
-                self.collection(&collection).create_index(&field);
+            Entry::CreateIndex { collection, fields, unique } => {
+                self.collection(&collection).replay_create_index(&fields, unique)?;
+            }
+            Entry::DropIndex { collection, fields } => {
+                self.collection(&collection).drop_index(&fields);
             }
             Entry::Delete { collection, id } => {
                 self.collection(&collection).delete(&id);
@@ -144,7 +149,7 @@ impl Database {
             }
             Entry::Replace { collection, doc } => {
                 let id = doc.id_field("_id")?;
-                self.collection(&collection).replace(&id, doc);
+                self.collection(&collection).replay_replace(&id, doc)?;
             }
             Entry::Drop { collection } => {
                 self.collections.remove(&collection);
@@ -160,7 +165,7 @@ impl Database {
         let mut live = 0;
         for cell in self.collections.values_mut() {
             let c = cell.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
-            live += c.len() + c.index_fields().count();
+            live += c.len() + c.index_count();
         }
         self.live.store(live, Ordering::Relaxed);
     }
@@ -261,10 +266,14 @@ impl Database {
             let inserts = c
                 .docs()
                 .map(move |doc| Entry::Insert { collection: name.clone(), doc: doc.clone() });
-            let indexes = c.index_fields().map(move |field| Entry::CreateIndex {
-                collection: name.clone(),
-                field: field.to_string(),
-            });
+            let indexes = c
+                .index_specs()
+                .into_iter()
+                .map(move |(fields, unique)| Entry::CreateIndex {
+                    collection: name.clone(),
+                    fields,
+                    unique,
+                });
             inserts.chain(indexes)
         });
         let users = self.users.iter().map(|(name, user)| Entry::PutUser {
@@ -525,20 +534,24 @@ impl Database {
         Ok(count)
     }
 
-    pub fn create_index_in(&self, collection: &str, field: &str) -> Result<bool, Error> {
+    pub fn create_index_in(
+        &self,
+        collection: &str,
+        fields: &[String],
+        unique: bool
+    ) -> Result<bool, Error> {
         self.begin()?;
         self.has_room()?;
-        if field.split('.').any(bad_field_name) {
-            return Err(Error::invalid("bad index field"));
-        }
+        check_index_fields(fields)?;
         let mut target = writing(self.cell(collection)?, collection)?;
-        if !target.create_index(field) {
+        if !target.create_index(fields, unique)? {
             return Ok(false);
         }
         self.live.fetch_add(1, Ordering::Relaxed);
         self.log(Entry::CreateIndex {
             collection: collection.to_string(),
-            field: field.to_string(),
+            fields: fields.to_vec(),
+            unique,
         })?;
         Ok(true)
     }
@@ -672,7 +685,7 @@ impl Database {
                 return Err(Error::invalid("_id of the replacement is not the _id it replaces"));
             }
         }
-        target.replace(&id, doc.clone());
+        target.replace(&id, doc.clone())?;
         self.log(Entry::Replace { collection: collection.to_string(), doc })?;
         Ok((1, None))
     }
@@ -709,7 +722,7 @@ impl Database {
         if dropped.holds_nothing() {
             return Ok(false);
         }
-        self.live.fetch_sub(dropped.len() + dropped.index_fields().count(), Ordering::Relaxed);
+        self.live.fetch_sub(dropped.len() + dropped.index_count(), Ordering::Relaxed);
         self.log(Entry::Drop { collection: name.to_string() })?;
         Ok(true)
     }
@@ -723,6 +736,28 @@ impl Database {
             self.log(Entry::DropDatabase)?;
         }
         Ok(count)
+    }
+
+    pub fn drop_index_in(&self, collection: &str, fields: &[String]) -> Result<bool, Error> {
+        self.begin()?;
+        check_index_fields(fields)?;
+        let Some(cell) = self.collections.get(collection) else {
+            return Ok(false);
+        };
+        let mut target = writing(cell, collection)?;
+        if !target.drop_index(fields) {
+            return Ok(false);
+        }
+        self.live.fetch_sub(1, Ordering::Relaxed);
+        self.log(Entry::DropIndex { collection: collection.to_string(), fields: fields.to_vec() })?;
+        Ok(true)
+    }
+
+    pub fn list_indexes(&self, collection: &str) -> Vec<(Vec<String>, bool)> {
+        match self.collections.get(collection) {
+            Some(c) => reading(c).index_specs(),
+            None => Vec::new(),
+        }
     }
 
     pub fn count(&self, collection: &str, filter: &Document) -> Result<usize, Error> {
@@ -857,10 +892,25 @@ impl Database {
     #[cfg(test)]
     pub fn create_index(&mut self, collection: &str, field: &str) -> Result<bool, Error> {
         self.ensure_collection(collection);
-        let result = self.create_index_in(collection, field);
+        let result = self.create_index_in(collection, &[field.to_string()], false);
         self.compact_if_wanted();
         result
     }
+}
+
+fn check_index_fields(fields: &[String]) -> Result<(), Error> {
+    if fields.is_empty() || fields.len() > INDEX_FIELDS_MAX {
+        return Err(Error::invalid(format!("an index has 1 to {} fields", INDEX_FIELDS_MAX)));
+    }
+    for (at, field) in fields.iter().enumerate() {
+        if field.split('.').any(bad_field_name) {
+            return Err(Error::invalid("bad index field"));
+        }
+        if fields[..at].contains(field) {
+            return Err(Error::invalid("an index names a field twice"));
+        }
+    }
+    Ok(())
 }
 
 // what is logged for an update with a limit: the ids, since which documents a limit picks isn't repeatable. With the

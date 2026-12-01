@@ -4,7 +4,7 @@ use std::iter;
 use std::ops::Bound;
 
 use crate::error::Error;
-use crate::document::document::Document;
+use crate::document::document::{ Document, array_index };
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 
@@ -37,7 +37,7 @@ fn number(n: f64) -> Key {
     Key::Number(if n == 0.0 { 0 } else { n.to_bits() })
 }
 
-fn order(n: f64) -> u64 {
+pub(super) fn order(n: f64) -> u64 {
     let n = if n == 0.0 { 0.0 } else { n };
     let bits = n.to_bits();
     if (bits >> 63) == 1 {
@@ -48,7 +48,7 @@ fn order(n: f64) -> u64 {
 }
 
 // Past this a number can share its key with a different one, 2^53 + 1 and 2^53
-const EXACT_ABOVE: f64 = 9007199254740992.0;
+pub(super) const EXACT_ABOVE: f64 = 9007199254740992.0;
 
 fn unorder(key: u64) -> f64 {
     if (key >> 63) == 1 { f64::from_bits(key ^ (1 << 63)) } else { f64::from_bits(!key) }
@@ -145,13 +145,13 @@ fn emit_merged(
 pub type Found<'a> = Box<dyn Iterator<Item = ObjectId> + 'a>;
 
 // the ids that have one value. Most values belong to one document, and then there is no table at all
-enum Ids {
+pub(super) enum Ids {
     One(ObjectId),
     Many(Box<HashSet<ObjectId>>),
 }
 
 impl Ids {
-    fn insert(&mut self, id: ObjectId) {
+    pub(super) fn insert(&mut self, id: ObjectId) {
         match self {
             Ids::One(first) if *first == id => {}
             Ids::One(first) => {
@@ -166,7 +166,7 @@ impl Ids {
         }
     }
 
-    fn remove(&mut self, id: &ObjectId) -> bool {
+    pub(super) fn remove(&mut self, id: &ObjectId) -> bool {
         match self {
             Ids::One(only) => only == id,
             Ids::Many(set) => {
@@ -182,7 +182,7 @@ impl Ids {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Ids::One(_) => 1,
             Ids::Many(set) => set.len(),
@@ -196,7 +196,7 @@ impl Ids {
         }
     }
 
-    fn iter(&self) -> IdsIter<'_> {
+    pub(super) fn iter(&self) -> IdsIter<'_> {
         match self {
             Ids::One(id) => IdsIter::One(Some(id)),
             Ids::Many(set) => IdsIter::Many(set.iter()),
@@ -204,7 +204,7 @@ impl Ids {
     }
 }
 
-enum IdsIter<'a> {
+pub(super) enum IdsIter<'a> {
     One(Option<&'a ObjectId>),
     Many(hash_set::Iter<'a, ObjectId>),
 }
@@ -277,6 +277,7 @@ impl Postings {
 // that has the field inside the documents of an array, so a lookup for 3 finds [1, 2, 3]
 pub struct Index {
     field: String,
+    pub unique: bool,
     whole: Postings,
     elements: Postings,
     // these two sort as null, in order of id so a sort can walk them without copying
@@ -294,6 +295,7 @@ impl Index {
     pub fn new(field: &str) -> Index {
         Index {
             field: field.to_string(),
+            unique: false,
             whole: Postings::default(),
             elements: Postings::default(),
             missing: BTreeSet::new(),
@@ -304,6 +306,18 @@ impl Index {
             object_ids: BTreeMap::new(),
             dates: BTreeMap::new(),
         }
+    }
+
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    pub fn holders(&self, value: &Value) -> Option<Vec<ObjectId>> {
+        let mut ids: Vec<ObjectId> = self.lookup(value)?.collect();
+        if matches!(value, Value::Null) {
+            ids.extend(self.missing.iter().copied());
+        }
+        Some(ids)
     }
 
     pub fn add(&mut self, id: ObjectId, doc: &Document) {
@@ -627,6 +641,37 @@ impl Index {
             _ => None,
         }
     }
+}
+
+pub(super) fn key_values<'a>(doc: &'a Document, field: &str) -> (Vec<&'a Value>, bool) {
+    if let Some(value) = doc.get_path(field) {
+        if
+            !matches!(value, Value::Array(_)) &&
+            !field.split('.').any(|part| array_index(part).is_some())
+        {
+            return (vec![value], false);
+        }
+    }
+    let found = doc.resolve(field);
+    let mut array = found.len() > 1 || (!found.is_empty() && doc.get_path(field).is_none());
+    let mut keys = Vec::with_capacity(found.len());
+    for value in found {
+        match value {
+            Value::Array(items) if !items.is_empty() => {
+                keys.extend(items.iter());
+                array = true;
+            }
+            Value::Array(_) => {
+                keys.push(value);
+                array = true;
+            }
+            _ => keys.push(value),
+        }
+    }
+    if keys.is_empty() {
+        keys.push(&Value::Null);
+    }
+    (keys, array)
 }
 
 // one value has to meet both bounds, but the elements of an array can meet one each: [1, 9] is above 2 and below
