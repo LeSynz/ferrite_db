@@ -25,16 +25,13 @@ use crate::users::{ check_name, Role, User };
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
 
-// an update that changes up to this many documents is logged with their ids, which a replay finds without a scan
 const LOG_IDS_MAX: usize = 64;
 
 thread_local! {
-    // where in the log the last write of this thread went, see `Database::take_position`
     static POSITION: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-// a collection whose lock was poisoned is still read, a panic in the middle of a change may have left it half
-// changed, but nothing more is written to it
+// a poisoned collection can be read but is not written to, a panic may have left it half changed
 fn reading<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -69,12 +66,10 @@ pub struct Database {
     // set by `memory::watch` when the process is at its memory limit
     full: Arc<AtomicBool>,
     durable: Option<Durable>,
-    // documents and indexes, and entries in the log, kept for `wants_compaction` so it takes no lock but the log's
     live: AtomicUsize,
     logged: AtomicUsize,
     // once there has been a user there is a login for good, even if the users are gone
     auth_seen: bool,
-    // counts changes to the users, so a connection can tell that its role may have changed
     generation: Arc<AtomicU64>,
 }
 
@@ -164,14 +159,10 @@ impl Database {
         self.durable.clone()
     }
 
-    // The place in the log that the last write of this thread got, to wait for with `Durable::wait`, or None if it
-    // appended nothing (it failed, or changed nothing). Takes it, so a write that follows starts from none.
     pub fn take_position() -> Option<u64> {
         POSITION.take()
     }
 
-    // the start of every write. A log that has stopped taking writes means no more changes, what is in memory can
-    // still be read until a restart
     fn begin(&self) -> Result<(), Error> {
         POSITION.set(None);
         match &self.log {
@@ -206,8 +197,6 @@ impl Database {
         Ok(())
     }
 
-    // whether the log is long enough, and mostly entries a later one made pointless, to be rewritten. Most calls end
-    // at the first check, and none takes a lock until the last
     pub fn wants_compaction(&self) -> bool {
         let Some(log) = &self.log else {
             return false;
@@ -272,14 +261,10 @@ impl Database {
         !self.users.is_empty()
     }
 
-    // Whether a login is needed. Once there has been a user it stays true, so dropping the users doesn't turn
-    // every new connection into an admin. A token is the caller's to add to this.
     pub fn auth_required(&self) -> bool {
         self.auth_seen
     }
 
-    // Goes up with every change to the users. A connection that keeps a copy and sees it differ looks its
-    // user up again with `user`, and is done if the user is gone or has another role.
     pub fn user_generation(&self) -> Arc<AtomicU64> {
         self.generation.clone()
     }
@@ -388,7 +373,6 @@ impl Database {
         self.insert_locked(&mut target, collection, doc)
     }
 
-    // the document has its names checked and an _id already
     fn insert_locked(
         &self,
         target: &mut Collection,
@@ -425,8 +409,6 @@ impl Database {
         Ok(ids.len())
     }
 
-    // which documents a limit picks is not repeatable, so a replay gets the ids. It gets them for a few documents
-    // without a limit too, since finding them again by the filter can mean a scan for each entry
     fn log_update(
         &self,
         collection: &str,
@@ -450,10 +432,6 @@ impl Database {
         })
     }
 
-    // `update_in`, and when nothing matched the document an update makes from the equalities of the filter and the
-    // update with $setOnInsert, inserted, which is what is logged so a replay needs neither. All under one lock of
-    // the collection, so two of them with the same filter make one document. Gives how many were changed (1 for an
-    // insert) and the id of the new document.
     pub fn upsert_in(
         &self,
         collection: &str,

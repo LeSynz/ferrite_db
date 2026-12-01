@@ -186,7 +186,6 @@ fn add(root: &mut Node, path: &str, slice: Option<Slice>) -> Result<(), Error> {
 
 fn include_document(doc: &Document, node: &Node) -> Document {
     let mut out = Document::new();
-    // the fields go in the order the document has them
     for (name, value) in &doc.fields {
         let Some(child) = node.children.get(name) else {
             continue;

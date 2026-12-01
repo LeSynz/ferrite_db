@@ -95,7 +95,6 @@ fn emit(
     Ok(true)
 }
 
-// the ids of one slot, which is one id in most
 fn emit_slot(
     ids: &Ids,
     visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
@@ -118,7 +117,6 @@ fn emit_slots<'a>(
     Ok(true)
 }
 
-// two sets with no id in common as one run, in order of id
 fn emit_merged(
     a: &BTreeSet<ObjectId>,
     b: &BTreeSet<ObjectId>,
@@ -144,7 +142,6 @@ fn emit_merged(
     }
 }
 
-// the ids a lookup found, one at a time, so a caller that needs ten doesn't pay for ten thousand
 pub type Found<'a> = Box<dyn Iterator<Item = ObjectId> + 'a>;
 
 // the ids that have one value. Most values belong to one document, and then there is no table at all
@@ -333,7 +330,6 @@ impl Index {
         });
     }
 
-    // what `remove` and then `add` do for a document that has changed, doing only what the change needs
     pub fn update(&mut self, id: &ObjectId, old: &Document, new: &Document) {
         let (before, after) = (old.get_path(&self.field), new.get_path(&self.field));
         if before != after {
@@ -413,7 +409,6 @@ impl Index {
         }
     }
 
-    // gives back the room that deleting left in the tables
     pub fn shrink(&mut self) {
         self.whole.entries.shrink_to_fit();
         self.elements.entries.shrink_to_fit();
@@ -564,7 +559,6 @@ impl Index {
             (None, None) => Box::new(iter::empty()),
             (Some(ids), None) | (None, Some(ids)) => Box::new(ids.iter().copied()),
             (Some(whole), Some(elements)) => {
-                // a document can be under both, through two routes, and must not come out twice
                 let more = elements
                     .iter()
                     .copied()
@@ -574,7 +568,6 @@ impl Index {
         })
     }
 
-    // how many ids `lookup` gives at most, without looking at them
     pub fn count_of(&self, value: &Value) -> Option<usize> {
         let key = key(value)?;
         let whole = self.whole.entries.get(&key).map_or(0, Ids::len);
@@ -674,8 +667,6 @@ fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, Ids>, key: 
     }
 }
 
-// What an index holds for a document apart from the value the path leads to: the elements of arrays on the path, and
-// the values reached through an array. `found` is what `Document::with_values` gives, `direct` the value the path leads to.
 fn elements_of<'a>(
     found: &'a [&'a Value],
     direct: Option<&'a Value>
@@ -689,7 +680,7 @@ fn elements_of<'a>(
     })
 }
 
-// the ids in the bounds, none when they can't both be met, not a panic: BTreeMap::range refuses them
+// BTreeMap::range panics on bounds that can't both be met, so give none
 fn strings_in<'a>(map: &'a BTreeMap<String, Ids>, lo: Option<&str>, hi: Option<&str>) -> Found<'a> {
     let from = lo.map_or(Bound::Unbounded, Bound::Included);
     let to = hi.map_or(Bound::Unbounded, Bound::Included);

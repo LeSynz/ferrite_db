@@ -72,7 +72,6 @@ impl fmt::Display for Error {
     }
 }
 
-// lets a message that can repeat on every connection or request be printed once a second at most
 pub struct Throttle(AtomicU64);
 
 impl Throttle {
@@ -82,7 +81,6 @@ impl Throttle {
 
     pub fn ready(&self) -> bool {
         static START: OnceLock<Instant> = OnceLock::new();
-        // a second ahead, so the first call is ready
         let now = (START.get_or_init(Instant::now).elapsed().as_millis() as u64) + 1000;
         let last = self.0.load(Ordering::Relaxed);
         now - last >= 1000 &&

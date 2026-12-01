@@ -12,7 +12,7 @@ use rustls::{ RootCertStore, ServerConfig };
 
 const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
-// a renewal writes the certificate and then the key, so a pair that does not fit may be one caught in between
+// a renewal writes the cert and then the key, so a mismatch may be a pair caught in between
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 
 // what new connections get, swapped by the watcher. open connections keep theirs
@@ -74,7 +74,6 @@ fn read_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, 
     Ok(crls)
 }
 
-// the files a config is made from
 struct Files {
     cert: PathBuf,
     key: PathBuf,
@@ -90,7 +89,6 @@ impl Files {
         config_from(certs, key, roots, crls, provider)
     }
 
-    // a file that changed has another modified time or another length
     fn stamp(&self) -> Vec<Option<(SystemTime, u64)>> {
         let of = |path: &PathBuf| {
             let meta = fs::metadata(path).ok()?;
@@ -134,7 +132,6 @@ fn config_from(
         .map_err(|e| format!("the certificate and the key don't go together: {}", e))
 }
 
-// reloads when one of the files changes, checked every 10 seconds
 pub fn load(
     cert_path: &Path,
     key_path: &Path,
@@ -166,8 +163,6 @@ fn load_every(
     Ok(tls)
 }
 
-// a change that does not load is reported, and new connections keep getting the config that did. Ends when the Tls
-// it works for is dropped
 fn watch(tls: &Arc<Tls>, files: Files, every: Duration) {
     let tls = Arc::downgrade(tls);
     let provider = provider();

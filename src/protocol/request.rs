@@ -228,7 +228,6 @@ fn read_projection(msg: &Document) -> Result<Option<Projection>, Error> {
     }
 }
 
-// these take the field out of the request instead of copying it, which for a document is all of it
 fn take_text(msg: &mut Document, name: &str) -> Result<String, Error> {
     match msg.fields.remove(name) {
         Some(Value::String(text)) => Ok(text),
@@ -326,7 +325,6 @@ pub fn read(db: &Database, request: &Request) -> Document {
     match request {
         Request::Find { collection, filter, options, projection } => {
             // the reply is built while the collection is locked, and a projection copies
-            // only what it keeps. It stops once the reply is known to be too big, instead of copying every match
             let found = db.find_with(collection, filter, options, |docs| {
                 let mut size = 0;
                 let mut copies = Vec::with_capacity(docs.len());
@@ -387,7 +385,6 @@ pub fn read(db: &Database, request: &Request) -> Document {
 // no one reply is bigger than this, which a few big documents can come to
 pub const MAX_REPLY: usize = 64 << 20;
 
-// about the length of a value as JSON, a little under it if anything, so that going over MAX_REPLY by this is certain
 fn weigh(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(_) => 4,
@@ -433,8 +430,6 @@ impl Request {
         )
     }
 
-    // What a user request needs from the password, which takes a while to work out on purpose. Call it before taking
-    // the lock of the whole database, and only for a request that is allowed to run
     pub fn keys(&self) -> Result<Option<User>, Error> {
         match self {
             Request::CreateUser { password, role, .. } => User::new(password, *role).map(Some),
@@ -472,7 +467,6 @@ pub fn write(db: &mut Database, request: Request) -> Document {
     response
 }
 
-// The writes that need the whole database, which the server gives them with its lock. `keys` is from `Request::keys`
 pub fn write_exclusive(
     db: &mut Database,
     request: Request,
@@ -590,7 +584,6 @@ pub fn error(error: &Error) -> Document {
     failure(error.code(), error.message())
 }
 
-// the change is applied in memory, but the log did not confirm that it reached the disk
 pub fn unconfirmed(error: &Error) -> Document {
     log_storage(error.message());
     failure(error.code(), "applied, but not confirmed on disk")

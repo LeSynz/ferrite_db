@@ -118,7 +118,6 @@ impl Document {
     // makes the documents on the way and fails if one is something else. A number goes to that
     // position in an array, or adds to its end
     pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), Error> {
-        // a path can be as long as a request, so only collect as many parts as could be allowed
         let mut parts = Vec::new();
         let mut count = 0;
         for part in path.split('.') {
@@ -184,8 +183,7 @@ pub fn array_index(part: &str) -> Option<usize> {
     part.parse().ok()
 }
 
-// a position and an element lead to the same value, so arrays in arrays make the routes grow
-// exponentially: `seen` lets each array below the first be walked once for each place in the path
+// arrays in arrays make the routes grow exponentially, so `seen` walks each one once for each place in the path
 fn walk<'a>(
     value: &'a Value,
     parts: &[&str],
@@ -609,8 +607,6 @@ mod tests {
         assert_eq!(Value::Document(doc).depth(), 3);
     }
 
-    // {"0": [{"0": [{"0": ... 1 ...}]}]}, which a path of zeros can follow by position or
-    // by element at every level
     fn zeros(levels: usize) -> Document {
         let mut value = Value::Int(1);
         for _ in 0..levels {
@@ -624,12 +620,10 @@ mod tests {
     fn resolve_through_arrays_in_arrays_does_not_blow_up() {
         let doc = zeros(45);
         let start = std::time::Instant::now();
-        // 1 + 45 parts is every level by element, 1 + 90 every level by position
         for parts in [46, 60, 70, 91] {
             let path = vec!["0"; parts].join(".");
             let found = doc.resolve(&path);
             doc.with_values(&path, |values| assert_eq!(values.len(), found.len()));
-            // other routes end on the arrays and documents on the way, not many of them
             let ints = found
                 .iter()
                 .filter(|v| matches!(v, Value::Int(1)))

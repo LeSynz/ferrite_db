@@ -58,7 +58,6 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
             positional |= info.positional;
             used.extend(info.identifiers);
             if parts[0] == "_id" {
-                // a $set can only repeat the id, an upsert can make one with $setOnInsert
                 if parts.len() > 1 || !matches!(op, "$set" | "$setOnInsert") {
                     return Err(Error::invalid("_id cannot be changed"));
                 }

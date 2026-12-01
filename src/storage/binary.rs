@@ -16,7 +16,6 @@ const ARRAY: u8 = 7;
 const DOCUMENT: u8 = 8;
 const DATE: u8 = 9;
 
-// the most a list or a document reserves up front, the rest grows as items arrive
 const PREALLOCATE: usize = 1024;
 
 // little endian. a string is a u32 length and its bytes, an array or document a u32 count and the items,

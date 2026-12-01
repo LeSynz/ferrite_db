@@ -759,7 +759,6 @@ fn after_a_write_to_the_log_fails_no_more_changes_are_taken() {
         db.log_mut().fail_next_write_after(9);
         let error = db.insert("users", person(2)).unwrap_err();
         assert!(matches!(error, Error::Storage(_)));
-        // the document that failed to log stays readable until a restart, by design
         assert_eq!(count(&db, "users"), 2);
 
         let before = count(&db, "users");
@@ -1315,7 +1314,6 @@ fn the_last_admin_stays_and_the_first_user_is_an_admin() {
     db.create_user("bob", user(Role::Read)).unwrap();
     assert!(db.drop_user("alice").is_err());
     assert!(db.update_user("alice", None, Some(Role::ReadWrite)).is_err());
-    // a password alone is fine
     db.update_user("alice", Some(user(Role::Admin)), None).unwrap();
 
     db.update_user("bob", None, Some(Role::Admin)).unwrap();
@@ -1424,10 +1422,8 @@ fn a_write_says_where_it_went_in_the_log() {
     assert_eq!(Database::take_position(), Some(1));
     db.insert("c", person(2)).unwrap();
     assert_eq!(Database::take_position(), Some(2));
-    // taken once
     assert_eq!(Database::take_position(), None);
 
-    // writes that append nothing
     db.update("c", &age_over(100), &add_to_age(1), None).unwrap();
     assert_eq!(Database::take_position(), None);
     db.delete("c", &ObjectId::new()).unwrap();
@@ -1498,7 +1494,6 @@ fn an_update_of_a_few_documents_is_logged_with_their_ids_and_replays_the_same() 
         .collect();
     assert_eq!(filters.len(), 2);
     assert!(filters[0].fields.contains_key("_id") && !filters[0].fields.contains_key("n"));
-    // too many for the ids, so the filter is kept
     assert!(filters[1].fields.contains_key("all"));
 
     let db = Database::open(&path, SyncPolicy::Always).unwrap();

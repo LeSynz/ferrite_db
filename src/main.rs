@@ -35,7 +35,6 @@ extern "C" fn on_signal(signum: i32) {
     SIGNAL.store(signum, Ordering::Relaxed);
 }
 
-// sync the log and exit on SIGINT or SIGTERM
 #[cfg(unix)]
 fn sync_log_on_signal(log_path: PathBuf) {
     unsafe {

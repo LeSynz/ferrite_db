@@ -186,7 +186,6 @@ struct Shared {
     synced: Condvar,
 }
 
-// a sync that takes longer than this means the sync thread is gone or the disk is stuck
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 // lets a connection wait until its write is on disk after it lets go of the database lock, so others can add to the same sync
@@ -240,7 +239,6 @@ fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-// the header is filled in once the length is known
 fn record_into(out: &mut Vec<u8>, entry: &Entry) -> Result<(), Error> {
     let start = out.len();
     out.extend_from_slice(&[0u8; 8]);
@@ -326,7 +324,6 @@ fn read_records<R: Read>(
         let mut sum = [0u8; 4];
         input.read_exact(&mut sum).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
         if crc32(&payload) != u32::from_le_bytes(sum) {
-            // the last record, or nothing but zeros after it, is a write that never finished
             if only_zeros(&mut input, left - 12 - (len as u64))? {
                 break;
             }
@@ -366,7 +363,6 @@ pub fn read_all(bytes: &[u8]) -> Result<(Vec<Entry>, usize), Error> {
     Ok((entries, whole as usize))
 }
 
-// slice-by-8, table k is a byte followed by k zero bytes
 const CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
 const fn crc_tables() -> [[u32; 256]; 8] {
@@ -433,7 +429,6 @@ pub struct Log {
     broken: Option<String>,
     #[cfg(test)]
     fail_after: Option<usize>,
-    // makes the next start of the group sync thread fail
     #[cfg(test)]
     fail_clone: bool,
 }
@@ -868,8 +863,7 @@ fn sync_loop(
     loop {
         let done = stopped.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected);
         if dirty.swap(false, Ordering::Acquire) && let Err(e) = file.sync_data() {
-            // what was in the file may be gone from the disk now, and a second sync
-            // would not bring it back, so the log stops taking writes
+            // a failed fsync can't be retried, the data may be gone, so stop taking writes
             eprintln!("cannot sync log: {}", e);
             failed.store(true, Ordering::Release);
         }
@@ -1053,7 +1047,6 @@ mod tests {
             for bit in 0..8 {
                 let mut bad = whole.clone();
                 bad[i] ^= 1 << bit;
-                // in the last record, a bad entry or checksum is a write that did not finish
                 if i >= last + 8 {
                     let (entries, kept) = read_all(&bad).unwrap();
                     assert_eq!((entries.len(), kept), (5, last), "byte {} bit {}", i, bit);

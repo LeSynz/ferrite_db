@@ -12,10 +12,8 @@ use crate::query::update::{ apply_validated, validate_update };
 
 const NAMES_MAX: usize = 10_000;
 
-// how many ids of a range are counted to tell how many candidates it gives
 const PROBE: usize = 4096;
 
-// a collection this small keeps its room
 const SHRINK_ABOVE: usize = 1024;
 
 pub struct Collection {
@@ -64,7 +62,6 @@ impl Collection {
         Some(doc)
     }
 
-    // after most documents are gone the tables still have the room they grew to
     fn shrink(&mut self) {
         let room = self.docs.capacity();
         if room > SHRINK_ABOVE && self.docs.len() < room / 4 {
@@ -117,9 +114,7 @@ impl Collection {
         Ok(arrange(found?, options))
     }
 
-    // reads documents off the index in order and stops after skip + limit matches. That pays unless an
-    // index can pick out so few candidates that sorting them is quicker: walking looks at about
-    // needed * docs / candidates documents to find what it needs, sorting looks at all the candidates
+    // walking reads about needed * docs / candidates documents, sorting reads all the candidates
     fn walk_index(
         &self,
         filter: &Filter,
@@ -240,7 +235,6 @@ impl Collection {
         self.collect_matches(&compiled, plan.as_ref(), limit)
     }
 
-    // the filter has to have been validated
     fn collect_matches(
         &self,
         filter: &Filter,
@@ -258,7 +252,6 @@ impl Collection {
         Ok(found)
     }
 
-    // gives each match to `visit` until it says false
     fn each_match<'a>(
         &'a self,
         filter: &Filter,
@@ -286,9 +279,6 @@ impl Collection {
         Ok(())
     }
 
-    // Which top-level entry of the filter to take the candidates from. Any one an index can answer holds every
-    // match, `matches` still checks the whole filter. With several the smallest answer is the best, and the sizes
-    // are only worked out then, since with one there is no choice
     fn plan<'a>(&self, filter: &'a Document) -> Option<Plan<'a>> {
         let mut usable = filter.fields.iter().filter(|(name, _)| self.can_answer(name));
         let (field, condition) = usable.next()?;
@@ -313,7 +303,6 @@ impl Collection {
         !field.starts_with('$') && (field == "_id" || self.indexes.contains_key(field))
     }
 
-    // how many candidates there are at most, None if an index can't answer. A range is only counted to a point
     fn estimate(&self, field: &str, condition: &Value) -> Option<usize> {
         if field == "_id" {
             match condition {
@@ -398,7 +387,6 @@ impl Collection {
     }
 }
 
-// the entry of a filter that the candidates come from
 struct Plan<'a> {
     field: &'a str,
     condition: &'a Value,
@@ -1275,7 +1263,6 @@ mod tests {
         };
         assert!(indexed.find_in_index_order(&none, &two).unwrap().is_none());
 
-        // few candidates from another index are sorted, many are found by walking the sorted index
         let mut c = Collection::new();
         c.create_index("v");
         c.create_index("g");
@@ -1917,7 +1904,6 @@ mod tests {
         }
     }
 
-    // 1000 documents: v is different in each, g has 25 of each of 40 values, h has half of each of two
     fn spread() -> (Collection, Collection) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in ["v", "g", "h"] {
@@ -1975,7 +1961,6 @@ mod tests {
             }
         }
 
-        // 25 candidates are sorted, 500 are not worth it for ten, they are found by walking
         let options = by_v(Direction::Ascending, 0, 10);
         assert!(indexed.find_in_index_order(&filters[0], &options).unwrap().is_none());
         assert!(indexed.find_in_index_order(&filters[1], &options).unwrap().is_some());
@@ -1984,7 +1969,6 @@ mod tests {
     #[test]
     fn a_skip_past_the_matches_is_nothing_when_the_index_is_walked() {
         let (plain, indexed) = spread();
-        // no index on k, so there are no candidates and the walk goes through every document
         let five = eq("k", Value::Int(0));
         for skip in [3, 4, 5, 6, 5000] {
             let options = by_v(Direction::Descending, skip, 10);

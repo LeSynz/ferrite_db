@@ -8,7 +8,6 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// built once from a filter document, then run on every document
 pub struct Filter<'a> {
     clauses: Vec<Clause<'a>>,
 }
@@ -49,7 +48,6 @@ enum Op<'a> {
     ElemMatch(Element<'a>),
 }
 
-// an item of $in or $nin is a value, or a pattern if it is {"$regex": ...}
 enum Item<'a> {
     Value(&'a Value),
     Pattern(Arc<Regex>),
@@ -126,8 +124,6 @@ impl<'a> Condition<'a> {
         }
     }
 
-    // `values` is what the path leads to. An array value is also tried element by element, so
-    // {"tags": "red"} finds ["red", "blue"], one level deep
     fn holds(&self, values: &[&Value]) -> bool {
         match self {
             Condition::Equals(wanted) => equal_to(values, true, wanted),
@@ -137,7 +133,6 @@ impl<'a> Condition<'a> {
 }
 
 impl<'a> Element<'a> {
-    // $pull: a document of operators is met by the element, any other document is a filter for it
     pub fn pulled(condition: &'a Value) -> Result<Element<'a>, Error> {
         match condition {
             Value::Document(doc) => Element::elem_match(doc),
@@ -145,7 +140,6 @@ impl<'a> Element<'a> {
         }
     }
 
-    // array filters: anything that is not operators has to equal the element, a document too
     pub fn by_value(condition: &'a Value) -> Result<Element<'a>, Error> {
         match condition {
             Value::Document(ops) if is_ops(ops)? => Ok(Element(Test::Ops(compile_ops(ops)?))),
@@ -153,7 +147,6 @@ impl<'a> Element<'a> {
         }
     }
 
-    // operators, or a filter when there is a $and, $or, $nor or a field name
     fn elem_match(cond: &'a Document) -> Result<Element<'a>, Error> {
         if is_operator_doc(cond) && !cond.fields.keys().any(is_logical) {
             Ok(Element(Test::Ops(compile_ops(cond)?)))
@@ -193,7 +186,6 @@ fn is_logical(key: &str) -> bool {
     matches!(key, "$and" | "$or" | "$nor")
 }
 
-// operators only, an error if they are mixed with field names
 fn is_ops(doc: &Document) -> Result<bool, Error> {
     if is_operator_doc(doc) {
         return Ok(true);
@@ -261,7 +253,6 @@ fn compile_ops(ops: &Document) -> Result<Vec<Op<'_>>, Error> {
             ("$regex", _) => {
                 return Err(Error::invalid("$regex needs a string"));
             }
-            // read with the $regex it belongs to
             ("$options", _) => {
                 if !ops.fields.contains_key("$regex") {
                     return Err(Error::invalid("$options is for $regex"));
@@ -297,7 +288,6 @@ fn compile_items(items: &[Value]) -> Result<Vec<Item<'_>>, Error> {
     Ok(out)
 }
 
-// an item of $in or $nin that is {"$regex": ..., "$options": ...} is a pattern, as in MongoDB, any other document is a value
 fn regex_item(item: &Value) -> Result<Option<Arc<Regex>>, Error> {
     let Value::Document(doc) = item else {
         return Ok(None);
@@ -338,7 +328,6 @@ fn mod_args(arg: &Value) -> Result<(i64, i64), Error> {
     }
 }
 
-// the integer part of a number for $mod, None for anything else and for a float that doesn't fit
 fn whole_part(value: &Value) -> Option<i64> {
     match value {
         Value::Int(n) => Some(*n),
@@ -375,7 +364,6 @@ fn type_kind(value: &Value) -> Result<Kind, Error> {
             match name.as_str() {
                 "null" => Some(Kind::Null),
                 "bool" => Some(Kind::Bool),
-                // there is only one whole number, 64 bits
                 "int" | "long" => Some(Kind::Int),
                 "double" => Some(Kind::Double),
                 "decimal" => Some(Kind::Decimal),
@@ -441,7 +429,6 @@ impl Cmp {
     }
 }
 
-// arrays and documents go by the sort order
 fn ordering(value: &Value, arg: &Value) -> Option<Ordering> {
     match (value, arg) {
         (Value::Array(_), Value::Array(_)) | (Value::Document(_), Value::Document(_)) => {
@@ -460,7 +447,6 @@ impl Item<'_> {
     }
 }
 
-// `expand` is whether an array in `values` is also tried element by element, which it isn't inside $elemMatch
 fn all_ops(values: &[&Value], ops: &[Op], expand: bool) -> bool {
     ops.iter().all(|op| op.holds(values, expand))
 }
@@ -548,7 +534,6 @@ fn elem_match(values: &[&Value], element: &Element) -> bool {
 
 const BY_ARRAY: [&str; 6] = ["$ne", "$nin", "$not", "$size", "$all", "$exists"];
 
-// these are about the whole array, so the positional $ has no element to point at
 fn reject_array_operators(condition: &Value) -> Result<(), Error> {
     if let Value::Document(ops) = condition {
         if let Some(op) = ops.fields.keys().find(|key| BY_ARRAY.contains(key)) {
@@ -577,7 +562,6 @@ pub fn first_element(items: &[Value], condition: &Value) -> Result<Option<usize>
     Ok(items.iter().position(|item| element.holds(item)))
 }
 
-// the same for a condition on a field of the elements: {"items.price": {"$gt": 5}}
 pub fn first_element_with(
     items: &[Value],
     field: &str,
@@ -1530,7 +1514,6 @@ mod tests {
         assert!(!compiled.matches(&json(r#"{"a":"item200"}"#)));
     }
 
-    // cargo test --release scan_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn scan_bench() {
@@ -1572,7 +1555,6 @@ mod tests {
         all.push(("80 regexes", Document::from_pairs(vec![("city", op("$in", many_patterns))])));
 
         for (name, filter) in &all {
-            // matches builds the filter for every document, so with 80 patterns it only gets 200
             let few = if *name == "80 regexes" { &docs[..200] } else { &docs[..] };
             let start = std::time::Instant::now();
             let mut hits = 0;

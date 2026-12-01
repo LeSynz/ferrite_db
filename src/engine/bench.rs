@@ -226,7 +226,6 @@ fn rich(i: i64) -> Document {
         ("created", Value::Date(1_600_000_000_000 + ((i * 7919) % 100_000) * 1000)),
         ("kind", Value::String(format!("k{}", i % 10)))
     ];
-    // one in twenty has it
     if i % 20 == 0 {
         pairs.push(("opt", Value::Int(i)));
     }
@@ -359,7 +358,6 @@ fn replay_bench() {
         format!("target/ferrite_replay_bench_{}.log", std::process::id())
     );
     let _ = fs::remove_file(&path);
-    // under the 10k entries that make the log compact itself
     let count = 4_000;
     let mut db = Database::open(&path, SyncPolicy::Every(Duration::from_millis(100))).unwrap();
     for i in 0..count {

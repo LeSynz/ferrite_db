@@ -42,10 +42,7 @@ pub struct Limits {
     pub max_per_address: usize,
     // a client that sends or reads nothing for this long is dropped
     pub idle_timeout: Duration,
-    // a client that has not logged in by then is dropped, when a login is needed (a token or users)
     pub login_timeout: Duration,
-    // an address that gets this many logins wrong, each within `lockout` of the one before, can't log in until it has
-    // been quiet for that long
     pub max_failed_logins: usize,
     pub lockout: Duration,
 }
@@ -74,7 +71,6 @@ const WRONG_TOKEN_DELAY: Duration = Duration::from_millis(300);
 
 const HANG_UP_TIME: Duration = Duration::from_secs(2);
 
-// each of these can happen on every connection at once, so each prints a line a second at most
 static ACCEPT_LOG: Throttle = Throttle::new();
 static SPAWN_LOG: Throttle = Throttle::new();
 static CONNECTION_LOG: Throttle = Throttle::new();
@@ -84,12 +80,11 @@ static CONNECTION_LOG: Throttle = Throttle::new();
 struct Timed {
     stream: TcpStream,
     deadline: Instant,
-    // what the socket's timeouts are set to
     read_armed: Duration,
     write_armed: Duration,
 }
 
-// setting a socket timeout is a system call, so it is set again only when what is left has moved an eighth away from it
+// setting a socket timeout is a system call, so only set it again after it has moved an eighth
 fn drifted(armed: Duration, left: Duration) -> bool {
     armed.abs_diff(left) > armed / 8
 }
@@ -163,7 +158,7 @@ impl Connection for StreamOwned<ServerConnection, Timed> {
     }
 }
 
-// an IPv6 customer has a whole /64, so a host can't get round a limit by changing the end of its address
+// a host has a whole /64, so the limit is on the prefix
 fn address_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))),
@@ -171,7 +166,6 @@ fn address_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-// with a token or users a connection has to log in first, with a TLS config every connection is TLS
 pub fn serve_with(
     listener: TcpListener,
     db: Database,
@@ -256,8 +250,6 @@ pub fn serve_with(
     }
 }
 
-// a client that goes away, or sends what is not TLS to a TLS port, is its own business. Any other TLS failure, a
-// certificate that is refused or no version in common, is worth a line
 fn ordinary(e: &io::Error) -> bool {
     let inner = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>());
     if matches!(inner, Some(rustls::Error::InvalidMessage(_))) {
@@ -301,11 +293,9 @@ impl Drop for Slot {
     }
 }
 
-// wrong logins for each address, so that guessing a password or a token can't go on as fast as a client can reconnect
 struct Failures {
     max: usize,
     period: Duration,
-    // how many, and when the last one was
     seen: Mutex<HashMap<IpAddr, (usize, Instant)>>,
 }
 
@@ -338,7 +328,6 @@ impl Failures {
     }
 }
 
-// what the connections of one server have in common, and where this one is from
 struct Context<'a> {
     db: &'a RwLock<Database>,
     durable: Option<&'a Durable>,
@@ -348,7 +337,6 @@ struct Context<'a> {
     ip: IpAddr,
 }
 
-// follows the changes to the users, so a connection can find out that its own user was changed
 struct Watch {
     generation: Arc<AtomicU64>,
     seen: u64,
@@ -360,7 +348,6 @@ impl Watch {
         Watch { generation, seen }
     }
 
-    // true once for each change
     fn changed(&mut self) -> bool {
         let now = self.generation.load(Ordering::Relaxed);
         let changed = now != self.seen;
@@ -371,8 +358,6 @@ impl Watch {
 
 fn run(stream: TcpStream, tls: Option<Arc<Tls>>, context: &Context) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    // a login is needed with a token or when there have been users. A connection that is open when the first user
-    // is made has to log in from then on, see `handle`
     let (required, watch) = {
         let db = shared(context.db);
         (context.token.is_some() || db.auth_required(), Watch::new(db.user_generation()))
@@ -404,11 +389,8 @@ fn handle<S: Connection>(
 ) -> io::Result<()> {
     let limits = context.limits;
     let mut role = if required { None } else { Some(Role::Admin) };
-    // the name of a user who logged in with a password. The token, and an open server, have none
     let mut user: Option<String> = None;
-    // the login in the middle, and what the users were when it started
     let mut pending: Option<(Exchange, u64)> = None;
-    // with a login needed the whole login has this long, so blank lines can't keep a connection that never logs in
     let mut login_by = Instant::now() + limits.login_timeout;
     // when the request being waited for has to be all there, moved only by one that was answered
     let mut deadline =
@@ -494,8 +476,6 @@ fn handle<S: Connection>(
             }
         };
 
-        // When the users have changed, a user who is gone or has another role is done. A connection that got in
-        // before there were any users has to log in now, and goes on as one that has not
         if let Some(current) = role {
             if watch.changed() {
                 match &user {
@@ -596,7 +576,6 @@ fn render(format: Format, response: &Document) -> Vec<u8> {
 }
 
 enum Login {
-    // `user` is the name and what the users were when the login started, for a login with a password
     Accepted {
         role: Role,
         response: Document,
@@ -701,7 +680,7 @@ fn respond(
         }
         Ok(request) if request.is_write() => {
             let response = run_write(db, request);
-            // taken on this thread right after the write, so it is this write's place in the log and no other's
+            // taken on this thread right after the write, so it is this write's place
             let position = Database::take_position();
             if let (Some(durable), Some(position)) = (durable, position) {
                 if let Err(e) = durable.wait(position) {
@@ -2106,7 +2085,6 @@ mod tests {
                 )
                 .contains(r#""created":true"#)
         );
-        // the connection that was open has to log in too, as a new one does
         assert!(open.ask(FIND).contains("authentication required"));
         assert!(login_as(&mut open, "boss", "boss password"));
         assert!(open.ask(FIND).contains(r#""a":1"#));
@@ -2454,8 +2432,6 @@ mod tests {
         run("find 100, binary", each / 10, binary_inserts);
     }
 
-    // ---- address keys, wrong logins, users that change
-
     #[test]
     fn an_ipv6_address_is_counted_by_its_64() {
         let ip = |text: &str| address_key(text.parse().unwrap());
@@ -2558,7 +2534,6 @@ mod tests {
         assert!(reply.contains("log in again"), "{}", reply);
         assert_eq!(amy.ask(FIND), "");
 
-        // a user changing own password, and the token, are not ended by changes to the users
         let own = r#"{"cmd":"updateUser","user":"boss","password":"boss new password"}"#;
         assert!(boss.ask(own).contains(r#""updated":true"#));
         assert!(boss.ask(FIND).contains(r#""ok":true"#));
@@ -2580,7 +2555,6 @@ mod tests {
         let mut zed = Client::connect(addr);
         let first = "n,,n=zed,r=clientnonce0123";
         let reply = zed.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
-        // changed between the two messages
         assert!(boss.ask(r#"{"cmd":"dropUser","user":"zed"}"#).contains(r#""dropped":true"#));
         let (last, _) = scram::client_final("zed password", first, &payload(&reply));
         let reply = zed.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last));
@@ -2603,7 +2577,6 @@ mod tests {
         let reply = open.ask(INSERT);
         assert!(reply.contains("authentication required"), "{}", reply);
         assert!(open.ask(FIND).contains("authentication required"));
-        // and it has the time of a login now, not the idle time
         thread::sleep(Duration::from_millis(600));
         assert_eq!(open.ask(FIND), "");
 

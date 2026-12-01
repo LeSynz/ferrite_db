@@ -138,7 +138,6 @@ impl Value {
     }
 }
 
-// most values in a big array are plain, so only a container is asked
 fn deepest<'a>(values: impl Iterator<Item = &'a Value>) -> usize {
     let mut deepest = 0;
     for value in values {
@@ -149,8 +148,6 @@ fn deepest<'a>(values: impl Iterator<Item = &'a Value>) -> usize {
     deepest
 }
 
-// fields have no order, so both sides go through by name. A plain list of up to LIST_MAX
-// fields is ordered on the stack, which allocates nothing.
 fn fields_cmp(a: &Fields, b: &Fields) -> Ordering {
     match (a.as_list(), b.as_list()) {
         (Some(a), Some(b)) if a.len() <= LIST_MAX && b.len() <= LIST_MAX => {

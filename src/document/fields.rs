@@ -12,7 +12,6 @@ pub type Name = Arc<str>;
 // document doesn't make every lookup a walk
 pub const LIST_MAX: usize = 24;
 
-// the positions of a list's fields in order of name, found on the stack
 pub fn name_order<'a>(list: &[(Name, Value)], order: &'a mut [u8; LIST_MAX]) -> &'a [u8] {
     for i in 0..list.len() {
         let mut at = i;
@@ -88,7 +87,6 @@ impl Fields {
         self.get(name).is_some()
     }
 
-    // the name is only turned into an Arc when it is a new field
     pub fn insert<N: AsRef<str> + Into<Name>>(&mut self, name: N, value: Value) -> Option<Value> {
         match self {
             Fields::List(list) => {

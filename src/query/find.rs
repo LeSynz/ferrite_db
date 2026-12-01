@@ -43,7 +43,6 @@ pub fn arrange<'a>(found: Vec<Found<'a>>, options: &FindOptions) -> Vec<&'a Docu
             .collect();
     }
 
-    // a key per sort field of each document in `found`, worked out once and not at every comparison
     let width = options.sort.len();
     let mut keys = Vec::with_capacity(found.len() * width);
     for (_, doc) in &found {
@@ -91,7 +90,6 @@ fn compare(
     found[a].0.cmp(found[b].0)
 }
 
-// the smallest value the path leads to going up, the largest going down, null if there is none
 fn sort_key<'a>(doc: &'a Document, path: &str, descending: bool) -> Option<&'a Value> {
     let mut parts = path.split('.');
     let mut current = parts.next().and_then(|first| doc.fields.get(first));
@@ -100,7 +98,6 @@ fn sort_key<'a>(doc: &'a Document, path: &str, descending: bool) -> Option<&'a V
             Some(Value::Document(inner)) => {
                 current = inner.fields.get(part);
             }
-            // an array on the way, which `resolve` goes through
             Some(_) => {
                 return pick(&doc.resolve(path), descending);
             }
@@ -414,7 +411,6 @@ mod tests {
         assert_eq!(first[2..], ["a", "c", "b"]);
     }
 
-    // cargo test --release sort_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn sort_bench() {

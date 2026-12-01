@@ -12,10 +12,8 @@ const MAX_SIZE: usize = 256 << 10;
 const MAX_DFA: usize = 1 << 20;
 const CACHE_MAX: usize = 64;
 
-// per thread, and when it is full the pattern asked for longest ago goes
 #[derive(Default)]
 struct Cache {
-    // options, then pattern, with the tick it was last asked for
     entries: HashMap<String, HashMap<String, (Arc<Regex>, u64)>>,
     tick: u64,
 }

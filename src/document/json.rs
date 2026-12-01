@@ -53,8 +53,7 @@ fn write_value(out: &mut String, value: &Value) {
     }
 }
 
-// {:?} writes 1e300 where to_string would write 301 digits, and always has a '.' or an 'e',
-// so a float reads back as a float
+// {:?} keeps 1e300 short and always has a '.' or an 'e'
 fn write_float(out: &mut String, n: f64) {
     if n.is_finite() {
         let _ = write!(out, "{:?}", n);
@@ -277,7 +276,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // borrowed from the input unless it has an escape in it
     fn string(&mut self) -> Result<Cow<'a, str>, Error> {
         self.expect(b'"')?;
         let text = self.text;
@@ -800,7 +798,6 @@ mod tests {
         }
     }
 
-    // cargo test --release document_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn document_bench() {

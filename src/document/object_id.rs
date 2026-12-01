@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{ AtomicU64, Ordering };
 use std::time::{ SystemTime, UNIX_EPOCH };
 
-// seconds in the top half, counter in the bottom, zero until the first id
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 // a restarted process can get the same pid in the same second, so the counter starts at random
@@ -20,8 +19,7 @@ fn process_id() -> u32 {
     *PID.get_or_init(std::process::id)
 }
 
-// one more, or the new second with the counter going on. A clock that went back keeps the
-// old second, so ids from one process only go up
+// a clock that went back keeps the old second, so ids only go up
 fn step(last: u64, now: u32) -> u64 {
     let next = last.wrapping_add(1);
     if (now as u64) > next >> 32 {

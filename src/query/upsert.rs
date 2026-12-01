@@ -3,7 +3,6 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// the equalities of the filter, plain or with $eq, at the top and in an $and or a $or of one filter
 // {"name": "a", "address.city": "b"} gives {"name": "a", "address": {"city": "b"}}
 pub fn seed(filter: &Document) -> Result<Document, Error> {
     let mut doc = Document::new();
