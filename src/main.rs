@@ -4,6 +4,7 @@ use std::process;
 use std::time::Duration;
 
 use crate::engine::database::Database;
+use crate::engine::memory;
 use crate::server::{ auth, tls };
 use crate::storage::log::SyncPolicy;
 
@@ -84,6 +85,29 @@ fn main() {
         eprintln!("warning: listening on {} without TLS, so the token goes over the network as plain text", addr);
     }
 
+    // in megabytes, the size of the whole process counts
+    let max_memory = match std::env::var("FERRITE_MAX_MEMORY") {
+        Ok(text) =>
+            match text.parse::<usize>() {
+                Ok(mb) if mb > 0 && memory::resident().is_some() => Some(mb << 20),
+                Ok(_) => {
+                    eprintln!(
+                        "FERRITE_MAX_MEMORY has to be above 0, and needs /proc to be measured"
+                    );
+                    process::exit(1);
+                }
+                Err(_) => {
+                    eprintln!("FERRITE_MAX_MEMORY must be a number of megabytes");
+                    process::exit(1);
+                }
+            }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            eprintln!("FERRITE_MAX_MEMORY is not valid text");
+            process::exit(1);
+        }
+    };
+
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("cannot listen on {}: {}", addr, e);
         process::exit(1);
@@ -92,6 +116,10 @@ fn main() {
         eprintln!("{}", e);
         process::exit(1);
     });
+
+    if let Some(max) = max_memory {
+        memory::watch(max, db.full_flag());
+    }
 
     println!(
         "ferrite listening on {}{}{}",

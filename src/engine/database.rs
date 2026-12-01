@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{ AtomicUsize, Ordering };
-use std::sync::{ Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard };
+use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
+use std::sync::{ Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard };
 
 use super::collection::Collection;
 use crate::error::Error;
@@ -55,6 +55,8 @@ pub struct Database {
     compact_min: usize,
     // after a compaction that failed, not again until the log is this long
     compact_retry_at: AtomicUsize,
+    // set by `memory::watch` when the process is at its memory limit
+    full: Arc<AtomicBool>,
 }
 
 impl Database {
@@ -65,6 +67,7 @@ impl Database {
             log: None,
             compact_min: COMPACT_MIN,
             compact_retry_at: AtomicUsize::new(0),
+            full: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -131,6 +134,18 @@ impl Database {
             Some(log) => logging(log).healthy(),
             None => Ok(()),
         }
+    }
+
+    pub fn full_flag(&self) -> Arc<AtomicBool> {
+        self.full.clone()
+    }
+
+    // For what makes the database bigger. Deletes are still let through, they are the way out.
+    fn has_room(&self) -> Result<(), Error> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(Error::limit("the server is at its memory limit, delete something first"));
+        }
+        Ok(())
     }
 
     // apply first, log after, so failed changes never reach the log. Called with the lock
@@ -279,6 +294,7 @@ impl Database {
 
     pub fn insert_in(&self, collection: &str, mut doc: Document) -> Result<ObjectId, Error> {
         self.writable()?;
+        self.has_room()?;
         doc.check_names()?;
         // replay needs the same _id
         doc.ensure_id();
@@ -297,6 +313,7 @@ impl Database {
         limit: Option<usize>
     ) -> Result<usize, Error> {
         self.writable()?;
+        self.has_room()?;
         // the time is decided here, so that the log has it and a replay gets the same
         let stamped = stamp_time(update, now_ms())?;
         let update = stamped.as_ref().unwrap_or(update);
@@ -378,6 +395,7 @@ impl Database {
 
     pub fn create_index_in(&self, collection: &str, field: &str) -> Result<bool, Error> {
         self.writable()?;
+        self.has_room()?;
         if field.split('.').any(bad_field_name) {
             return Err(Error::invalid("bad index field"));
         }

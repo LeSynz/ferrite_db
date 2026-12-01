@@ -164,3 +164,13 @@ cargo run
 ## License
 
 MIT
+
+## Memory limit
+
+The whole database lives in RAM. To keep it from growing until the system kills the process, set a limit in megabytes:
+
+```
+FERRITE_MAX_MEMORY=3000 cargo run
+```
+
+The size of the whole process is looked at every 100 ms (Linux only, it reads `/proc`). At the limit, `insert`, `update`, upserts and `createIndex` are refused with a `limit` error, and deletes still work. Writes are allowed again once the process is under nine tenths of the limit. A burst of writes can pass the limit by what it adds in 100 ms, so leave some room under what the machine has.

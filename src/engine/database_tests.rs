@@ -1297,3 +1297,22 @@ fn many_threads_changing_collections_at_once_lose_nothing_and_the_log_replays_th
     assert_eq!(kept, threads * per_thread - (threads * per_thread) / 3);
     fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_full_database_takes_deletes_and_nothing_that_grows_it() {
+    let mut db = Database::new();
+    let id = db.insert("users", person(30)).unwrap();
+    db.ensure_collection("users");
+    db.full_flag().store(true, Ordering::Relaxed);
+
+    assert_eq!(db.insert_in("users", person(31)).unwrap_err().code(), "limit");
+    let update = db.update_in("users", &Document::new(), &add_to_age(1), None);
+    assert_eq!(update.unwrap_err().code(), "limit");
+    assert_eq!(db.create_index_in("users", "age").unwrap_err().code(), "limit");
+    assert_eq!(db.upsert_in("users", &age_over(100), &add_to_age(1)).unwrap_err().code(), "limit");
+    assert!(db.get("users", &id).is_some());
+    assert!(db.delete_in("users", &id).unwrap());
+
+    db.full_flag().store(false, Ordering::Relaxed);
+    db.insert_in("users", person(31)).unwrap();
+}
