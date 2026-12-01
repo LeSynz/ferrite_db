@@ -1,7 +1,8 @@
 use std::io::{ self, BufRead, BufReader, ErrorKind, Read, Write };
-use std::net::{ Shutdown, TcpListener, TcpStream };
+use std::collections::HashMap;
+use std::net::{ IpAddr, Shutdown, TcpListener, TcpStream };
 use std::sync::atomic::{ AtomicUsize, Ordering };
-use std::sync::{ Arc, RwLock, RwLockReadGuard, RwLockWriteGuard };
+use std::sync::{ Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard };
 use std::thread;
 use std::time::{ Duration, Instant };
 
@@ -30,6 +31,8 @@ pub struct Limits {
     // longest request in bytes, newline included
     pub max_line: usize,
     pub max_connections: usize,
+    // open connections from one IP address, so that one client can't use up all the slots
+    pub max_per_address: usize,
     // a client that sends or reads nothing for this long is dropped
     pub idle_timeout: Duration,
     // a client that has not logged in by then is dropped, when there is a token
@@ -41,6 +44,7 @@ impl Default for Limits {
         Limits {
             max_line: 16 << 20,
             max_connections: 1000,
+            max_per_address: 100,
             idle_timeout: Duration::from_secs(60),
             login_timeout: Duration::from_secs(10),
         }
@@ -141,10 +145,11 @@ pub fn serve_with(
     let db = Arc::new(RwLock::new(db));
     let token: Option<Arc<str>> = token.map(Arc::from);
     let active = Arc::new(AtomicUsize::new(0));
+    let per_address: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut last_report: Option<Instant> = None;
 
     for stream in listener.incoming() {
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
                 // Running out of file descriptors fails every accept at once, and trying
@@ -158,17 +163,35 @@ pub fn serve_with(
             }
         };
 
+        // a client that has already gone has no address, and nothing to answer
+        let Ok(peer) = stream.peer_addr() else {
+            continue;
+        };
+        // an IPv4 client on a dual-stack socket shows up as ::ffff:a.b.c.d
+        let ip = peer.ip().to_canonical();
+
         if active.fetch_add(1, Ordering::AcqRel) >= limits.max_connections {
             active.fetch_sub(1, Ordering::AcqRel);
-            // a client that is waiting to start TLS can't read a plain answer
-            if tls.is_none() {
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = send(&mut stream, &error(&Error::limit("too many connections")));
+            turn_away(stream, tls.is_some(), "too many connections");
+            continue;
+        }
+        let taken = {
+            let mut counts = per_address.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = counts.entry(ip).or_insert(0);
+            if *count >= limits.max_per_address {
+                false
+            } else {
+                *count += 1;
+                true
             }
+        };
+        if !taken {
+            active.fetch_sub(1, Ordering::AcqRel);
+            turn_away(stream, tls.is_some(), "too many connections from this address");
             continue;
         }
 
-        let slot = Slot(Arc::clone(&active));
+        let slot = Slot { active: Arc::clone(&active), per_address: Arc::clone(&per_address), ip };
         let db = Arc::clone(&db);
         let durable = durable.clone();
         let token = token.clone();
@@ -200,12 +223,32 @@ pub fn serve_with(
     }
 }
 
-// counts a connection until its thread ends, however it ends
-struct Slot(Arc<AtomicUsize>);
+// a client that is waiting to start TLS can't read a plain answer
+fn turn_away(mut stream: TcpStream, tls: bool, message: &str) {
+    if !tls {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = send(&mut stream, &error(&Error::limit(message)));
+    }
+}
+
+// counts a connection, in all and for its address, until its thread ends, however it ends
+struct Slot {
+    active: Arc<AtomicUsize>,
+    per_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        let mut counts = self.per_address.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            // so the map doesn't keep every address that ever connected
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -761,6 +804,34 @@ mod tests {
         assert!(reply.contains(r#""code":"limit""#), "{}", reply);
 
         // closing one frees a slot, once the server's thread notices
+        drop(first);
+        let mut served = false;
+        for _ in 0..100 {
+            if Client::connect(addr).ask(FIND).contains(r#""ok":true"#) {
+                served = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(served);
+        assert!(second.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_slot() {
+        let limits = Limits { max_per_address: 2, ..Limits::default() };
+        let addr = start_limited(limits);
+
+        let mut first = Client::connect(addr);
+        let mut second = Client::connect(addr);
+        assert!(first.ask(FIND).contains(r#""ok":true"#));
+        assert!(second.ask(FIND).contains(r#""ok":true"#));
+
+        let reply = Client::connect(addr).ask(FIND);
+        assert!(reply.contains("too many connections from this address"), "{}", reply);
+        assert!(reply.contains(r#""code":"limit""#), "{}", reply);
+
+        // the slot of an address comes back when its connection ends
         drop(first);
         let mut served = false;
         for _ in 0..100 {
