@@ -1,4 +1,7 @@
 use std::fmt;
+use std::sync::OnceLock;
+use std::sync::atomic::{ AtomicU64, Ordering };
+use std::time::Instant;
 
 // What went wrong, sorted by what the client can do about it
 #[derive(Debug, Clone, PartialEq)]
@@ -69,9 +72,38 @@ impl fmt::Display for Error {
     }
 }
 
+// lets a message that can repeat on every connection or request be printed once a second at most
+pub struct Throttle(AtomicU64);
+
+impl Throttle {
+    pub const fn new() -> Throttle {
+        Throttle(AtomicU64::new(0))
+    }
+
+    pub fn ready(&self) -> bool {
+        static START: OnceLock<Instant> = OnceLock::new();
+        // a second ahead, so the first call is ready
+        let now = (START.get_or_init(Instant::now).elapsed().as_millis() as u64) + 1000;
+        let last = self.0.load(Ordering::Relaxed);
+        now - last >= 1000 &&
+            self.0.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throttle_is_ready_once_a_second() {
+        let throttle = Throttle::new();
+        assert!(throttle.ready());
+        assert!(!throttle.ready());
+        assert!(!throttle.ready());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(throttle.ready());
+        assert!(!throttle.ready());
+    }
 
     #[test]
     fn every_kind_has_its_own_code_and_keeps_its_message() {

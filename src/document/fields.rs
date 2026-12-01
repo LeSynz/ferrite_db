@@ -10,7 +10,20 @@ pub type Name = Arc<str>;
 
 // a plain list is smaller and quicker up to this many fields, then a map, so a big
 // document doesn't make every lookup a walk
-const LIST_MAX: usize = 24;
+pub const LIST_MAX: usize = 24;
+
+// the positions of a list's fields in order of name, found on the stack
+pub fn name_order<'a>(list: &[(Name, Value)], order: &'a mut [u8; LIST_MAX]) -> &'a [u8] {
+    for i in 0..list.len() {
+        let mut at = i;
+        while at > 0 && list[order[at - 1] as usize].0 > list[i].0 {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = i as u8;
+    }
+    &order[..list.len()]
+}
 
 #[derive(Clone)]
 pub enum Fields {
@@ -35,6 +48,13 @@ impl Fields {
         match self {
             Fields::List(list) => list.len(),
             Fields::Map(map) => map.len(),
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[(Name, Value)]> {
+        match self {
+            Fields::List(list) => Some(list),
+            Fields::Map(_) => None,
         }
     }
 
@@ -68,23 +88,30 @@ impl Fields {
         self.get(name).is_some()
     }
 
-    pub fn insert(&mut self, name: impl Into<Name>, value: Value) -> Option<Value> {
-        let name = name.into();
+    // the name is only turned into an Arc when it is a new field
+    pub fn insert<N: AsRef<str> + Into<Name>>(&mut self, name: N, value: Value) -> Option<Value> {
         match self {
             Fields::List(list) => {
-                if let Some(slot) = list.iter_mut().find(|(field, _)| *field == name) {
+                let text = name.as_ref();
+                if let Some(slot) = list.iter_mut().find(|(field, _)| &**field == text) {
                     return Some(std::mem::replace(&mut slot.1, value));
                 }
                 if list.len() < LIST_MAX {
-                    list.push((name, value));
+                    list.push((name.into(), value));
                     return None;
                 }
                 let mut map: HashMap<Name, Value> = std::mem::take(list).into_iter().collect();
-                map.insert(name, value);
+                map.insert(name.into(), value);
                 *self = Fields::Map(Box::new(map));
                 None
             }
-            Fields::Map(map) => map.insert(name, value),
+            Fields::Map(map) => {
+                if let Some(slot) = map.get_mut(name.as_ref()) {
+                    return Some(std::mem::replace(slot, value));
+                }
+                map.insert(name.into(), value);
+                None
+            }
         }
     }
 
@@ -191,7 +218,7 @@ impl Index<&str> for Fields {
     }
 }
 
-impl<N: Into<Name>> FromIterator<(N, Value)> for Fields {
+impl<N: AsRef<str> + Into<Name>> FromIterator<(N, Value)> for Fields {
     fn from_iter<I: IntoIterator<Item = (N, Value)>>(pairs: I) -> Fields {
         let mut fields = Fields::new();
         for (name, value) in pairs {
@@ -417,6 +444,24 @@ mod tests {
             f.share_names(&mut small, 5);
         }
         assert_eq!(small.len(), 5);
+    }
+
+    #[test]
+    fn replacing_a_field_keeps_its_name_and_place() {
+        for size in [3, LIST_MAX + 5] {
+            let mut f = Fields::new();
+            for i in 0..size {
+                f.insert(format!("f{}", i), n(i as i64));
+            }
+            let name: Name = Arc::from("f1");
+            let before: Vec<String> = f.keys().map(String::from).collect();
+            assert!(f.insert(Arc::clone(&name), n(100)) == Some(n(1)));
+            assert!(f.insert("f1", n(101)) == Some(n(100)));
+            assert_eq!(f.len(), size);
+            assert!(f.get("f1") == Some(&n(101)));
+            assert_eq!(f.keys().map(String::from).collect::<Vec<_>>(), before);
+            assert_eq!(Arc::strong_count(&name), 1);
+        }
     }
 
     #[test]

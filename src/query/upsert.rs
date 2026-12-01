@@ -3,7 +3,7 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// the plain equalities of the filter, at the top and in an $and
+// the equalities of the filter, plain or with $eq, at the top and in an $and or a $or of one filter
 // {"name": "a", "address.city": "b"} gives {"name": "a", "address": {"city": "b"}}
 pub fn seed(filter: &Document) -> Result<Document, Error> {
     let mut doc = Document::new();
@@ -13,11 +13,14 @@ pub fn seed(filter: &Document) -> Result<Document, Error> {
 
 fn add_equalities(doc: &mut Document, filter: &Document) -> Result<(), Error> {
     for (key, condition) in &filter.fields {
-        if key == "$and" {
+        if key == "$and" || key == "$or" {
             if let Value::Array(subs) = condition {
-                for sub in subs {
-                    if let Value::Document(sub) = sub {
-                        add_equalities(doc, sub)?;
+                // with one filter in it a $or says the same as a $and
+                if key == "$and" || subs.len() == 1 {
+                    for sub in subs {
+                        if let Value::Document(sub) = sub {
+                            add_equalities(doc, sub)?;
+                        }
                     }
                 }
             }
@@ -26,9 +29,17 @@ fn add_equalities(doc: &mut Document, filter: &Document) -> Result<(), Error> {
         if key.starts_with('$') {
             continue;
         }
-        if matches!(condition, Value::Document(ops) if is_operator_doc(ops)) {
-            continue;
-        }
+        let condition = match condition {
+            Value::Document(ops) if is_operator_doc(ops) => {
+                match ops.fields.get("$eq") {
+                    Some(wanted) => wanted,
+                    None => {
+                        continue;
+                    }
+                }
+            }
+            plain => plain,
+        };
 
         // the same thing asked twice is fine, two different things are not a document
         if let Some(existing) = doc.get_path(key) {
@@ -99,6 +110,18 @@ mod tests {
         assert_eq!(seeded(r#"{"$or":[{"a":1},{"b":2}],"c":3}"#), r#"{"c":3}"#);
         assert_eq!(seeded(r#"{"a":{"$not":{"$gt":1}}}"#), "{}");
         assert_eq!(seeded(r#"{"a":1,"$and":[{"a":1}]}"#), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn eq_and_a_or_of_one_filter_are_seeded_too() {
+        assert_eq!(seeded(r#"{"a":{"$eq":5}}"#), r#"{"a":5}"#);
+        assert_eq!(seeded(r#"{"a":{"$eq":5,"$gt":1},"b":{"$gt":1}}"#), r#"{"a":5}"#);
+        assert_eq!(seeded(r#"{"a.b":{"$eq":"x"}}"#), r#"{"a":{"b":"x"}}"#);
+        assert_eq!(seeded(r#"{"$or":[{"a":1,"b":{"$eq":2}}]}"#), r#"{"a":1,"b":2}"#);
+        assert_eq!(seeded(r#"{"$or":[{"$and":[{"a":1},{"b":2}]}]}"#), r#"{"a":1,"b":2}"#);
+        assert_eq!(seeded(r#"{"$or":[{"a":1},{"b":2}]}"#), "{}");
+        assert_eq!(seeded(r#"{"a":1,"$and":[{"a":{"$eq":1.0}}]}"#), r#"{"a":1}"#);
+        assert!(seed(&json(r#"{"a":1,"$or":[{"a":{"$eq":2}}]}"#)).is_err());
     }
 
     #[test]

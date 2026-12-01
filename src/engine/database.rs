@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
+use std::sync::atomic::{ AtomicBool, AtomicU64, AtomicUsize, Ordering };
 use std::sync::{ Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard };
 
 use super::collection::Collection;
@@ -24,14 +25,29 @@ use crate::users::{ check_name, Role, User };
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
 
-// a panic with one of these held poisons it, but what is behind them isn't left half changed in a way that
-// matters, so the others go on, as with the lock around the whole database
+// an update that changes up to this many documents is logged with their ids, which a replay finds without a scan
+const LOG_IDS_MAX: usize = 64;
+
+thread_local! {
+    // where in the log the last write of this thread went, see `Database::take_position`
+    static POSITION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+// a collection whose lock was poisoned is still read, a panic in the middle of a change may have left it half
+// changed, but nothing more is written to it
 fn reading<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn writing<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn writing<'a>(
+    lock: &'a RwLock<Collection>,
+    name: &str
+) -> Result<RwLockWriteGuard<'a, Collection>, Error> {
+    lock.write().map_err(|_| {
+        Error::storage(
+            format!("collection {} was left half changed by a panic, restart the server", name)
+        )
+    })
 }
 
 fn logging(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
@@ -52,6 +68,14 @@ pub struct Database {
     compact_retry_at: AtomicUsize,
     // set by `memory::watch` when the process is at its memory limit
     full: Arc<AtomicBool>,
+    durable: Option<Durable>,
+    // documents and indexes, and entries in the log, kept for `wants_compaction` so it takes no lock but the log's
+    live: AtomicUsize,
+    logged: AtomicUsize,
+    // once there has been a user there is a login for good, even if the users are gone
+    auth_seen: bool,
+    // counts changes to the users, so a connection can tell that its role may have changed
+    generation: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -63,6 +87,11 @@ impl Database {
             compact_min: COMPACT_MIN,
             compact_retry_at: AtomicUsize::new(0),
             full: Arc::new(AtomicBool::new(false)),
+            durable: None,
+            live: AtomicUsize::new(0),
+            logged: AtomicUsize::new(0),
+            auth_seen: false,
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -75,7 +104,10 @@ impl Database {
                 Error::storage(format!("entry {} of the log could not be applied: {}", applied, e))
             })
         })?;
+        db.durable = log.durable();
+        db.logged.store(log.len(), Ordering::Relaxed);
         db.log = Some(Mutex::new(log));
+        db.count_live();
         db.compact_if_wanted();
         Ok(db)
     }
@@ -110,6 +142,7 @@ impl Database {
             }
             Entry::PutUser { name, user } => {
                 self.users.insert(name, user);
+                self.auth_seen = true;
             }
             Entry::DropUser { name } => {
                 self.users.remove(&name);
@@ -118,12 +151,29 @@ impl Database {
         Ok(())
     }
 
-    pub fn durable(&self) -> Option<Durable> {
-        self.log.as_ref().and_then(|log| logging(log).durable())
+    fn count_live(&mut self) {
+        let mut live = 0;
+        for cell in self.collections.values_mut() {
+            let c = cell.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+            live += c.len() + c.index_fields().count();
+        }
+        self.live.store(live, Ordering::Relaxed);
     }
 
-    // a log that has stopped taking writes means no more changes. What is in memory can still be read until a restart
-    fn writable(&self) -> Result<(), Error> {
+    pub fn durable(&self) -> Option<Durable> {
+        self.durable.clone()
+    }
+
+    // The place in the log that the last write of this thread got, to wait for with `Durable::wait`, or None if it
+    // appended nothing (it failed, or changed nothing). Takes it, so a write that follows starts from none.
+    pub fn take_position() -> Option<u64> {
+        POSITION.take()
+    }
+
+    // the start of every write. A log that has stopped taking writes means no more changes, what is in memory can
+    // still be read until a restart
+    fn begin(&self) -> Result<(), Error> {
+        POSITION.set(None);
         match &self.log {
             Some(log) => logging(log).healthy(),
             None => Ok(()),
@@ -145,34 +195,29 @@ impl Database {
     // apply first, log after, so failed changes never reach the log. Called with the collection's lock held, so its
     // entries are in the order it was changed in, which is all a replay needs
     fn log(&self, entry: Entry) -> Result<(), Error> {
-        match &self.log {
-            Some(log) => logging(log).append(&entry),
-            None => Ok(()),
-        }
+        let Some(log) = &self.log else {
+            return Ok(());
+        };
+        let mut log = logging(log);
+        log.append(&entry)?;
+        self.logged.store(log.len(), Ordering::Relaxed);
+        // with the log still locked, so nothing else has been appended since
+        POSITION.set(self.durable.as_ref().map(Durable::appended));
+        Ok(())
     }
 
-    // whether the log is long enough, and mostly entries a later one made pointless, to be rewritten
+    // whether the log is long enough, and mostly entries a later one made pointless, to be rewritten. Most calls end
+    // at the first check, and none takes a lock until the last
     pub fn wants_compaction(&self) -> bool {
         let Some(log) = &self.log else {
             return false;
         };
-        let (len, healthy) = {
-            let log = logging(log);
-            (log.len(), log.healthy().is_ok())
-        };
-        if !healthy || len < self.compact_min.max(self.compact_retry_at.load(Ordering::Relaxed)) {
+        let len = self.logged.load(Ordering::Relaxed);
+        if len < self.compact_min.max(self.compact_retry_at.load(Ordering::Relaxed)) {
             return false;
         }
-
-        let needed: usize =
-            self.collections
-                .values()
-                .map(|c| {
-                    let c = reading(c);
-                    c.len() + c.index_fields().count()
-                })
-                .sum::<usize>() + self.users.len();
-        len >= 2 * needed
+        let needed = self.live.load(Ordering::Relaxed) + self.users.len();
+        len >= 2 * needed && logging(log).healthy().is_ok()
     }
 
     // The change that got us here already succeeded, so a failure is only reported.
@@ -180,7 +225,7 @@ impl Database {
         if !self.wants_compaction() {
             return;
         }
-        let len = self.log.as_ref().map_or(0, |log| logging(log).len());
+        let len = self.logged.load(Ordering::Relaxed);
         if let Err(e) = self.compact() {
             eprintln!("cannot compact log: {}", e);
             // not on the very next write, each try rewrites everything under the write lock
@@ -194,6 +239,12 @@ impl Database {
             return Err(Error::invalid("database has no log"));
         };
         let log = log.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // a collection that may be half changed must not become the only copy
+        if self.collections.values().any(|c| c.is_poisoned()) {
+            return Err(
+                Error::storage("a collection was left half changed by a panic, not compacting")
+            );
+        }
 
         let entries = self.collections.iter_mut().flat_map(|(name, c)| {
             let c: &Collection = c.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -210,11 +261,27 @@ impl Database {
             name: name.clone(),
             user: user.clone(),
         });
-        log.compact(entries.chain(users))
+        log.compact(entries.chain(users))?;
+        self.logged.store(log.len(), Ordering::Relaxed);
+        self.compact_retry_at.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
+    #[cfg(test)]
     pub fn has_users(&self) -> bool {
         !self.users.is_empty()
+    }
+
+    // Whether a login is needed. Once there has been a user it stays true, so dropping the users doesn't turn
+    // every new connection into an admin. A token is the caller's to add to this.
+    pub fn auth_required(&self) -> bool {
+        self.auth_seen
+    }
+
+    // Goes up with every change to the users. A connection that keeps a copy and sees it differ looks its
+    // user up again with `user`, and is done if the user is gone or has another role.
+    pub fn user_generation(&self) -> Arc<AtomicU64> {
+        self.generation.clone()
     }
 
     pub fn user(&self, name: &str) -> Option<&User> {
@@ -230,13 +297,34 @@ impl Database {
         users
     }
 
+    fn admins(&self) -> usize {
+        self.users
+            .values()
+            .filter(|user| user.role == Role::Admin)
+            .count()
+    }
+
+    fn users_changed(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // `user` is built before this is called, with `User::new`, which is slow on purpose
     pub fn create_user(&mut self, name: &str, user: User) -> Result<(), Error> {
-        self.writable()?;
+        self.begin()?;
         check_name(name)?;
         if self.users.contains_key(name) {
             return Err(Error::duplicate(format!("user {} exists already", name)));
         }
+        if self.users.is_empty() && user.role != Role::Admin {
+            return Err(
+                Error::invalid(
+                    "the first user has to be an admin, or there is nobody to make the others"
+                )
+            );
+        }
         self.users.insert(name.to_string(), user.clone());
+        self.auth_seen = true;
+        self.users_changed();
         self.log(Entry::PutUser { name: name.to_string(), user })
     }
 
@@ -247,21 +335,31 @@ impl Database {
         keys: Option<User>,
         role: Option<Role>
     ) -> Result<(), Error> {
-        self.writable()?;
+        self.begin()?;
         let Some(current) = self.users.get(name) else {
             return Err(Error::invalid(format!("there is no user {}", name)));
         };
+        let role = role.unwrap_or(current.role);
+        if current.role == Role::Admin && role != Role::Admin && self.admins() == 1 {
+            return Err(Error::invalid("the last admin can't be given another role"));
+        }
         let mut user = keys.unwrap_or_else(|| current.clone());
-        user.role = role.unwrap_or(current.role);
+        user.role = role;
         self.users.insert(name.to_string(), user.clone());
+        self.users_changed();
         self.log(Entry::PutUser { name: name.to_string(), user })
     }
 
     pub fn drop_user(&mut self, name: &str) -> Result<(), Error> {
-        self.writable()?;
-        if self.users.remove(name).is_none() {
+        self.begin()?;
+        let Some(current) = self.users.get(name) else {
             return Err(Error::invalid(format!("there is no user {}", name)));
+        };
+        if self.users.len() == 1 || (current.role == Role::Admin && self.admins() == 1) {
+            return Err(Error::invalid("the last admin can't be dropped"));
         }
+        self.users.remove(name);
+        self.users_changed();
         self.log(Entry::DropUser { name: name.to_string() })
     }
 
@@ -281,13 +379,24 @@ impl Database {
     }
 
     pub fn insert_in(&self, collection: &str, mut doc: Document) -> Result<ObjectId, Error> {
-        self.writable()?;
+        self.begin()?;
         self.has_room()?;
         doc.check_names()?;
         // replay needs the same _id
         doc.ensure_id();
-        let mut target = writing(self.cell(collection)?);
+        let mut target = writing(self.cell(collection)?, collection)?;
+        self.insert_locked(&mut target, collection, doc)
+    }
+
+    // the document has its names checked and an _id already
+    fn insert_locked(
+        &self,
+        target: &mut Collection,
+        collection: &str,
+        doc: Document
+    ) -> Result<ObjectId, Error> {
         let id = target.insert(doc.clone())?;
+        self.live.fetch_add(1, Ordering::Relaxed);
         self.log(Entry::Insert { collection: collection.to_string(), doc })?;
         Ok(id)
     }
@@ -299,7 +408,7 @@ impl Database {
         update: &Document,
         limit: Option<usize>
     ) -> Result<usize, Error> {
-        self.writable()?;
+        self.begin()?;
         self.has_room()?;
         // the time is decided here, so that the log has it and a replay gets the same
         let stamped = stamp_time(update, now_ms())?;
@@ -310,50 +419,78 @@ impl Database {
             validate_update(update)?;
             return Ok(0);
         };
-        let mut target = writing(cell);
+        let mut target = writing(cell, collection)?;
         let ids = target.update(filter, update, limit)?;
-        if !ids.is_empty() {
-            // which documents a limit picks is not repeatable, so a replay gets the ids
-            let filter = if limit.is_some() {
-                logged_filter(&ids, filter, uses_filter(update))
-            } else {
-                filter.clone()
-            };
-            self.log(Entry::Update {
-                collection: collection.to_string(),
-                filter,
-                update: update.clone(),
-            })?;
-        }
+        self.log_update(collection, filter, update, limit, &ids)?;
         Ok(ids.len())
     }
 
-    // the document an update makes when nothing matched, from the equalities of the filter and the update with
-    // $setOnInsert. It is inserted and that is what is logged, so a replay needs neither
+    // which documents a limit picks is not repeatable, so a replay gets the ids. It gets them for a few documents
+    // without a limit too, since finding them again by the filter can mean a scan for each entry
+    fn log_update(
+        &self,
+        collection: &str,
+        filter: &Document,
+        update: &Document,
+        limit: Option<usize>,
+        ids: &[ObjectId]
+    ) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let filter = if limit.is_some() || ids.len() <= LOG_IDS_MAX {
+            logged_filter(ids, filter, uses_filter(update))
+        } else {
+            filter.clone()
+        };
+        self.log(Entry::Update {
+            collection: collection.to_string(),
+            filter,
+            update: update.clone(),
+        })
+    }
+
+    // `update_in`, and when nothing matched the document an update makes from the equalities of the filter and the
+    // update with $setOnInsert, inserted, which is what is logged so a replay needs neither. All under one lock of
+    // the collection, so two of them with the same filter make one document. Gives how many were changed (1 for an
+    // insert) and the id of the new document.
     pub fn upsert_in(
         &self,
         collection: &str,
         filter: &Document,
-        update: &Document
-    ) -> Result<ObjectId, Error> {
-        self.writable()?;
-        validate(filter)?;
-        validate_update(update)?;
+        update: &Document,
+        limit: Option<usize>
+    ) -> Result<(usize, Option<ObjectId>), Error> {
+        self.begin()?;
+        self.has_room()?;
+        let stamped = stamp_time(update, now_ms())?;
+        let update = stamped.as_ref().unwrap_or(update);
+        let mut target = writing(self.cell(collection)?, collection)?;
+        let ids = target.update(filter, update, limit)?;
+        if !ids.is_empty() {
+            self.log_update(collection, filter, update, limit, &ids)?;
+            return Ok((ids.len(), None));
+        }
+
         let mut doc = seed(filter)?;
         let for_new = for_insert(update);
         apply_validated(&mut doc, for_new.as_ref().unwrap_or(update), filter)?;
-        self.insert_in(collection, doc)
+        doc.check_names()?;
+        doc.ensure_id();
+        let id = self.insert_locked(&mut target, collection, doc)?;
+        Ok((1, Some(id)))
     }
 
     pub fn delete_in(&self, collection: &str, id: &ObjectId) -> Result<bool, Error> {
-        self.writable()?;
+        self.begin()?;
         let Some(cell) = self.collections.get(collection) else {
             return Ok(false);
         };
-        let mut target = writing(cell);
+        let mut target = writing(cell, collection)?;
         if target.delete(id).is_none() {
             return Ok(false);
         }
+        self.live.fetch_sub(1, Ordering::Relaxed);
         self.log(Entry::Delete { collection: collection.to_string(), id: *id })?;
         Ok(true)
     }
@@ -364,30 +501,32 @@ impl Database {
         filter: &Document,
         limit: Option<usize>
     ) -> Result<usize, Error> {
-        self.writable()?;
+        self.begin()?;
         let Some(cell) = self.collections.get(collection) else {
             validate(filter)?;
             return Ok(0);
         };
-        let mut target = writing(cell);
+        let mut target = writing(cell, collection)?;
         let ids = target.delete_many(filter, limit)?;
         let count = ids.len();
         if count > 0 {
+            self.live.fetch_sub(count, Ordering::Relaxed);
             self.log(Entry::DeleteMany { collection: collection.to_string(), ids })?;
         }
         Ok(count)
     }
 
     pub fn create_index_in(&self, collection: &str, field: &str) -> Result<bool, Error> {
-        self.writable()?;
+        self.begin()?;
         self.has_room()?;
         if field.split('.').any(bad_field_name) {
             return Err(Error::invalid("bad index field"));
         }
-        let mut target = writing(self.cell(collection)?);
+        let mut target = writing(self.cell(collection)?, collection)?;
         if !target.create_index(field) {
             return Ok(false);
         }
+        self.live.fetch_add(1, Ordering::Relaxed);
         self.log(Entry::CreateIndex {
             collection: collection.to_string(),
             field: field.to_string(),
@@ -490,9 +629,9 @@ impl Database {
         collection: &str,
         filter: &Document,
         update: &Document
-    ) -> Result<ObjectId, Error> {
+    ) -> Result<(usize, Option<ObjectId>), Error> {
         self.ensure_collection(collection);
-        let result = self.upsert_in(collection, filter, update);
+        let result = self.upsert_in(collection, filter, update, None);
         self.compact_if_wanted();
         result
     }

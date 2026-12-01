@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::{ Error, Throttle };
 use crate::document::document::Document;
 use crate::document::json::from_json;
 use crate::document::object_id::ObjectId;
@@ -85,50 +85,54 @@ impl Request {
     }
 
     // the request as a document, which is what JSON text and the binary wire both come to
-    pub fn from_document(msg: Document) -> Result<Request, Error> {
-        let cmd = msg.text_field("cmd")?;
+    pub fn from_document(mut msg: Document) -> Result<Request, Error> {
+        let cmd = take_text(&mut msg, "cmd")?;
         match cmd.as_str() {
             "compact" => {
                 return Ok(Request::Compact);
             }
             "auth" => {
-                return Ok(Request::Auth { token: msg.text_field("token")? });
+                return Ok(Request::Auth { token: take_text(&mut msg, "token")? });
             }
             "scramStart" => {
-                return Ok(Request::ScramStart { payload: msg.text_field("payload")? });
+                return Ok(Request::ScramStart { payload: take_text(&mut msg, "payload")? });
             }
             "scramFinish" => {
-                return Ok(Request::ScramFinish { payload: msg.text_field("payload")? });
+                return Ok(Request::ScramFinish { payload: take_text(&mut msg, "payload")? });
             }
             "users" => {
                 return Ok(Request::Users);
             }
             "createUser" => {
                 return Ok(Request::CreateUser {
-                    name: msg.text_field("user")?,
-                    password: msg.text_field("password")?,
-                    role: Role::parse(&msg.text_field("role")?)?,
+                    name: take_text(&mut msg, "user")?,
+                    password: take_text(&mut msg, "password")?,
+                    role: Role::parse(&take_text(&mut msg, "role")?)?,
                 });
             }
             "updateUser" => {
-                let password = optional_text(&msg, "password")?;
-                let role = optional_text(&msg, "role")?
+                let password = optional_text(&mut msg, "password")?;
+                let role = optional_text(&mut msg, "role")?
                     .map(|role| Role::parse(&role))
                     .transpose()?;
                 if password.is_none() && role.is_none() {
                     return Err(Error::bad_request("updateUser needs a password or a role"));
                 }
-                return Ok(Request::UpdateUser { name: msg.text_field("user")?, password, role });
+                return Ok(Request::UpdateUser {
+                    name: take_text(&mut msg, "user")?,
+                    password,
+                    role,
+                });
             }
             "dropUser" => {
-                return Ok(Request::DropUser { name: msg.text_field("user")? });
+                return Ok(Request::DropUser { name: take_text(&mut msg, "user")? });
             }
             _ => {}
         }
 
-        let collection = msg.text_field("collection")?;
+        let collection = take_text(&mut msg, "collection")?;
         match cmd.as_str() {
-            "insert" => Ok(Request::Insert { collection, doc: msg.doc_field("doc")? }),
+            "insert" => Ok(Request::Insert { collection, doc: take_document(&mut msg, "doc")? }),
             "find" => {
                 let options = FindOptions {
                     sort: sort_spec(&msg)?,
@@ -138,12 +142,12 @@ impl Request {
                 let projection = read_projection(&msg)?;
                 Ok(Request::Find {
                     collection,
-                    filter: optional_filter(&msg)?,
+                    filter: optional_filter(&mut msg)?,
                     options,
                     projection,
                 })
             }
-            "count" => Ok(Request::Count { collection, filter: optional_filter(&msg)? }),
+            "count" => Ok(Request::Count { collection, filter: optional_filter(&mut msg)? }),
             "get" => {
                 Ok(Request::Get {
                     collection,
@@ -152,13 +156,13 @@ impl Request {
                 })
             }
             "update" => {
-                let mut update = msg.doc_field("update")?;
+                let mut update = take_document(&mut msg, "update")?;
                 // the array filters travel inside the update, so that the log keeps them
-                if let Some(filters) = msg.fields.get("arrayFilters") {
+                if let Some(filters) = msg.fields.remove("arrayFilters") {
                     if update.fields.contains_key("$arrayFilters") {
                         return Err(Error::bad_request("arrayFilters is given twice"));
                     }
-                    update.fields.insert("$arrayFilters", filters.clone());
+                    update.fields.insert("$arrayFilters", filters);
                 }
                 let upsert = match msg.fields.get("upsert") {
                     None => false,
@@ -169,7 +173,7 @@ impl Request {
                 };
                 Ok(Request::Update {
                     collection,
-                    filter: msg.doc_field("filter")?,
+                    filter: take_document(&mut msg, "filter")?,
                     update,
                     limit: whole_number(&msg, "limit", 1)?,
                     upsert,
@@ -182,7 +186,7 @@ impl Request {
                     (false, true) =>
                         Ok(Request::DeleteMany {
                             collection,
-                            filter: msg.doc_field("filter")?,
+                            filter: take_document(&mut msg, "filter")?,
                             limit: whole_number(&msg, "limit", 1)?,
                         }),
                     (true, true) =>
@@ -191,8 +195,8 @@ impl Request {
                 }
             }
             "createIndex" =>
-                Ok(Request::CreateIndex { collection, field: msg.text_field("field")? }),
-            cmd => Err(Error::bad_request(format!("unknown command {}", cmd))),
+                Ok(Request::CreateIndex { collection, field: take_text(&mut msg, "field")? }),
+            cmd => Err(Error::bad_request(format!("unknown command {}", shortened(cmd)))),
         }
     }
 
@@ -224,17 +228,38 @@ fn read_projection(msg: &Document) -> Result<Option<Projection>, Error> {
     }
 }
 
-fn optional_text(msg: &Document, name: &str) -> Result<Option<String>, Error> {
-    match msg.fields.get(name) {
-        None => Ok(None),
-        Some(_) => msg.text_field(name).map(Some),
+// these take the field out of the request instead of copying it, which for a document is all of it
+fn take_text(msg: &mut Document, name: &str) -> Result<String, Error> {
+    match msg.fields.remove(name) {
+        Some(Value::String(text)) => Ok(text),
+        _ => Err(Error::bad_request(format!("missing text field {}", name))),
     }
 }
 
-fn optional_filter(msg: &Document) -> Result<Document, Error> {
-    match msg.fields.get("filter") {
-        Some(_) => msg.doc_field("filter"),
-        None => Ok(Document::new()),
+fn take_document(msg: &mut Document, name: &str) -> Result<Document, Error> {
+    match msg.fields.remove(name) {
+        Some(Value::Document(doc)) => Ok(doc),
+        _ => Err(Error::bad_request(format!("missing document field {}", name))),
+    }
+}
+
+fn optional_text(msg: &mut Document, name: &str) -> Result<Option<String>, Error> {
+    if msg.fields.contains_key(name) { take_text(msg, name).map(Some) } else { Ok(None) }
+}
+
+fn optional_filter(msg: &mut Document) -> Result<Document, Error> {
+    if msg.fields.contains_key("filter") {
+        take_document(msg, "filter")
+    } else {
+        Ok(Document::new())
+    }
+}
+
+// client text that goes into an error is cut, so a request can't get a big reply by being wrong
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(64) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -301,18 +326,22 @@ pub fn read(db: &Database, request: &Request) -> Document {
     match request {
         Request::Find { collection, filter, options, projection } => {
             // the reply is built while the collection is locked, and a projection copies
-            // only what it keeps
+            // only what it keeps. It stops once the reply is known to be too big, instead of copying every match
             let found = db.find_with(collection, filter, options, |docs| {
-                let docs = docs
-                    .into_iter()
-                    .map(|doc| {
-                        Value::Document(match projection {
-                            Some(projection) => projection.apply(doc),
-                            None => doc.clone(),
-                        })
-                    })
-                    .collect();
-                ok("docs", Value::Array(docs))
+                let mut size = 0;
+                let mut copies = Vec::with_capacity(docs.len());
+                for doc in docs {
+                    let doc = match projection {
+                        Some(projection) => projection.apply(doc),
+                        None => doc.clone(),
+                    };
+                    size += weigh_document(&doc);
+                    if size > MAX_REPLY {
+                        return too_big();
+                    }
+                    copies.push(Value::Document(doc));
+                }
+                ok("docs", Value::Array(copies))
             });
             found.unwrap_or_else(|e| error(&e))
         }
@@ -358,6 +387,36 @@ pub fn read(db: &Database, request: &Request) -> Document {
 // no one reply is bigger than this, which a few big documents can come to
 pub const MAX_REPLY: usize = 64 << 20;
 
+// about the length of a value as JSON, a little under it if anything, so that going over MAX_REPLY by this is certain
+fn weigh(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 4,
+        Value::Int(n) => {
+            let digits = n
+                .unsigned_abs()
+                .checked_ilog10()
+                .map_or(1, |log| (log as usize) + 1);
+            digits + usize::from(*n < 0)
+        }
+        Value::Float(_) => 3,
+        Value::String(text) => text.len() + 2,
+        Value::ObjectId(_) => 35,
+        Value::Date(_) => 10,
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) + items.iter().map(weigh).sum::<usize>()
+        }
+        Value::Document(doc) => weigh_document(doc),
+    }
+}
+
+fn weigh_document(doc: &Document) -> usize {
+    let fields: usize = doc.fields
+        .iter()
+        .map(|(name, value)| name.len() + 3 + weigh(value))
+        .sum();
+    2 + doc.fields.len().saturating_sub(1) + fields
+}
+
 pub fn too_big() -> Document {
     error(&Error::limit("the reply would be too large, ask for fewer documents with limit"))
 }
@@ -372,6 +431,18 @@ impl Request {
                 Request::UpdateUser { .. } |
                 Request::DropUser { .. }
         )
+    }
+
+    // What a user request needs from the password, which takes a while to work out on purpose. Call it before taking
+    // the lock of the whole database, and only for a request that is allowed to run
+    pub fn keys(&self) -> Result<Option<User>, Error> {
+        match self {
+            Request::CreateUser { password, role, .. } => User::new(password, *role).map(Some),
+            Request::UpdateUser { password: Some(password), .. } => {
+                User::new(password, Role::Read).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     // the collection that has to exist before it runs, since only a caller with the whole database makes one
@@ -392,7 +463,8 @@ pub fn write(db: &mut Database, request: Request) -> Document {
         db.ensure_collection(collection);
     }
     let response = if request.exclusive() {
-        write_exclusive(db, request)
+        let keys = request.keys();
+        write_exclusive(db, request, keys)
     } else {
         write_shared(db, request)
     };
@@ -400,18 +472,23 @@ pub fn write(db: &mut Database, request: Request) -> Document {
     response
 }
 
-// The writes that need the whole database, which the server gives them with its lock.
-pub fn write_exclusive(db: &mut Database, request: Request) -> Document {
+// The writes that need the whole database, which the server gives them with its lock. `keys` is from `Request::keys`
+pub fn write_exclusive(
+    db: &mut Database,
+    request: Request,
+    keys: Result<Option<User>, Error>
+) -> Document {
     let result = match request {
         Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
-        // slow on purpose, and under the lock, but only an admin gets here
-        Request::CreateUser { name, password, role } => {
-            User::new(&password, role)
-                .and_then(|user| db.create_user(&name, user))
-                .map(|_| ("created", Value::Bool(true)))
+        Request::CreateUser { name, .. } => {
+            match keys {
+                Ok(Some(user)) =>
+                    db.create_user(&name, user).map(|_| ("created", Value::Bool(true))),
+                Ok(None) => Err(Error::bad_request("a user needs keys")),
+                Err(e) => Err(e),
+            }
         }
-        Request::UpdateUser { name, password, role } => {
-            let keys = password.map(|password| User::new(&password, Role::Read)).transpose();
+        Request::UpdateUser { name, role, .. } => {
             keys.and_then(|keys| db.update_user(&name, keys, role)).map(|_| (
                 "updated",
                 Value::Bool(true),
@@ -434,18 +511,18 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
             db.insert_in(&collection, doc).map(|id| ("id", Value::ObjectId(id)))
         }
         Request::Update { collection, filter, update, limit, upsert } => {
-            return match db.update_in(&collection, &filter, &update, limit) {
-                Ok(0) if upsert => {
-                    match db.upsert_in(&collection, &filter, &update) {
-                        Ok(id) => {
-                            ok_all(
-                                vec![("count", Value::Int(1)), ("upserted", Value::ObjectId(id))]
-                            )
-                        }
-                        Err(e) => error(&e),
-                    }
+            let result = if upsert {
+                db.upsert_in(&collection, &filter, &update, limit)
+            } else {
+                db.update_in(&collection, &filter, &update, limit).map(|count| (count, None))
+            };
+            return match result {
+                Ok((count, Some(id))) => {
+                    ok_all(
+                        vec![("count", Value::Int(count as i64)), ("upserted", Value::ObjectId(id))]
+                    )
                 }
-                Ok(count) => ok("count", Value::Int(count as i64)),
+                Ok((count, None)) => ok("count", Value::Int(count as i64)),
                 Err(e) => error(&e),
             };
         }
@@ -487,14 +564,36 @@ pub fn scram_reply(payload: &str) -> Document {
     ok("payload", Value::String(payload.to_string()))
 }
 
-pub fn error(error: &Error) -> Document {
+// what a storage error says is for the log of the server, it can have paths in it
+fn log_storage(detail: &str) {
+    static LOG: Throttle = Throttle::new();
+    if LOG.ready() {
+        eprintln!("storage error: {}", detail);
+    }
+}
+
+fn failure(code: &str, message: &str) -> Document {
     Document::from_pairs(
         vec![
             ("ok", Value::Bool(false)),
-            ("code", Value::String(error.code().to_string())),
-            ("error", Value::String(error.message().to_string()))
+            ("code", Value::String(code.to_string())),
+            ("error", Value::String(message.to_string()))
         ]
     )
+}
+
+pub fn error(error: &Error) -> Document {
+    if let Error::Storage(detail) = error {
+        log_storage(detail);
+        return failure(error.code(), "storage error, the cause is in the output of the server");
+    }
+    failure(error.code(), error.message())
+}
+
+// the change is applied in memory, but the log did not confirm that it reached the disk
+pub fn unconfirmed(error: &Error) -> Document {
+    log_storage(error.message());
+    failure(error.code(), "applied, but not confirmed on disk")
 }
 
 #[cfg(test)]
@@ -1066,6 +1165,16 @@ mod tests {
     #[test]
     fn users_are_made_listed_changed_and_dropped_with_commands() {
         let mut db = Database::new();
+        let first = run(
+            &mut db,
+            r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}"#
+        );
+        assert_eq!(code(&first), "invalid");
+        let boss = run(
+            &mut db,
+            r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#
+        );
+        assert!(succeeded(&boss));
         let made = run(
             &mut db,
             r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}"#
@@ -1088,7 +1197,10 @@ mod tests {
 
         let listing = run(&mut db, r#"{"cmd":"users"}"#);
         let text = to_json(&Value::Document(listing));
-        assert_eq!(text, r#"{"ok":true,"users":[{"name":"alice","role":"readWrite"}]}"#);
+        assert_eq!(
+            text,
+            r#"{"ok":true,"users":[{"name":"alice","role":"readWrite"},{"name":"boss","role":"admin"}]}"#
+        );
 
         let changed = run(&mut db, r#"{"cmd":"updateUser","user":"alice","role":"admin"}"#);
         assert!(succeeded(&changed));
@@ -1097,7 +1209,7 @@ mod tests {
             r#"{"cmd":"updateUser","user":"alice","password":"another password"}"#
         );
         assert!(succeeded(&changed));
-        assert_eq!(db.users(), vec![("alice", Role::Admin)]);
+        assert_eq!(db.users(), vec![("alice", Role::Admin), ("boss", Role::Admin)]);
         let nobody = run(&mut db, r#"{"cmd":"updateUser","user":"zed","role":"read"}"#);
         assert_eq!(code(&nobody), "invalid");
 
@@ -1398,5 +1510,96 @@ mod tests {
             );
             assert!(!succeeded(&run(&mut db, &line)), "{}", bad);
         }
+    }
+
+    fn message(reply: &Document) -> String {
+        match reply.fields.get("error") {
+            Some(Value::String(message)) => message.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_is_not_echoed_in_full() {
+        let mut db = Database::new();
+        let long = "x".repeat(100_000);
+        let reply = run(&mut db, &format!(r#"{{"cmd":"{}","collection":"c"}}"#, long));
+        assert_eq!(code(&reply), "bad_request");
+        assert!(message(&reply).len() < 100, "{}", message(&reply).len());
+        assert!(message(&reply).starts_with("unknown command xxx"));
+
+        let reply = run(&mut db, r#"{"cmd":"explode","collection":"c"}"#);
+        assert_eq!(message(&reply), "unknown command explode");
+
+        let reply = run(&mut db, &format!(r#"{{"cmd":"{}","collection":"c"}}"#, "é".repeat(100)));
+        assert_eq!(message(&reply).chars().count(), "unknown command ".len() + 64 + 3);
+    }
+
+    #[test]
+    fn a_storage_error_does_not_tell_the_client_where_the_log_is() {
+        let reply = error(&Error::storage("cannot replace /srv/secret/ferrite.log: denied"));
+        assert_eq!(code(&reply), "storage");
+        assert!(!message(&reply).contains("secret"), "{}", message(&reply));
+
+        let reply = unconfirmed(&Error::storage("cannot sync /srv/secret/ferrite.log"));
+        assert_eq!(code(&reply), "storage");
+        assert_eq!(message(&reply), "applied, but not confirmed on disk");
+
+        let reply = error(&Error::invalid("a message that stays"));
+        assert_eq!(message(&reply), "a message that stays");
+    }
+
+    #[test]
+    fn a_find_stops_building_a_reply_that_is_over_the_limit() {
+        let mut db = Database::new();
+        let megabyte = "x".repeat(1 << 20);
+        for i in 0..70 {
+            let doc = Document::from_pairs(
+                vec![("n", Value::Int(i)), ("pad", Value::String(megabyte.clone()))]
+            );
+            db.insert("big", doc).unwrap();
+        }
+
+        let reply = run(&mut db, r#"{"cmd":"find","collection":"big"}"#);
+        assert_eq!(code(&reply), "limit");
+        assert!(message(&reply).contains("limit"), "{}", message(&reply));
+
+        let few = run(&mut db, r#"{"cmd":"find","collection":"big","limit":10}"#);
+        assert!(succeeded(&few));
+        let kept = run(&mut db, r#"{"cmd":"find","collection":"big","projection":{"n":1}}"#);
+        assert!(succeeded(&kept));
+    }
+
+    #[test]
+    fn the_estimate_of_a_reply_is_never_over_its_json() {
+        let doc = from_json(
+            r#"{"a":null,"b":true,"c":-12345,"d":0,"e":1.5,"f":"héllo","g":{"$oid":"000000000000000000000000"},
+            "h":{"$date":1700000000000},"i":[1,[2,3],{"j":"k"}],"l":{"m":{"n":[]}},"o":-9223372036854775807}"#
+        ).unwrap();
+        let Value::Document(doc) = doc else { panic!("not a document") };
+        let json = to_json(&Value::Document(doc.clone()));
+        let size = weigh_document(&doc);
+        assert!(
+            size <= json.len() && size * 10 >= json.len() * 7,
+            "{} against {}",
+            size,
+            json.len()
+        );
+    }
+
+    #[test]
+    fn user_keys_are_made_for_the_requests_that_need_them() {
+        let parse = |line: &str| Request::parse(line).ok().unwrap();
+        let create = parse(
+            r#"{"cmd":"createUser","user":"a","password":"correct horse","role":"read"}"#
+        );
+        assert!(matches!(create.keys(), Ok(Some(user)) if user.role == Role::Read));
+        let weak = parse(r#"{"cmd":"createUser","user":"a","password":"short","role":"read"}"#);
+        assert_eq!(weak.keys().err().unwrap().code(), "invalid");
+        let role_only = parse(r#"{"cmd":"updateUser","user":"a","role":"admin"}"#);
+        assert!(matches!(role_only.keys(), Ok(None)));
+        let password = parse(r#"{"cmd":"updateUser","user":"a","password":"another horse"}"#);
+        assert!(matches!(password.keys(), Ok(Some(_))));
+        assert!(matches!(parse(r#"{"cmd":"compact"}"#).keys(), Ok(None)));
     }
 }

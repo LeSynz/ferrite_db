@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::fields::Fields;
 use super::object_id::ObjectId;
 use super::value::Value;
@@ -78,7 +80,7 @@ impl Document {
         let mut found = Vec::new();
         if let Some((first, rest)) = parts.split_first() {
             if let Some(value) = self.fields.get(*first) {
-                walk(value, rest, &mut found);
+                walk(value, rest, &mut found, &mut HashSet::new(), false);
             }
         }
         found
@@ -102,8 +104,11 @@ impl Document {
                             return f(&[]);
                         }
                     }
-                _ => {
+                Value::Array(_) => {
                     return f(&self.resolve(path));
+                }
+                _ => {
+                    return f(&[]);
                 }
             }
         }
@@ -113,13 +118,21 @@ impl Document {
     // makes the documents on the way and fails if one is something else. A number goes to that
     // position in an array, or adds to its end
     pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), Error> {
-        if path.split('.').any(bad_field_name) {
-            return Err(Error::invalid(format!("{:?} is not a field name", path)));
+        // a path can be as long as a request, so only collect as many parts as could be allowed
+        let mut parts = Vec::new();
+        let mut count = 0;
+        for part in path.split('.') {
+            if bad_field_name(part) {
+                return Err(Error::invalid(format!("{:?} is not a field name", path)));
+            }
+            if count < MAX_DOC_DEPTH {
+                parts.push(part);
+            }
+            count += 1;
         }
 
         // the depth is the number of parts, which keeps the recursion below small
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.len() + value.depth() > MAX_DOC_DEPTH {
+        if count + value.depth() > MAX_DOC_DEPTH {
             return Err(Error::limit(format!("{:?} would nest the document too deeply", path)));
         }
         set_in_document(self, &parts, value, path)
@@ -171,7 +184,15 @@ pub fn array_index(part: &str) -> Option<usize> {
     part.parse().ok()
 }
 
-fn walk<'a>(value: &'a Value, parts: &[&str], found: &mut Vec<&'a Value>) {
+// a position and an element lead to the same value, so arrays in arrays make the routes grow
+// exponentially: `seen` lets each array below the first be walked once for each place in the path
+fn walk<'a>(
+    value: &'a Value,
+    parts: &[&str],
+    found: &mut Vec<&'a Value>,
+    seen: &mut HashSet<(*const Value, usize)>,
+    in_array: bool
+) {
     let Some((part, rest)) = parts.split_first() else {
         found.push(value);
         return;
@@ -180,16 +201,19 @@ fn walk<'a>(value: &'a Value, parts: &[&str], found: &mut Vec<&'a Value>) {
     match value {
         Value::Document(doc) => {
             if let Some(next) = doc.fields.get(*part) {
-                walk(next, rest, found);
+                walk(next, rest, found, seen, in_array);
             }
         }
         Value::Array(items) => {
+            if in_array && !seen.insert((value, parts.len())) {
+                return;
+            }
             if let Some(next) = array_index(part).and_then(|i| items.get(i)) {
-                walk(next, rest, found);
+                walk(next, rest, found, seen, true);
             }
             for item in items {
                 if let Value::Document(_) = item {
-                    walk(item, parts, found);
+                    walk(item, parts, found, seen, true);
                 }
             }
         }
@@ -207,7 +231,7 @@ fn set_in_document(
         return Ok(());
     };
     if rest.is_empty() {
-        doc.fields.insert(first.to_string(), value);
+        doc.fields.insert(*first, value);
         return Ok(());
     }
 
@@ -223,11 +247,14 @@ fn set_in_value(target: &mut Value, parts: &[&str], value: Value, path: &str) ->
                 return Ok(());
             };
             let Some(index) = array_index(first) else {
-                return Err(
-                    Error::invalid(
-                        format!("cannot set {}, {} is not a position in an array", path, first)
-                    )
-                );
+                // digits too big for a usize are still a position, far past the end
+                let huge = !first.starts_with('0') && first.bytes().all(|b| b.is_ascii_digit());
+                let why = if huge {
+                    "is past the end of the array"
+                } else {
+                    "is not a position in an array"
+                };
+                return Err(Error::invalid(format!("cannot set {}, {} {}", path, first, why)));
             };
             if index > items.len() {
                 return Err(
@@ -580,5 +607,92 @@ mod tests {
         assert!(doc.set_path(&format!("a.0.{}", deep), Value::Int(1)).is_err());
         assert!(doc.set_path("a.0.b", Value::Int(1)).is_ok());
         assert_eq!(Value::Document(doc).depth(), 3);
+    }
+
+    // {"0": [{"0": [{"0": ... 1 ...}]}]}, which a path of zeros can follow by position or
+    // by element at every level
+    fn zeros(levels: usize) -> Document {
+        let mut value = Value::Int(1);
+        for _ in 0..levels {
+            let doc = Document::from_pairs(vec![("0", value)]);
+            value = Value::Array(vec![Value::Document(doc)]);
+        }
+        Document::from_pairs(vec![("0", value)])
+    }
+
+    #[test]
+    fn resolve_through_arrays_in_arrays_does_not_blow_up() {
+        let doc = zeros(45);
+        let start = std::time::Instant::now();
+        // 1 + 45 parts is every level by element, 1 + 90 every level by position
+        for parts in [46, 60, 70, 91] {
+            let path = vec!["0"; parts].join(".");
+            let found = doc.resolve(&path);
+            doc.with_values(&path, |values| assert_eq!(values.len(), found.len()));
+            // other routes end on the arrays and documents on the way, not many of them
+            let ints = found
+                .iter()
+                .filter(|v| matches!(v, Value::Int(1)))
+                .count();
+            assert!((1..=2).contains(&ints), "{} parts, {} ints", parts, ints);
+            assert!(found.len() < 200, "{} parts, {} found", parts, found.len());
+        }
+        assert!(doc.resolve(&vec!["0"; 92].join(".")).is_empty());
+        assert!(doc.resolve(&vec!["0"; 30].join(".")).len() < 200);
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn resolve_goes_through_arrays_of_documents_with_arrays() {
+        let c = |n: i64| Value::Document(Document::from_pairs(vec![("c", Value::Int(n))]));
+        let b = |items: Vec<Value>|
+            Value::Document(Document::from_pairs(vec![("b", Value::Array(items))]));
+        let doc = Document::from_pairs(
+            vec![("a", Value::Array(vec![b(vec![c(1), c(2)]), b(vec![c(3)]), b(vec![])]))]
+        );
+        let found = doc.resolve("a.b.c");
+        assert!(matches!(found[..], [Value::Int(1), Value::Int(2), Value::Int(3)]));
+        let found = doc.resolve("a.1.b.0.c");
+        assert!(matches!(found[..], [Value::Int(3)]));
+    }
+
+    #[test]
+    fn with_values_gives_nothing_through_a_plain_value() {
+        let doc = nested();
+        assert_eq!(
+            doc.with_values("name.x.y", |values| values.len()),
+            0
+        );
+        assert_eq!(
+            doc.with_values("address.city.zip.x", |values| values.len()),
+            0
+        );
+        assert_eq!(
+            doc.with_values("tags.0", |values| values.len()),
+            1
+        );
+    }
+
+    #[test]
+    fn set_path_checks_a_long_path_before_collecting_it() {
+        let mut doc = Document::new();
+        let long = vec!["a"; 1_000_000].join(".");
+        let error = doc.set_path(&long, Value::Int(1)).unwrap_err();
+        assert!(matches!(error, Error::Limit(_)));
+        let bad = format!("{}.$x", long);
+        assert!(matches!(doc.set_path(&bad, Value::Int(1)).unwrap_err(), Error::Invalid(_)));
+        assert!(doc.fields.is_empty());
+    }
+
+    #[test]
+    fn a_position_too_big_for_a_usize_is_past_the_end() {
+        let mut doc = with_arrays();
+        let message = |error: Error| error.to_string();
+        let huge = doc.set_path("scores.99999999999999999999999", Value::Int(1)).unwrap_err();
+        assert!(message(huge).contains("past the end"));
+        let leading = doc.set_path("scores.01", Value::Int(1)).unwrap_err();
+        assert!(message(leading).contains("not a position"));
+        let name = doc.set_path("scores.x", Value::Int(1)).unwrap_err();
+        assert!(message(name).contains("not a position"));
     }
 }

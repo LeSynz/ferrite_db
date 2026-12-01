@@ -19,7 +19,8 @@ pub fn decode(bytes: &[u8]) -> Result<Document, Error> {
 }
 
 pub fn encode(doc: &Document) -> Vec<u8> {
-    let mut out = vec![0u8; 4];
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&[0u8; 4]);
     put_document(&mut out, doc);
     let len = (out.len() - 4) as u32;
     out[..4].copy_from_slice(&len.to_le_bytes());

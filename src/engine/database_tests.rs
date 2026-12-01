@@ -759,6 +759,7 @@ fn after_a_write_to_the_log_fails_no_more_changes_are_taken() {
         db.log_mut().fail_next_write_after(9);
         let error = db.insert("users", person(2)).unwrap_err();
         assert!(matches!(error, Error::Storage(_)));
+        // the document that failed to log stays readable until a restart, by design
         assert_eq!(count(&db, "users"), 2);
 
         let before = count(&db, "users");
@@ -809,9 +810,12 @@ fn a_compaction_that_fails_waits_before_it_tries_again() {
         churn(&mut db, 4);
         assert!(db.retry_at() > first);
         assert_eq!(ages(&db), vec![15]);
+
+        fs::remove_dir_all(&tmp).unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.retry_at(), 0);
     }
 
-    fs::remove_dir_all(&tmp).unwrap();
     let db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(ages(&db), vec![15]);
     fs::remove_file(&path).unwrap();
@@ -847,8 +851,8 @@ fn user(role: Role) -> User {
 fn users_are_made_changed_and_dropped() {
     let mut db = Database::new();
     assert!(!db.has_users());
-    db.create_user("bob", user(Role::Read)).unwrap();
     db.create_user("alice", user(Role::Admin)).unwrap();
+    db.create_user("bob", user(Role::Read)).unwrap();
     assert!(db.has_users());
     assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::Read)]);
 
@@ -906,7 +910,7 @@ fn the_log_does_not_hold_the_password() {
     let path = temp_log("no_password");
     {
         let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-        let user = User::new("hunter2 hunter2 hunter2", Role::Read).unwrap();
+        let user = User::new("hunter2 hunter2 hunter2", Role::Admin).unwrap();
         db.create_user("alice", user).unwrap();
     }
     let bytes = fs::read(&path).unwrap();
@@ -1110,7 +1114,7 @@ fn an_upserted_document_is_the_same_after_a_restart_and_is_found_by_the_index() 
         );
         let filter = json(r#"{"name":"a","tags":[1,2]}"#);
         assert_eq!(db.update("c", &filter, &update, None).unwrap(), 0);
-        let id = db.upsert("c", &filter, &update).unwrap();
+        let id = db.upsert("c", &filter, &update).unwrap().1.unwrap();
         let found = db.find("c", &json(r#"{"name":"a"}"#), &FindOptions::default()).unwrap();
         assert_eq!(found.len(), 1);
         let stamp = found[0].get_path("made").cloned();
@@ -1153,7 +1157,7 @@ fn a_collection_that_is_busy_does_not_hold_up_another() {
     db.insert("free", json(r#"{"a":1}"#)).unwrap();
     let db = std::sync::Arc::new(db);
 
-    let held = writing(db.cell("busy").unwrap());
+    let held = writing(db.cell("busy").unwrap(), "busy").unwrap();
 
     let other = std::sync::Arc::clone(&db);
     finishes_within(5, move || {
@@ -1293,10 +1297,239 @@ fn a_full_database_takes_deletes_and_nothing_that_grows_it() {
     let update = db.update_in("users", &Document::new(), &add_to_age(1), None);
     assert_eq!(update.unwrap_err().code(), "limit");
     assert_eq!(db.create_index_in("users", "age").unwrap_err().code(), "limit");
-    assert_eq!(db.upsert_in("users", &age_over(100), &add_to_age(1)).unwrap_err().code(), "limit");
+    assert_eq!(db.upsert("users", &age_over(100), &add_to_age(1)).unwrap_err().code(), "limit");
     assert!(db.get("users", &id).is_some());
     assert!(db.delete_in("users", &id).unwrap());
 
     db.full_flag().store(false, Ordering::Relaxed);
     db.insert_in("users", person(31)).unwrap();
+}
+
+#[test]
+fn the_last_admin_stays_and_the_first_user_is_an_admin() {
+    let mut db = Database::new();
+    assert!(db.create_user("bob", user(Role::Read)).is_err());
+    assert!(!db.has_users());
+
+    db.create_user("alice", user(Role::Admin)).unwrap();
+    db.create_user("bob", user(Role::Read)).unwrap();
+    assert!(db.drop_user("alice").is_err());
+    assert!(db.update_user("alice", None, Some(Role::ReadWrite)).is_err());
+    // a password alone is fine
+    db.update_user("alice", Some(user(Role::Admin)), None).unwrap();
+
+    db.update_user("bob", None, Some(Role::Admin)).unwrap();
+    db.update_user("alice", None, Some(Role::Read)).unwrap();
+    assert!(db.drop_user("bob").is_err());
+    db.drop_user("alice").unwrap();
+    assert_eq!(db.users(), vec![("bob", Role::Admin)]);
+}
+
+#[test]
+fn a_login_stays_required_when_the_users_are_gone() {
+    let path = temp_log("login_sticks");
+    {
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+        log.append(
+            &(Entry::PutUser { name: String::from("alice"), user: user(Role::Admin) })
+        ).unwrap();
+        log.append(&(Entry::DropUser { name: String::from("alice") })).unwrap();
+    }
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert!(!db.has_users());
+    assert!(db.auth_required());
+    assert!(!Database::new().auth_required());
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn every_change_to_the_users_moves_the_generation() {
+    let mut db = Database::new();
+    let generation = db.user_generation();
+    let seen = || generation.load(Ordering::Relaxed);
+    assert_eq!(seen(), 0);
+    db.create_user("alice", user(Role::Admin)).unwrap();
+    db.create_user("bob", user(Role::Read)).unwrap();
+    assert_eq!(seen(), 2);
+    db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+    assert_eq!(seen(), 3);
+    db.drop_user("bob").unwrap();
+    assert_eq!(seen(), 4);
+    assert!(db.drop_user("bob").is_err());
+    assert_eq!(seen(), 4);
+}
+
+#[test]
+fn upserts_with_the_same_filter_at_once_make_one_document() {
+    let path = temp_log("upsert_race");
+    let (threads, each) = (8, 50);
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.ensure_collection("c");
+        let filter = json(r#"{"name":"x"}"#);
+        let update = json(r#"{"$inc":{"n":1}}"#);
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    for _ in 0..each {
+                        let (count, _) = db.upsert_in("c", &filter, &update, None).unwrap();
+                        assert_eq!(count, 1);
+                    }
+                });
+            }
+        });
+        let found = db.find("c", &filter, &FindOptions::default()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].get_path("n") == Some(&Value::Int(threads * each)));
+        db.compact().unwrap();
+    }
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    let found = db.find("c", &json(r#"{"name":"x"}"#), &FindOptions::default()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].get_path("n") == Some(&Value::Int(threads * each)));
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_upsert_says_whether_it_made_a_document_and_replays_the_same() {
+    let path = temp_log("upsert_log");
+    let id = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        let filter = json(r#"{"name":"x"}"#);
+        let set = json(r#"{"$set":{"v":1},"$setOnInsert":{"first":true}}"#);
+        let (count, id) = db.upsert("c", &filter, &set).unwrap();
+        assert_eq!((count, id.is_some()), (1, true));
+        let (count, again) = db.upsert("c", &filter, &json(r#"{"$set":{"v":2}}"#)).unwrap();
+        assert_eq!((count, again), (1, None));
+        id.unwrap()
+    };
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    let doc = db.get("c", &id).unwrap();
+    assert!(doc.get_path("v") == Some(&Value::Int(2)));
+    assert!(doc.get_path("first") == Some(&Value::Bool(true)));
+    assert_eq!(count(&db, "c"), 1);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_write_says_where_it_went_in_the_log() {
+    let path = temp_log("position");
+    let mut db = Database::open(&path, SyncPolicy::Group).unwrap();
+    assert_eq!(Database::take_position(), None);
+
+    db.insert("c", person(1)).unwrap();
+    assert_eq!(Database::take_position(), Some(1));
+    db.insert("c", person(2)).unwrap();
+    assert_eq!(Database::take_position(), Some(2));
+    // taken once
+    assert_eq!(Database::take_position(), None);
+
+    // writes that append nothing
+    db.update("c", &age_over(100), &add_to_age(1), None).unwrap();
+    assert_eq!(Database::take_position(), None);
+    db.delete("c", &ObjectId::new()).unwrap();
+    assert_eq!(Database::take_position(), None);
+    assert!(db.update("c", &Document::new(), &json(r#"{"$nope":1}"#), None).is_err());
+    assert_eq!(Database::take_position(), None);
+
+    db.update("c", &Document::new(), &add_to_age(1), None).unwrap();
+    assert_eq!(Database::take_position(), Some(3));
+    drop(db);
+    fs::remove_file(&path).unwrap();
+
+    let mut db = Database::new();
+    db.insert("c", person(1)).unwrap();
+    assert_eq!(Database::take_position(), None);
+}
+
+#[test]
+fn a_collection_left_half_changed_by_a_panic_is_read_but_not_written() {
+    let mut db = Database::new();
+    db.insert("bad", person(1)).unwrap();
+    db.insert("good", person(1)).unwrap();
+
+    let cell = db.cell("bad").unwrap();
+    let panicked = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _held = writing(cell, "bad").unwrap();
+                panic!("a bug somewhere");
+            })
+            .join()
+    });
+    assert!(panicked.is_err());
+
+    assert_eq!(count(&db, "bad"), 1);
+    let error = db.insert("bad", person(2)).unwrap_err();
+    assert!(matches!(error, Error::Storage(_)));
+    assert!(error.message().contains("half changed"), "{}", error);
+    assert!(db.update("bad", &Document::new(), &add_to_age(1), None).is_err());
+    assert!(db.delete_many("bad", &Document::new(), None).is_err());
+    assert_eq!(count(&db, "bad"), 1);
+
+    db.insert("good", person(2)).unwrap();
+    assert_eq!(count(&db, "good"), 2);
+}
+
+#[test]
+fn an_update_of_a_few_documents_is_logged_with_their_ids_and_replays_the_same() {
+    let path = temp_log("update_ids");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        for i in 0..100 {
+            db.insert("c", json(&format!(r#"{{"n":{},"all":true}}"#, i))).unwrap();
+        }
+        db.update("c", &json(r#"{"n":7}"#), &json(r#"{"$set":{"seven":true}}"#), None).unwrap();
+        db.update("c", &json(r#"{"all":true}"#), &json(r#"{"$inc":{"hits":1}}"#), None).unwrap();
+    }
+
+    let (_, entries) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+    let filters: Vec<&Document> = entries
+        .iter()
+        .filter_map(|entry| {
+            match entry {
+                Entry::Update { filter, .. } => Some(filter),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(filters.len(), 2);
+    assert!(filters[0].fields.contains_key("_id") && !filters[0].fields.contains_key("n"));
+    // too many for the ids, so the filter is kept
+    assert!(filters[1].fields.contains_key("all"));
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    let seven = db.find("c", &json(r#"{"seven":true}"#), &FindOptions::default()).unwrap();
+    assert_eq!(seven.len(), 1);
+    assert!(seven[0].get_path("n") == Some(&Value::Int(7)));
+    assert_eq!(db.find("c", &json(r#"{"hits":1}"#), &FindOptions::default()).unwrap().len(), 100);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn the_count_that_decides_on_compaction_follows_the_changes() {
+    let path = temp_log("live_count");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    db.create_index("c", "age").unwrap();
+    for i in 0..10 {
+        db.insert("c", person(i)).unwrap();
+    }
+    db.delete_many("c", &age_over(6), None).unwrap();
+    let first = db
+        .find("c", &Document::new(), &FindOptions::default())
+        .unwrap()[0]
+        .id_field("_id")
+        .unwrap();
+    db.delete("c", &first).unwrap();
+    assert_eq!(db.live.load(Ordering::Relaxed), 6 + 1);
+    assert_eq!(db.logged.load(Ordering::Relaxed), db.log_len());
+    drop(db);
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.live.load(Ordering::Relaxed), 6 + 1);
+    assert_eq!(db.logged.load(Ordering::Relaxed), db.log_len());
+    fs::remove_file(&path).unwrap();
 }

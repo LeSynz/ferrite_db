@@ -7,7 +7,7 @@ use std::sync::{ Arc, Condvar, Mutex, MutexGuard };
 use std::sync::atomic::{ AtomicBool, Ordering };
 use std::sync::mpsc::{ self, Receiver, RecvTimeoutError, Sender };
 use std::thread::{ self, JoinHandle };
-use std::time::Duration;
+use std::time::{ Duration, Instant };
 
 use crate::error::Error;
 use crate::document::document::Document;
@@ -55,54 +55,59 @@ const PUT_USER: u8 = 6;
 const DROP_USER: u8 = 7;
 
 impl Entry {
+    #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Entry::Insert { collection, doc } => {
                 out.push(INSERT);
-                put_string(&mut out, collection);
-                put_document(&mut out, doc);
+                put_string(out, collection);
+                put_document(out, doc);
             }
             Entry::Update { collection, filter, update } => {
                 out.push(UPDATE);
-                put_string(&mut out, collection);
-                put_document(&mut out, filter);
-                put_document(&mut out, update);
+                put_string(out, collection);
+                put_document(out, filter);
+                put_document(out, update);
             }
             Entry::Delete { collection, id } => {
                 out.push(DELETE);
-                put_string(&mut out, collection);
-                put_id(&mut out, id);
+                put_string(out, collection);
+                put_id(out, id);
             }
             Entry::DeleteMany { collection, ids } => {
                 out.push(DELETE_MANY);
-                put_string(&mut out, collection);
-                put_u32(&mut out, ids.len() as u32);
+                put_string(out, collection);
+                put_u32(out, ids.len() as u32);
                 for id in ids {
-                    put_id(&mut out, id);
+                    put_id(out, id);
                 }
             }
             Entry::CreateIndex { collection, field } => {
                 out.push(CREATE_INDEX);
-                put_string(&mut out, collection);
-                put_string(&mut out, field);
+                put_string(out, collection);
+                put_string(out, field);
             }
             Entry::PutUser { name, user } => {
                 out.push(PUT_USER);
-                put_string(&mut out, name);
+                put_string(out, name);
                 out.push(user.role.byte());
-                put_u32(&mut out, user.iterations);
-                put_u32(&mut out, user.salt.len() as u32);
+                put_u32(out, user.iterations);
+                put_u32(out, user.salt.len() as u32);
                 out.extend_from_slice(&user.salt);
                 out.extend_from_slice(&user.stored_key);
                 out.extend_from_slice(&user.server_key);
             }
             Entry::DropUser { name } => {
                 out.push(DROP_USER);
-                put_string(&mut out, name);
+                put_string(out, name);
             }
         }
-        out
     }
 
     fn decode(bytes: &[u8]) -> Result<Entry, Error> {
@@ -181,6 +186,9 @@ struct Shared {
     synced: Condvar,
 }
 
+// a sync that takes longer than this means the sync thread is gone or the disk is stuck
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
 // lets a connection wait until its write is on disk after it lets go of the database lock, so others can add to the same sync
 #[derive(Clone)]
 pub struct Durable(Arc<Shared>);
@@ -198,12 +206,24 @@ impl Durable {
     }
 
     pub fn wait(&self, upto: u64) -> Result<(), Error> {
+        self.wait_for(upto, WAIT_LIMIT)
+    }
+
+    fn wait_for(&self, upto: u64, limit: Duration) -> Result<(), Error> {
+        let deadline = Instant::now() + limit;
         let mut state = locked(&self.0.state);
         while state.durable < upto {
             if let Some(e) = &state.failed {
                 return Err(Error::storage(e.clone()));
             }
-            state = self.0.synced.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::storage("the log did not sync in time"));
+            }
+            let (guard, _) = self.0.synced
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
         }
         Ok(())
     }
@@ -215,17 +235,27 @@ impl Durable {
 const MAGIC: &[u8; 8] = b"FERRITE1";
 
 fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
-    let payload = entry.encode();
-    let Ok(len) = u32::try_from(payload.len()) else {
+    let mut out = Vec::with_capacity(128);
+    record_into(&mut out, entry)?;
+    Ok(out)
+}
+
+// the header is filled in once the length is known
+fn record_into(out: &mut Vec<u8>, entry: &Entry) -> Result<(), Error> {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 8]);
+    entry.encode_into(out);
+    let Ok(len) = u32::try_from(out.len() - start - 8) else {
+        out.truncate(start);
         return Err(Error::limit("an entry is too big for the log"));
     };
 
-    let mut out = Vec::with_capacity(payload.len() + 12);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&crc32(&len.to_le_bytes()).to_le_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&crc32(&payload).to_le_bytes());
-    Ok(out)
+    let len = len.to_le_bytes();
+    out[start..start + 4].copy_from_slice(&len);
+    out[start + 4..start + 8].copy_from_slice(&crc32(&len).to_le_bytes());
+    let sum = crc32(&out[start + 8..]);
+    out.extend_from_slice(&sum.to_le_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -280,6 +310,10 @@ fn read_records<R: Read>(
         input.read_exact(&mut header).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
         let len_bytes = [header[0], header[1], header[2], header[3]];
         if crc32(&len_bytes) != u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
+            // a tail of zeros is what a crash leaves when the file grew before the data did
+            if header == [0u8; 8] && only_zeros(&mut input, left - 8)? {
+                break;
+            }
             return Err(fail(&format!("record {} has a bad length", n)));
         }
         let len = u32::from_le_bytes(len_bytes) as usize;
@@ -292,6 +326,10 @@ fn read_records<R: Read>(
         let mut sum = [0u8; 4];
         input.read_exact(&mut sum).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
         if crc32(&payload) != u32::from_le_bytes(sum) {
+            // the last record, or nothing but zeros after it, is a write that never finished
+            if only_zeros(&mut input, left - 12 - (len as u64))? {
+                break;
+            }
             return Err(fail(&format!("record {}: the checksum does not match", n)));
         }
 
@@ -301,6 +339,21 @@ fn read_records<R: Read>(
         pos += 8 + (len as u64) + 4;
     }
     Ok((count, pos))
+}
+
+fn only_zeros<R: Read>(input: &mut R, mut n: u64) -> Result<bool, Error> {
+    let mut chunk = [0u8; 4096];
+    while n > 0 {
+        let take = n.min(chunk.len() as u64) as usize;
+        input
+            .read_exact(&mut chunk[..take])
+            .map_err(|e| Error::storage(format!("cannot read log: {}", e)))?;
+        if chunk[..take].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        n -= take as u64;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -313,10 +366,11 @@ pub fn read_all(bytes: &[u8]) -> Result<(Vec<Entry>, usize), Error> {
     Ok((entries, whole as usize))
 }
 
-const CRC_TABLE: [u32; 256] = crc_table();
+// slice-by-8, table k is a byte followed by k zero bytes
+const CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -325,16 +379,41 @@ const fn crc_table() -> [u32; 256] {
             c = if (c & 1) == 1 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
             bit += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = tables[k - 1][i];
+            tables[k][i] = (before >> 8) ^ tables[0][(before & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 fn crc32(data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
     let mut crc = !0u32;
-    for byte in data {
-        crc = CRC_TABLE[((crc ^ (*byte as u32)) & 0xff) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc =
+            t[7][(low & 0xff) as usize] ^
+            t[6][((low >> 8) & 0xff) as usize] ^
+            t[5][((low >> 16) & 0xff) as usize] ^
+            t[4][(low >> 24) as usize] ^
+            t[3][(high & 0xff) as usize] ^
+            t[2][((high >> 8) & 0xff) as usize] ^
+            t[1][((high >> 16) & 0xff) as usize] ^
+            t[0][(high >> 24) as usize];
+    }
+    for byte in chunks.remainder() {
+        crc = t[0][((crc ^ (*byte as u32)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -354,6 +433,9 @@ pub struct Log {
     broken: Option<String>,
     #[cfg(test)]
     fail_after: Option<usize>,
+    // makes the next start of the group sync thread fail
+    #[cfg(test)]
+    fail_clone: bool,
 }
 
 impl Log {
@@ -373,6 +455,7 @@ impl Log {
         let mut file = options
             .open(path)
             .map_err(|e| Error::storage(format!("cannot open {}: {}", name, e)))?;
+        lock(&file, path)?;
         let total = file
             .metadata()
             .map_err(|e| Error::storage(format!("cannot read {}: {}", name, e)))?
@@ -405,8 +488,14 @@ impl Log {
             let (entries, whole) = read_records(input, total, &name.to_string(), apply)?;
             // nothing is changed in the file until every record has been read and found good
             if whole < total {
+                eprintln!(
+                    "warning: {}: dropped {} bytes at the end, a write that did not finish",
+                    name,
+                    total - whole
+                );
                 file
                     .set_len(whole)
+                    .and_then(|_| file.sync_all())
                     .map_err(|e| Error::storage(format!("cannot repair {}: {}", name, e)))?;
             }
             (entries, whole)
@@ -438,6 +527,8 @@ impl Log {
             broken: None,
             #[cfg(test)]
             fail_after: None,
+            #[cfg(test)]
+            fail_clone: false,
         };
         log.start_group()?;
         Ok(log)
@@ -589,9 +680,23 @@ impl Log {
         };
 
         locked(&shared.state).stop = false;
-        let file = self.file
-            .try_clone()
-            .map_err(|e| Error::storage(format!("cannot start log sync: {}", e)))?;
+        #[cfg(test)]
+        let cloned = if self.fail_clone {
+            Err(io::Error::other("too many open files"))
+        } else {
+            self.file.try_clone()
+        };
+        #[cfg(not(test))]
+        let cloned = self.file.try_clone();
+        let file = match cloned {
+            Ok(file) => file,
+            Err(e) => {
+                // with no thread nothing syncs and writers would wait for ever
+                let message = format!("cannot start log sync: {}", e);
+                locked(&shared.state).failed = Some(message.clone());
+                return Err(Error::storage(message));
+            }
+        };
         let shared = Arc::clone(shared);
         self.group_thread = Some(thread::spawn(move || group_loop(file, shared)));
         Ok(())
@@ -645,8 +750,10 @@ fn write_new(
     out.write_all(MAGIC).map_err(|e| Error::storage(format!("cannot write {}: {}", name, e)))?;
     let mut count = 0;
     let mut bytes = MAGIC.len() as u64;
+    let mut record = Vec::new();
     for entry in entries {
-        let record = record(&entry)?;
+        record.clear();
+        record_into(&mut record, &entry)?;
         out
             .write_all(&record)
             .map_err(|e| Error::storage(format!("cannot write {}: {}", name, e)))?;
@@ -663,7 +770,31 @@ fn write_new(
         .append(true)
         .open(path)
         .map_err(|e| Error::storage(format!("cannot open {}: {}", name, e)))?;
+    // locked before the rename, so the log at the path is never unlocked
+    lock(&appender, path)?;
     Ok((appender, count, bytes))
+}
+
+fn lock(file: &File, path: &Path) -> Result<(), Error> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) =>
+            Err(
+                Error::storage(
+                    format!(
+                        "{} is in use by another ferrite_db, one log has one server",
+                        path.display()
+                    )
+                )
+            ),
+        Err(fs::TryLockError::Error(e)) =>
+            Err(Error::storage(format!("cannot lock {}: {}", path.display(), e))),
+    }
+}
+
+// fsync covers the file whoever wrote to it, so a handle of its own is enough
+pub fn sync_path(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 // makes a rename survive a power cut
@@ -736,13 +867,11 @@ fn sync_loop(
 ) {
     loop {
         let done = stopped.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected);
-        if dirty.swap(false, Ordering::Acquire) {
-            if let Err(e) = file.sync_data() {
-                // what was in the file may be gone from the disk now, and a second sync
-                // would not bring it back, so the log stops taking writes
-                eprintln!("cannot sync log: {}", e);
-                failed.store(true, Ordering::Release);
-            }
+        if dirty.swap(false, Ordering::Acquire) && let Err(e) = file.sync_data() {
+            // what was in the file may be gone from the disk now, and a second sync
+            // would not bring it back, so the log stops taking writes
+            eprintln!("cannot sync log: {}", e);
+            failed.store(true, Ordering::Release);
         }
         if done {
             return;
@@ -796,6 +925,37 @@ mod tests {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"a"), 0xe8b7be43);
         assert_eq!(crc32(&[0u8; 32]), 0x190a55ad);
+    }
+
+    #[test]
+    fn crc32_by_eight_gives_what_one_byte_at_a_time_gave() {
+        let bytewise = |data: &[u8]| {
+            let mut crc = !0u32;
+            for byte in data {
+                crc = CRC_TABLES[0][((crc ^ (*byte as u32)) & 0xff) as usize] ^ (crc >> 8);
+            }
+            !crc
+        };
+        let mut seed = 99u32;
+        let data: Vec<u8> = (0..5000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 16) as u8
+            })
+            .collect();
+        for len in (0..100).chain([255, 256, 257, 1000, 4999, 5000]) {
+            assert_eq!(crc32(&data[..len]), bytewise(&data[..len]), "length {}", len);
+            assert_eq!(crc32(&data[len..]), bytewise(&data[len..]), "from {}", len);
+        }
+    }
+
+    #[test]
+    fn records_can_be_added_one_after_the_other_to_one_buffer() {
+        let mut out = Vec::new();
+        record_into(&mut out, &insert(1, "a")).unwrap();
+        record_into(&mut out, &insert(2, "b")).unwrap();
+        let both = [record(&insert(1, "a")).unwrap(), record(&insert(2, "b")).unwrap()].concat();
+        assert_eq!(out, both);
     }
 
     #[test]
@@ -888,11 +1048,18 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         assert_eq!(read_all(&whole).unwrap().0.len(), 6);
+        let last = whole.len() - record(&insert(5, "last é日😀")).unwrap().len();
         for i in 0..whole.len() {
             for bit in 0..8 {
                 let mut bad = whole.clone();
                 bad[i] ^= 1 << bit;
-                assert!(read_all(&bad).is_err(), "byte {} bit {}", i, bit);
+                // in the last record, a bad entry or checksum is a write that did not finish
+                if i >= last + 8 {
+                    let (entries, kept) = read_all(&bad).unwrap();
+                    assert_eq!((entries.len(), kept), (5, last), "byte {} bit {}", i, bit);
+                } else {
+                    assert!(read_all(&bad).is_err(), "byte {} bit {}", i, bit);
+                }
             }
         }
     }
@@ -901,8 +1068,9 @@ mod tests {
     fn a_wrong_checksum_is_refused_and_a_log_from_before_is_named() {
         let mut file = MAGIC.to_vec();
         file.extend_from_slice(&record(&insert(1, "x")).unwrap());
-        let last = file.len() - 1;
-        file[last] ^= 1;
+        let first_end = file.len();
+        file.extend_from_slice(&record(&insert(2, "y")).unwrap());
+        file[first_end - 1] ^= 1;
         assert!(read_all(&file).err().unwrap().message().contains("record 1"));
 
         let old = br#"{"collection":"c","doc":{"n":1},"op":"insert"}	0badf00d
@@ -990,6 +1158,89 @@ mod tests {
             assert_eq!(numbers(&again).last(), Some(&99), "cut at {}", cut);
         }
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_last_record_that_is_whole_but_wrong_is_cut_like_a_short_one() {
+        let path = temp("whole_but_wrong");
+        let whole = sample_log(&path);
+        let last = whole.len() - record(&insert(5, "last é日😀")).unwrap().len();
+
+        let mut bad_sum = whole.clone();
+        *bad_sum.last_mut().unwrap() ^= 1;
+        let mut bad_payload = whole.clone();
+        bad_payload[last + 10] ^= 1;
+        let mut zeros_after = whole[..last].to_vec();
+        zeros_after.extend_from_slice(&[0; 300]);
+        let mut zeros_inside = whole.clone();
+        zeros_inside.extend_from_slice(&[0; 300]);
+        zeros_inside[last + 12..last + 20].fill(0);
+
+        for damaged in [bad_sum, bad_payload, zeros_after, zeros_inside] {
+            fs::write(&path, &damaged).unwrap();
+            let (mut log, entries) = open(&path).unwrap();
+            assert_eq!(numbers(&entries), vec![0, 1, 2, 3, 4]);
+            assert_eq!(fs::read(&path).unwrap(), &whole[..last]);
+            log.append(&insert(99, "after")).unwrap();
+            drop(log);
+            assert_eq!(numbers(&open(&path).unwrap().1), vec![0, 1, 2, 3, 4, 99]);
+        }
+
+        // but a bad record with good ones after it is damage, not a cut
+        let mut middle = whole.clone();
+        middle[MAGIC.len() + 10] ^= 1;
+        fs::write(&path, &middle).unwrap();
+        assert!(open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), middle);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_log_that_is_open_cannot_be_opened_again_not_even_after_compaction() {
+        let path = temp("locked");
+        let (mut log, _) = open(&path).unwrap();
+        let error = open(&path).err().unwrap();
+        assert!(error.message().contains("in use"), "{}", error);
+
+        log.compact(vec![insert(1, "one")].into_iter()).unwrap();
+        assert!(open(&path).is_err());
+        log.append(&insert(2, "two")).unwrap();
+
+        drop(log);
+        assert_eq!(numbers(&open(&path).unwrap().1), vec![1, 2]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_group_sync_thread_that_cannot_start_shuts_the_log_and_ends_the_waiting() {
+        let path = temp("group_start");
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Group).unwrap();
+        let durable = log.durable().unwrap();
+        log.append(&insert(1, "one")).unwrap();
+        durable.wait(1).unwrap();
+
+        log.fail_clone = true;
+        assert!(log.compact(vec![insert(1, "one")].into_iter()).is_err());
+        assert!(log.healthy().is_err());
+        assert!(log.append(&insert(2, "two")).is_err());
+        assert!(durable.wait(2).is_err());
+        drop(log);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_a_sync_that_never_comes_gives_up() {
+        let state = State { appended: 3, durable: 1, failed: None, stop: false };
+        let durable = Durable(
+            Arc::new(Shared {
+                state: Mutex::new(state),
+                work: Condvar::new(),
+                synced: Condvar::new(),
+            })
+        );
+        assert!(durable.wait_for(1, Duration::from_millis(20)).is_ok());
+        let error = durable.wait_for(3, Duration::from_millis(50)).unwrap_err();
+        assert!(error.message().contains("did not sync"), "{}", error);
     }
 
     #[test]

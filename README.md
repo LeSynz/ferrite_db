@@ -55,7 +55,7 @@ Then type one request per line:
 - **Field names** can't be empty, contain a `.`, or start with `$`.
 - **`delete`** takes an `id` or a `filter`, not both. An empty filter `{}` deletes everything in the collection.
 
-Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`.
+Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`. The log is `ferrite.log` in the directory the server runs in, or the file named by the `FERRITE_LOG` environment variable.
 
 The second argument sets how the log reaches the disk:
 
@@ -78,7 +78,7 @@ A failed request gets `{"ok":false,"code":"...","error":"..."}`. The code says w
 | `duplicate` | an `_id` that is already taken |
 | `unauthorized` | not logged in, or the wrong token |
 | `limit` | too long, too deeply nested, or too many connections |
-| `storage` | the disk or the log, not the client's doing |
+| `storage` | the disk or the log, not the client's doing. The reply doesn't say more, the cause is printed by the server |
 
 ## Login
 
@@ -95,11 +95,11 @@ The server refuses to start on a non-loopback address without a token. The token
 {"cmd":"auth","token":"<your token>"}
 ```
 
-A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. Without TLS the token is sent as plain text, see below. The token logs in as an admin.
+A wrong token gets an error and the connection is closed. A client that doesn't log in within 10 seconds is dropped. An address that gets 5 logins wrong (a token or a password), each within a minute of the one before, can't log in for a minute after the last of them. Without TLS the token is sent as plain text, see below. The token logs in as an admin.
 
 ## Users
 
-Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count), `readWrite` (also insert, update, delete, createIndex) and `admin` (also compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 bytes.
+Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count), `readWrite` (also insert, update, delete, createIndex) and `admin` (also compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
 
 An admin, the token for the first one, manages them:
 
@@ -110,7 +110,7 @@ An admin, the token for the first one, manages them:
 {"cmd":"users"}
 ```
 
-`updateUser` takes a password, a role or both. The password of `createUser` and `updateUser` does cross the connection, so use TLS. Once there is a user, every new connection has to log in, with the token or as a user. A connection that was open before the first user was made stays open.
+`updateUser` takes a password, a role or both. The password of `createUser` and `updateUser` does cross the connection, so use TLS. The first user has to be an admin. Once there has been a user, every new connection has to log in, with the token or as a user, even if all the users are dropped again. A connection that was open before the first user was made has to log in at its next request. A connection of a user who is dropped, or given another role, is closed at its next request, and the user logs in again to get the new role. The token is not tied to a user, so it is not affected.
 
 A login is the two messages of SCRAM, in the `payload` of a command, the same strings as in RFC 5802 and RFC 7677 (no channel binding):
 
@@ -119,7 +119,7 @@ A login is the two messages of SCRAM, in the `payload` of a command, the same st
 {"cmd":"scramFinish","payload":"c=biws,r=<server nonce>,p=<proof>"}
 ```
 
-The reply to the second one holds `v=<server signature>`, which a client should check. A wrong password, an unknown name and a wrong token all get `authentication failed` and the connection is closed. A password is not normalized (no SASLprep), it is used as the UTF-8 bytes it is sent in.
+The reply to the second one holds `v=<server signature>`, which a client should check. A wrong password, an unknown name and a wrong token all get `authentication failed` and the connection is closed. Passwords are ASCII only, so no SASLprep normalization is needed.
 
 ## TLS
 
@@ -131,7 +131,7 @@ export FERRITE_TLS_KEY=key.pem
 cargo run -- 0.0.0.0:7878
 ```
 
-The key can't have a passphrase. Both variables have to be set together. TLS 1.2 and 1.3 work, and a plain-text client gets an error from the TLS handshake and nothing else. Clients check the certificate as usual, so it has to be for the name they connect to. To try it with a self-signed one:
+The key can't have a passphrase. Both variables have to be set together. Only TLS 1.3 is accepted, and a plain-text client gets an error from the TLS handshake and nothing else. A TLS failure that is not a plain-text client, such as a client certificate that is refused, is printed by the server, at most once a second. Clients check the certificate as usual, so it has to be for the name they connect to. To try it with a self-signed one:
 
 ```
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 30 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
@@ -144,9 +144,13 @@ To require a certificate from clients too, give a PEM file of the authorities th
 export FERRITE_TLS_CLIENT_CA=ca.pem
 ```
 
-A client without a certificate from one of them is refused in the handshake. The token or the login is still needed after it.
+A client without a certificate from one of them is refused in the handshake. The token or the login is still needed after it. To refuse certificates that were revoked, also give a PEM file of certificate revocation lists (CRLs) from those authorities. Every client certificate then has to be covered by one of the lists, or it is refused:
 
-The certificate and key files are looked at every 10 seconds, and when one changes the new certificate is used for new connections, so a renewal needs no restart. One that doesn't load is reported and the old one stays.
+```
+export FERRITE_TLS_CRL=crl.pem
+```
+
+The files (certificate, key, client authorities and revocation lists) are looked at every 10 seconds, and when one changes, in its modified time or its length, they are all read again and used for new connections, so a renewal needs no restart. Connections that are open keep what they started with. If the files don't load together, which can be a renewal caught half way, the server tries once more after half a second, and then prints what is wrong and keeps using what it had loaded before.
 
 The server prints a warning when a token is set, the address isn't a loopback one and there is no TLS, since the token then travels as plain text. 
 
@@ -182,7 +186,7 @@ The size of the whole process is looked at every 100 ms (Linux only, it reads `/
 
 ## Limits
 
-A request line can be at most 16 MiB, hold at most a million values, and nest at most 100 levels. A reply can be at most 64 MiB. The server takes at most 1000 connections at a time, and 100 from one IP address.
+A request line can be at most 16 MiB, hold at most a million values, and nest at most 100 levels. A reply can be at most 64 MiB, and a `find` that is already over that stops and says so, so use `limit` to get fewer documents. The server takes at most 1000 connections at a time, and 100 from one IP address (an IPv6 address counts by its first 64 bits).
 
 Time limits are deadlines, not timeouts that start over with every byte: a request has to arrive whole within 60 seconds of the last one being answered, and with a token the login has 10 seconds in all, however many lines or bytes are sent in them. Blank lines don't count as a request. A client that is too slow, or sends a line that is too long, is cut off. Anything else over a limit gets an error reply.
 

@@ -1,13 +1,6 @@
 use std::collections::{ HashMap, HashSet };
 
-use super::filter::{
-    element_test,
-    first_element,
-    first_element_with,
-    matches,
-    validate,
-    validate_condition,
-};
+use super::filter::{ Element, Filter, first_element, first_element_with };
 use crate::document::document::{ Document, array_index };
 use crate::document::value::Value;
 use crate::error::Error;
@@ -105,7 +98,8 @@ pub fn check_path<'a>(name: &str, parts: &[&'a str]) -> Result<PathInfo<'a>, Err
 // a condition on the element itself ("big": {"$gt": 5}) or on a field of it ("big.price"),
 // all together, or any one for $or
 enum Test<'a> {
-    On(&'a str, &'a Value),
+    Item(Element<'a>),
+    Field(Filter<'a>),
     All(Vec<Test<'a>>),
     Any(Vec<Test<'a>>),
 }
@@ -144,11 +138,8 @@ impl<'a> ArrayFilters<'a> {
         self.by_id.keys().copied().collect()
     }
 
-    fn passes(&self, id: &str, item: &Value) -> Result<bool, Error> {
-        match self.by_id.get(id) {
-            Some(test) => run(test, item),
-            None => Ok(false),
-        }
+    fn passes(&self, id: &str, item: &Value) -> bool {
+        self.by_id.get(id).is_some_and(|test| run(test, item))
     }
 }
 
@@ -198,45 +189,23 @@ fn build<'a>(
         if *id.get_or_insert(name) != name {
             return Err(Error::invalid("an array filter is about one identifier"));
         }
-        if rest.is_empty() {
-            validate_condition(condition)?;
-        } else {
-            validate(&Document::from_pairs(vec![(rest, condition.clone())]))?;
-        }
-        tests.push(Test::On(rest, condition));
+        tests.push(
+            if rest.is_empty() {
+                Test::Item(Element::by_value(condition)?)
+            } else {
+                Test::Field(Filter::on(rest, condition)?)
+            }
+        );
     }
     Ok(Test::All(tests))
 }
 
-fn run(test: &Test, item: &Value) -> Result<bool, Error> {
+fn run(test: &Test, item: &Value) -> bool {
     match test {
-        Test::On(field, condition) => {
-            if field.is_empty() {
-                return element_test(item, condition);
-            }
-            match item {
-                Value::Document(doc) => {
-                    matches(doc, &Document::from_pairs(vec![(field, (*condition).clone())]))
-                }
-                _ => Ok(false),
-            }
-        }
-        Test::All(tests) => {
-            for test in tests {
-                if !run(test, item)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Test::Any(tests) => {
-            for test in tests {
-                if run(test, item)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
+        Test::Item(element) => element.holds(item),
+        Test::Field(filter) => matches!(item, Value::Document(doc) if filter.matches(doc)),
+        Test::All(tests) => tests.iter().all(|test| run(test, item)),
+        Test::Any(tests) => tests.iter().any(|test| run(test, item)),
     }
 }
 
@@ -309,7 +278,7 @@ fn walk_value(
                 Step::Each(id) => {
                     let mut which = Vec::new();
                     for (i, item) in items.iter().enumerate() {
-                        if ctx.array_filters.passes(id, item)? {
+                        if ctx.array_filters.passes(id, item) {
                             which.push(i);
                         }
                     }

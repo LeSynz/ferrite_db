@@ -1,4 +1,9 @@
+use std::borrow::Cow;
+use std::fmt::Write;
+use std::sync::Arc;
+
 use super::document::Document;
+use super::fields::{ LIST_MAX, Name, name_order };
 use super::object_id::ObjectId;
 use super::value::Value;
 
@@ -21,19 +26,18 @@ pub fn document_to_json(doc: &Document) -> String {
 fn write_value(out: &mut String, value: &Value) {
     match value {
         Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(&b.to_string()),
-        Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Int(n) => {
+            let _ = write!(out, "{}", n);
+        }
         Value::Float(n) => write_float(out, *n),
         Value::String(s) => write_string(out, s),
         Value::ObjectId(id) => {
-            out.push_str("{\"$oid\":\"");
-            out.push_str(&id.to_string());
-            out.push_str("\"}");
+            let _ = write!(out, "{{\"$oid\":\"{}\"}}", id);
         }
         Value::Date(ms) => {
-            out.push_str("{\"$date\":");
-            out.push_str(&ms.to_string());
-            out.push('}');
+            let _ = write!(out, "{{\"$date\":{}}}", ms);
         }
         Value::Array(items) => {
             out.push('[');
@@ -49,46 +53,67 @@ fn write_value(out: &mut String, value: &Value) {
     }
 }
 
+// {:?} writes 1e300 where to_string would write 301 digits, and always has a '.' or an 'e',
+// so a float reads back as a float
 fn write_float(out: &mut String, n: f64) {
-    if !n.is_finite() {
+    if n.is_finite() {
+        let _ = write!(out, "{:?}", n);
+    } else {
         out.push_str("null");
-        return;
-    }
-    let text = n.to_string();
-    out.push_str(&text);
-    if !text.contains(['.', 'e', 'E']) {
-        out.push_str(".0");
     }
 }
 
 fn write_string(out: &mut String, text: &str) {
     out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut run = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        if !matches!(byte, b'"' | b'\\' | 0..=0x1f) {
+            continue;
         }
+        out.push_str(&text[run..i]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{:04x}", byte);
+            }
+        }
+        run = i + 1;
     }
+    out.push_str(&text[run..]);
     out.push('"');
 }
 
 fn write_document(out: &mut String, doc: &Document) {
-    let mut names: Vec<&str> = doc.fields.keys().collect();
-    names.sort();
+    match doc.fields.as_list() {
+        Some(list) if list.len() <= LIST_MAX => {
+            let mut order = [0; LIST_MAX];
+            let order = name_order(list, &mut order);
+            write_fields(
+                out,
+                order.iter().map(|&i| (&*list[i as usize].0, &list[i as usize].1))
+            );
+        }
+        _ => {
+            let mut fields: Vec<(&str, &Value)> = doc.fields.iter().collect();
+            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            write_fields(out, fields.into_iter());
+        }
+    }
+}
 
+fn write_fields<'a>(out: &mut String, fields: impl Iterator<Item = (&'a str, &'a Value)>) {
     out.push('{');
-    for (i, name) in names.iter().enumerate() {
+    for (i, (name, value)) in fields.enumerate() {
         if i > 0 {
             out.push(',');
         }
         write_string(out, name);
         out.push(':');
-        write_value(out, &doc.fields[*name]);
+        write_value(out, value);
     }
     out.push('}');
 }
@@ -105,7 +130,13 @@ pub const MAX_VALUES: usize = 1_000_000;
 pub const MAX_DOC_DEPTH: usize = MAX_DEPTH - 1;
 
 pub fn from_json(text: &str) -> Result<Value, Error> {
-    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0, depth: 0, values: 0 };
+    let mut parser = Parser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        depth: 0,
+        values: 0,
+    };
     let value = parser.value()?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
@@ -122,7 +153,7 @@ struct Parser<'a> {
     values: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn error(&self, message: &str) -> Error {
         Error::bad_request(format!("{} at byte {}", message, self.pos))
     }
@@ -165,7 +196,7 @@ impl Parser<'_> {
             Some(b'n') => self.literal("null", Value::Null),
             Some(b't') => self.literal("true", Value::Bool(true)),
             Some(b'f') => self.literal("false", Value::Bool(false)),
-            Some(b'"') => Ok(Value::String(self.string()?)),
+            Some(b'"') => Ok(Value::String(self.string()?.into_owned())),
             Some(b'[') => self.nested(Parser::array),
             Some(b'{') => self.nested(Parser::document),
             Some(b'-' | b'0'..=b'9') => self.number(),
@@ -223,7 +254,7 @@ impl Parser<'_> {
 
         loop {
             self.skip_whitespace();
-            let name = self.string()?;
+            let name = self.name()?;
             self.skip_whitespace();
             self.expect(b':')?;
             let value = self.value()?;
@@ -246,27 +277,50 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String, Error> {
+    // borrowed from the input unless it has an escape in it
+    fn string(&mut self) -> Result<Cow<'a, str>, Error> {
         self.expect(b'"')?;
-        let mut out = Vec::new();
+        let text = self.text;
+        let start = self.pos;
+        let mut run = start;
+        let mut out: Option<String> = None;
 
         loop {
-            let byte = self.peek().ok_or_else(|| self.error("unterminated string"))?;
-            self.pos += 1;
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                return Err(self.error("unterminated string"));
+            };
             match byte {
                 b'"' => {
-                    return String::from_utf8(out).map_err(|_| self.error("invalid utf-8"));
+                    let end = self.pos;
+                    self.pos += 1;
+                    return Ok(match out {
+                        Some(mut done) => {
+                            done.push_str(&text[run..end]);
+                            Cow::Owned(done)
+                        }
+                        None => Cow::Borrowed(&text[start..end]),
+                    });
                 }
                 b'\\' => {
-                    let c = self.escape()?;
-                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    let out = out.get_or_insert_with(String::new);
+                    out.push_str(&text[run..self.pos]);
+                    self.pos += 1;
+                    out.push(self.escape()?);
+                    run = self.pos;
                 }
                 0..=0x1f => {
+                    self.pos += 1;
                     return Err(self.error("control character in string"));
                 }
-                _ => out.push(byte),
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
+    }
+
+    fn name(&mut self) -> Result<Name, Error> {
+        Ok(Arc::from(&*self.string()?))
     }
 
     fn escape(&mut self) -> Result<char, Error> {
@@ -423,6 +477,108 @@ mod tests {
         assert!(matches!(round_trip(&Value::Float(1.0)), Value::Float(n) if n == 1.0));
         assert!(matches!(round_trip(&Value::Int(1)), Value::Int(1)));
         assert!(matches!(round_trip(&Value::Float(1e300)), Value::Float(n) if n == 1e300));
+    }
+
+    #[test]
+    fn floats_are_short_and_read_back_the_same() {
+        for (n, text) in [
+            (1e300, "1e300"),
+            (5e-324, "5e-324"),
+            (1e16, "1e16"),
+            (1e21, "1e21"),
+            (1.5e-7, "1.5e-7"),
+            (123456.0, "123456.0"),
+            (0.1, "0.1"),
+            (-0.0, "-0.0"),
+            (f64::MAX, "1.7976931348623157e308"),
+            (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+        ] {
+            assert_eq!(to_json(&Value::Float(n)), text);
+            let Ok(Value::Float(back)) = from_json(text) else { panic!("{} is not a float", text) };
+            assert_eq!(back.to_bits(), n.to_bits(), "{}", text);
+        }
+        for n in [1.0, 2.0, 1e15, 9007199254740993.0, 1e100, -1e-100, 0.30000000000000004] {
+            assert!(
+                matches!(round_trip(&Value::Float(n)), Value::Float(back) if back == n),
+                "{}",
+                n
+            );
+        }
+        assert!(to_json(&Value::Float(-f64::MAX)).len() < 30);
+    }
+
+    #[test]
+    fn writes_strings_with_runs_of_plain_text_between_escapes() {
+        assert_eq!(to_json(&s("")), r#""""#);
+        assert_eq!(to_json(&s("plain é 日本")), "\"plain é 日本\"");
+        assert_eq!(to_json(&s("\"")), r#""\"""#);
+        assert_eq!(to_json(&s("a\u{1}b\u{1f}")), r#""a\u0001b\u001f""#);
+        assert_eq!(to_json(&s("\\\\x\n")), r#""\\\\x\n""#);
+        assert_eq!(to_json(&s("é\té")), "\"é\\té\"");
+        let text = "a\"b\\c\nd\re\tf\u{0}g é 😀 \u{7f}";
+        assert!(round_trip(&s(text)).equals(&s(text)));
+    }
+
+    #[test]
+    fn parses_strings_with_escapes_anywhere() {
+        for (json, want) in [
+            (r#""""#, ""),
+            (r#""\n""#, "\n"),
+            (r#""a\n""#, "a\n"),
+            (r#""\na""#, "\na"),
+            (r#""a\\\"b""#, "a\\\"b"),
+            (r#""ééé""#, "ééé"),
+            (r#""😀x""#, "😀x"),
+            (r#""plain 日本""#, "plain 日本"),
+        ] {
+            let Ok(Value::String(text)) = from_json(json) else { panic!("{}", json) };
+            assert_eq!(text, want, "{}", json);
+        }
+        let Ok(Value::Document(doc)) = from_json(r#"{"a\tb":1,"plain":2,"A":3}"#) else {
+            panic!("not a document")
+        };
+        assert!(doc.fields.contains_key("a\tb") && doc.fields.contains_key("A"));
+        assert!(doc.fields.contains_key("plain"));
+        assert!(from_json("\"abc").is_err());
+        assert!(from_json("\"abc\\").is_err());
+        assert!(from_json("\"a\\n").is_err());
+        assert!(from_json("\"a\u{1}\"").is_err());
+        assert!(from_json("\"a\\n\u{1}\"").is_err());
+    }
+
+    #[test]
+    fn a_repeated_name_keeps_the_last_value_in_the_first_place() {
+        let Ok(Value::Document(doc)) = from_json(r#"{"a":1,"b":2,"a":3}"#) else { panic!() };
+        assert_eq!(doc.fields.len(), 2);
+        assert!(doc.fields.get("a") == Some(&Value::Int(3)));
+        assert_eq!(doc.fields.keys().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn fields_are_written_in_order_of_name_in_lists_and_maps() {
+        for size in [5usize, 24, 25, 60] {
+            let pairs: Vec<(String, Value)> = (0..size)
+                .rev()
+                .map(|i| (format!("k{:02}", i), Value::Int(i as i64)))
+                .collect();
+            let doc = Document::from_pairs(
+                pairs
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.clone()))
+                    .collect()
+            );
+            let want: Vec<String> = (0..size).map(|i| format!("\"k{:02}\":{}", i, i)).collect();
+            assert_eq!(to_json(&Value::Document(doc)), format!("{{{}}}", want.join(",")));
+        }
+    }
+
+    #[test]
+    fn ids_and_dates_are_written_in_place() {
+        let id = ObjectId::from_hex("0123456789abcdef01234567").unwrap();
+        assert_eq!(to_json(&Value::ObjectId(id)), r#"{"$oid":"0123456789abcdef01234567"}"#);
+        assert_eq!(to_json(&Value::Date(-5)), r#"{"$date":-5}"#);
+        assert_eq!(to_json(&Value::Bool(false)), "false");
+        assert_eq!(to_json(&Value::Int(i64::MIN)), "-9223372036854775808");
     }
 
     #[test]
@@ -642,5 +798,130 @@ mod tests {
         ] {
             assert!(matches!(from_json(text), Ok(Value::Document(_))), "{}", text);
         }
+    }
+
+    // cargo test --release document_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn document_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn time(name: &str, runs: u32, mut work: impl FnMut()) {
+            let start = Instant::now();
+            for _ in 0..runs {
+                work();
+            }
+            let per = (start.elapsed().as_nanos() as f64) / (runs as f64);
+            println!("{:<34} {:>9.0} ns", name, per);
+        }
+
+        let person = |n: i64| {
+            Document::from_pairs(
+                vec![
+                    ("_id", Value::ObjectId(ObjectId::new())),
+                    ("n", Value::Int(n)),
+                    ("name", Value::String(format!("user{}", n))),
+                    ("score", Value::Float((n as f64) * 1.5)),
+                    ("active", Value::Bool(n % 2 == 0)),
+                    ("tags", Value::Array(vec![s("a"), s("b"), s("c")]))
+                ]
+            )
+        };
+        let docs: Vec<Value> = (0..100).map(|n| Value::Document(person(n))).collect();
+        let list = Value::Array(docs);
+        let json = to_json(&list);
+        time("write 100 documents", 5_000, || {
+            black_box(to_json(black_box(&list)));
+        });
+        time("parse 100 documents", 5_000, || {
+            black_box(from_json(black_box(&json)).unwrap());
+        });
+
+        let long = s(&"some plain text ".repeat(64));
+        let long_json = to_json(&long);
+        time("write a 1 KiB string", 200_000, || {
+            black_box(to_json(black_box(&long)));
+        });
+        time("parse a 1 KiB string", 200_000, || {
+            black_box(from_json(black_box(&long_json)).unwrap());
+        });
+        let escaped = s(&"line\n\"quoted\" tab\t ".repeat(40));
+        let escaped_json = to_json(&escaped);
+        time("write a string with escapes", 200_000, || {
+            black_box(to_json(black_box(&escaped)));
+        });
+        time("parse a string with escapes", 200_000, || {
+            black_box(from_json(black_box(&escaped_json)).unwrap());
+        });
+
+        let ids = Value::Array((0..100).map(|_| Value::ObjectId(ObjectId::new())).collect());
+        time("write 100 ids", 20_000, || {
+            black_box(to_json(black_box(&ids)));
+        });
+        let numbers = Value::Array((0..1000).map(|n| Value::Float((n as f64) * 0.37)).collect());
+        time("write 1000 floats", 5_000, || {
+            black_box(to_json(black_box(&numbers)));
+        });
+        let ints = format!(
+            "[{}]",
+            (0..1000)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        time("parse 1000 ints", 20_000, || {
+            black_box(from_json(black_box(&ints)).unwrap());
+        });
+        let rows = format!("[{}]", vec!["[1,2,3,4,5]"; 100].join(","));
+        time("parse 100 small arrays", 20_000, || {
+            black_box(from_json(black_box(&rows)).unwrap());
+        });
+
+        let a = person(1);
+        let b = person(2);
+        let (a, b) = (Value::Document(a), Value::Document(b));
+        time("sort_cmp of two documents", 500_000, || {
+            black_box(black_box(&a).sort_cmp(black_box(&b)));
+        });
+
+        let same = a.clone();
+        time("sort_cmp of equal documents", 500_000, || {
+            black_box(black_box(&a).sort_cmp(black_box(&same)));
+        });
+
+        let Value::Document(doc) = &a else { unreachable!() };
+        time("with_values, path in a document", 5_000_000, || {
+            doc.with_values(black_box("name"), |v| {
+                black_box(v.len());
+            });
+        });
+        time("with_values, through a scalar", 2_000_000, || {
+            doc.with_values(black_box("name.x.y"), |v| {
+                black_box(v.len());
+            });
+        });
+        time("with_values, array of documents", 2_000_000, || {
+            doc.with_values(black_box("tags.x"), |v| {
+                black_box(v.len());
+            });
+        });
+        let mut target = doc.clone();
+        time("set_path, int", 2_000_000, || {
+            target.set_path(black_box("n"), Value::Int(3)).unwrap();
+        });
+        let big = Value::Array(vec![Value::Int(1); 2000]);
+        time("depth of array of 2000", 200_000, || {
+            black_box(black_box(&big).depth());
+        });
+        time("clone array of 2000", 200_000, || {
+            black_box(black_box(&big).clone());
+        });
+        time("set_path, array of 2000", 200_000, || {
+            target.set_path(black_box("tags"), black_box(big.clone())).unwrap();
+        });
+        time("ObjectId::new", 5_000_000, || {
+            black_box(ObjectId::new());
+        });
     }
 }

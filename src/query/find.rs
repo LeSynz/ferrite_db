@@ -33,34 +33,53 @@ static NULL: Value = Value::Null;
 type Found<'a> = (&'a ObjectId, &'a Document);
 
 // equal documents go by id, so pages of a sorted result don't overlap
-pub fn arrange<'a>(mut found: Vec<Found<'a>>, options: &FindOptions) -> Vec<&'a Document> {
-    if !options.sort.is_empty() {
-        let order = |a: &Found, b: &Found| compare(a, b, &options.sort);
-
-        // only the first skip + limit are needed, so pick those before sorting
-        if let Some(keep) = options.limit.map(|limit| options.skip.saturating_add(limit)) {
-            if keep < found.len() {
-                found.select_nth_unstable_by(keep, order);
-                found.truncate(keep);
-            }
-        }
-        found.sort_by(order);
+pub fn arrange<'a>(found: Vec<Found<'a>>, options: &FindOptions) -> Vec<&'a Document> {
+    if options.sort.is_empty() {
+        return found
+            .into_iter()
+            .skip(options.skip)
+            .take(options.limit.unwrap_or(usize::MAX))
+            .map(|(_, doc)| doc)
+            .collect();
     }
 
-    found
-        .into_iter()
+    // a key per sort field of each document in `found`, worked out once and not at every comparison
+    let width = options.sort.len();
+    let mut keys = Vec::with_capacity(found.len() * width);
+    for (_, doc) in &found {
+        for (field, direction) in &options.sort {
+            keys.push(sort_key(doc, field, *direction == Direction::Descending));
+        }
+    }
+    let order = |a: &usize, b: &usize| compare(*a, *b, &found, &keys, &options.sort);
+
+    let mut rows: Vec<usize> = (0..found.len()).collect();
+    // only the first skip + limit are needed, so pick those before sorting
+    if let Some(keep) = options.limit.map(|limit| options.skip.saturating_add(limit)) {
+        if keep < rows.len() {
+            rows.select_nth_unstable_by(keep, order);
+            rows.truncate(keep);
+        }
+    }
+    rows.sort_by(order);
+
+    rows.into_iter()
         .skip(options.skip)
         .take(options.limit.unwrap_or(usize::MAX))
-        .map(|(_, doc)| doc)
+        .map(|row| found[row].1)
         .collect()
 }
 
-fn compare(a: &Found, b: &Found, sort: &[(String, Direction)]) -> Ordering {
-    for (field, direction) in sort {
-        // a missing field sorts as null
-        let descending = *direction == Direction::Descending;
-        let x = a.1.get_path(field).unwrap_or(&NULL).sort_key(descending);
-        let y = b.1.get_path(field).unwrap_or(&NULL).sort_key(descending);
+fn compare(
+    a: usize,
+    b: usize,
+    found: &[Found],
+    keys: &[Option<&Value>],
+    sort: &[(String, Direction)]
+) -> Ordering {
+    let width = sort.len();
+    for (i, (_, direction)) in sort.iter().enumerate() {
+        let (x, y) = (keys[a * width + i], keys[b * width + i]);
         let order = match direction {
             Direction::Ascending => key_cmp(x, y),
             Direction::Descending => key_cmp(y, x),
@@ -69,7 +88,44 @@ fn compare(a: &Found, b: &Found, sort: &[(String, Direction)]) -> Ordering {
             return order;
         }
     }
-    a.0.cmp(b.0)
+    found[a].0.cmp(found[b].0)
+}
+
+// the smallest value the path leads to going up, the largest going down, null if there is none
+fn sort_key<'a>(doc: &'a Document, path: &str, descending: bool) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let mut current = parts.next().and_then(|first| doc.fields.get(first));
+    for part in parts {
+        match current {
+            Some(Value::Document(inner)) => {
+                current = inner.fields.get(part);
+            }
+            // an array on the way, which `resolve` goes through
+            Some(_) => {
+                return pick(&doc.resolve(path), descending);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    match current {
+        Some(value) => value.sort_key(descending),
+        None => Some(&NULL),
+    }
+}
+
+fn pick<'a>(values: &[&'a Value], descending: bool) -> Option<&'a Value> {
+    if values.is_empty() {
+        return Some(&NULL);
+    }
+    let keys = values.iter().map(|value| value.sort_key(descending));
+    let best = if descending {
+        keys.max_by(|x, y| key_cmp(*x, *y))
+    } else {
+        keys.min_by(|x, y| key_cmp(*x, *y))
+    };
+    best.flatten()
 }
 
 // the key of an empty array is nothing, which is before everything
@@ -320,5 +376,81 @@ mod tests {
         // a's elements are 9 and [5], and a number is before an array, so its smallest is 9
         assert_eq!(run(&p, vec![("tags", Direction::Ascending)], 0, None), ["b", "a"]);
         assert_eq!(run(&p, vec![("tags", Direction::Descending)], 0, None), ["a", "b"]);
+    }
+
+    #[test]
+    fn sorts_on_a_path_through_an_array_of_documents() {
+        let item = |price: i64| {
+            Value::Document(Document::from_pairs(vec![("price", Value::Int(price))]))
+        };
+        let shop = |name: &str, prices: Option<&[i64]>| {
+            let mut pairs = vec![("name", Value::String(name.to_string()))];
+            if let Some(prices) = prices {
+                pairs.push((
+                    "items",
+                    Value::Array(
+                        prices
+                            .iter()
+                            .map(|p| item(*p))
+                            .collect()
+                    ),
+                ));
+            }
+            (ObjectId::new(), Document::from_pairs(pairs))
+        };
+        let p = vec![
+            shop("a", Some(&[5, 20])),
+            shop("b", Some(&[30, 3])),
+            shop("c", Some(&[10])),
+            shop("x", None),
+            shop("e", Some(&[]))
+        ];
+        let up = run(&p, vec![("items.price", Direction::Ascending)], 0, None);
+        assert_eq!(up[2..], ["b", "a", "c"]);
+        assert_eq!(up[..2], ["x", "e"]);
+        let down = run(&p, vec![("items.price", Direction::Descending)], 0, None);
+        assert_eq!(down[..3], ["b", "a", "c"]);
+        let first = run(&p, vec![("items.0.price", Direction::Ascending)], 0, None);
+        assert_eq!(first[2..], ["a", "c", "b"]);
+    }
+
+    // cargo test --release sort_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sort_bench() {
+        let p: Vec<_> = (0..100_000i64)
+            .map(|i| doc(Some((i * 7919) % 10_007), &format!("n{}", (i * 31) % 1000)))
+            .collect();
+        let cases = [
+            ("age", vec![("age", Direction::Ascending)], None),
+            ("age limit 10", vec![("age", Direction::Ascending)], Some(10)),
+            (
+                "name, age desc",
+                vec![("name", Direction::Ascending), ("age", Direction::Descending)],
+                None,
+            ),
+        ];
+        for (label, sort, limit) in cases {
+            let options = FindOptions {
+                sort: sort
+                    .into_iter()
+                    .map(|(f, d)| (f.to_string(), d))
+                    .collect(),
+                skip: 0,
+                limit,
+            };
+            let found: Vec<_> = p
+                .iter()
+                .map(|(id, doc)| (id, doc))
+                .collect();
+            let start = std::time::Instant::now();
+            let found = arrange(found, &options);
+            println!(
+                "{:16} {:8.2} ms  {} docs",
+                label,
+                start.elapsed().as_secs_f64() * 1000.0,
+                found.len()
+            );
+        }
     }
 }

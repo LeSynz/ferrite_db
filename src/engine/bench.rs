@@ -1,5 +1,8 @@
 // cargo test --release bench -- --ignored --nocapture
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
+use std::thread;
 use std::time::{ Duration, Instant };
 
 use super::database::Database;
@@ -213,4 +216,233 @@ fn bench() {
     println!("open after compact: {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
 
     fs::remove_file(&path).unwrap();
+}
+
+fn rich(i: i64) -> Document {
+    let mut pairs = vec![
+        ("n", Value::Int(i)),
+        ("name", Value::String(format!("user{}", i))),
+        ("score", Value::Float((i as f64) * 0.5)),
+        ("created", Value::Date(1_600_000_000_000 + ((i * 7919) % 100_000) * 1000)),
+        ("kind", Value::String(format!("k{}", i % 10)))
+    ];
+    // one in twenty has it
+    if i % 20 == 0 {
+        pairs.push(("opt", Value::Int(i)));
+    }
+    Document::from_pairs(pairs)
+}
+
+fn timed(name: &str, count: usize, mut f: impl FnMut(usize)) {
+    let start = Instant::now();
+    for i in 0..count {
+        f(i);
+    }
+    report(name, count, start);
+}
+
+fn one(field: &str, value: Value) -> Document {
+    Document::from_pairs(vec![(field, value)])
+}
+
+fn operator(op: &str, field: &str, value: Value) -> Document {
+    Document::from_pairs(vec![(op, Value::Document(one(field, value)))])
+}
+
+fn sorted(field: &str, direction: Direction, limit: usize) -> FindOptions {
+    FindOptions {
+        sort: vec![(field.to_string(), direction)],
+        limit: Some(limit),
+        ..FindOptions::default()
+    }
+}
+
+#[test]
+#[ignore]
+fn index_bench() {
+    let n = 100_000;
+    let mut db = Database::new();
+    for field in ["n", "name", "score", "created"] {
+        db.create_index("bench", field).unwrap();
+    }
+    let start = Instant::now();
+    for i in 0..n {
+        db.insert("bench", rich(i as i64)).unwrap();
+    }
+    report("insert, 4 indexes", n, start);
+    db.create_index("bench", "kind").unwrap();
+    db.create_index("bench", "opt").unwrap();
+
+    let everyone = Document::new();
+    let by_date = sorted("created", Direction::Descending, 10);
+    timed("sort by date, indexed, limit 10", 200, |_| {
+        assert_eq!(db.find("bench", &everyone, &by_date).unwrap().len(), 10);
+    });
+    let oldest = sorted("created", Direction::Ascending, 10);
+    timed("same, ascending", 200, |_| {
+        assert_eq!(db.find("bench", &everyone, &oldest).unwrap().len(), 10);
+    });
+
+    let sparse_up = sorted("opt", Direction::Ascending, 10);
+    timed("sparse sort, missing first", 200, |_| {
+        assert_eq!(db.find("bench", &everyone, &sparse_up).unwrap().len(), 10);
+    });
+    let sparse_down = sorted("opt", Direction::Descending, 10);
+    timed("sparse sort, missing last", 20_000, |_| {
+        assert_eq!(db.find("bench", &everyone, &sparse_down).unwrap().len(), 10);
+    });
+
+    let kind = one("kind", Value::String(String::from("k3")));
+    let first = FindOptions { limit: Some(10), ..FindOptions::default() };
+    timed("low cardinality + limit 10", 2_000, |_| {
+        assert_eq!(db.find("bench", &kind, &first).unwrap().len(), 10);
+    });
+    let by_score = sorted("score", Direction::Descending, 10);
+    timed("low cardinality + sort index + limit", 2_000, |_| {
+        assert_eq!(db.find("bench", &kind, &by_score).unwrap().len(), 10);
+    });
+    timed("count, low cardinality", 200, |_| {
+        assert_eq!(db.count("bench", &kind).unwrap(), n / 10);
+    });
+
+    let mut both = one("n", Value::Document(one("$lt", Value::Int(50))));
+    both.fields.insert("kind", Value::String(String::from("k3")));
+    timed("two indexed filters, one rare", 20_000, |_| {
+        assert_eq!(db.count("bench", &both).unwrap(), 5);
+    });
+    let mut wide_and_rare = one("n", Value::Document(one("$lt", Value::Int(n as i64))));
+    wide_and_rare.fields.insert("name", Value::String(String::from("user7")));
+    timed("range of 100k + equality", 5_000, |_| {
+        assert_eq!(db.count("bench", &wide_and_rare).unwrap(), 1);
+    });
+
+    let bump = operator("$inc", "hits", Value::Int(1));
+    let start = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(db.update("bench", &everyone, &bump, None).unwrap(), n);
+    }
+    report("update all, 6 indexes", 3 * n, start);
+    timed("update one by n, 6 indexes", 50_000, |i| {
+        let filter = one("n", Value::Int(i as i64));
+        db.update("bench", &filter, &bump, None).unwrap();
+    });
+    let rescore = operator("$inc", "score", Value::Int(1));
+    timed("update an indexed field by n", 50_000, |i| {
+        let filter = one("n", Value::Int(i as i64));
+        db.update("bench", &filter, &rescore, None).unwrap();
+    });
+
+    db.create_index("tags", "t").unwrap();
+    db.insert("tags", one("t", Value::Array(Vec::new()))).unwrap();
+    let start = Instant::now();
+    for i in 0..3_000 {
+        let push = operator("$push", "t", Value::Int(i));
+        db.update("tags", &everyone, &push, None).unwrap();
+    }
+    report("push to an indexed array, 3000", 3_000, start);
+
+    let mut db = Database::new();
+    for i in 0..n {
+        db.insert("bench", rich(i as i64)).unwrap();
+    }
+    let rest = one("n", Value::Document(one("$gte", Value::Int(100))));
+    db.delete_many("bench", &rest, None).unwrap();
+    timed("scan after deleting 99.9%", 200, |_| {
+        assert_eq!(db.count("bench", &kind).unwrap(), 10);
+    });
+}
+
+#[test]
+#[ignore]
+fn replay_bench() {
+    let path = std::path::PathBuf::from(
+        format!("target/ferrite_replay_bench_{}.log", std::process::id())
+    );
+    let _ = fs::remove_file(&path);
+    // under the 10k entries that make the log compact itself
+    let count = 4_000;
+    let mut db = Database::open(&path, SyncPolicy::Every(Duration::from_millis(100))).unwrap();
+    for i in 0..count {
+        db.insert("bench", doc(i as i64)).unwrap();
+    }
+    let bump = operator("$inc", "hits", Value::Int(1));
+    for i in 0..count {
+        db.update("bench", &one("n", Value::Int(i as i64)), &bump, None).unwrap();
+    }
+    drop(db);
+
+    let start = Instant::now();
+    Database::open(&path, SyncPolicy::Always).unwrap();
+    report("replay, 4k updates by unindexed field", count, start);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+#[ignore]
+fn mixed_bench() {
+    let n = 50_000;
+    let mut db = Database::new();
+    for field in ["n", "kind"] {
+        db.create_index("bench", field).unwrap();
+    }
+    for i in 0..n {
+        db.insert("bench", rich(i as i64)).unwrap();
+    }
+    let db = Arc::new(db);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+
+    let mut threads = Vec::new();
+    for t in 0..4u64 {
+        let (db, stop, reads) = (db.clone(), stop.clone(), reads.clone());
+        threads.push(
+            thread::spawn(move || {
+                let mut x = 12345 + t;
+                let options = FindOptions { limit: Some(10), ..FindOptions::default() };
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = x >> 20;
+                    let filter = if r % 4 == 0 {
+                        one("kind", Value::String(format!("k{}", r % 10)))
+                    } else {
+                        one("n", Value::Int((r % (n as u64)) as i64))
+                    };
+                    db.find_with("bench", &filter, &options, |docs| docs.len()).unwrap();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        );
+    }
+    for t in 0..2u64 {
+        let (db, stop, writes) = (db.clone(), stop.clone(), writes.clone());
+        threads.push(
+            thread::spawn(move || {
+                let mut x = 999 + t;
+                let bump = operator("$inc", "hits", Value::Int(1));
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = x >> 20;
+                    if r % 2 == 0 {
+                        let filter = one("n", Value::Int((r % (n as u64)) as i64));
+                        db.update_in("bench", &filter, &bump, None).unwrap();
+                    } else {
+                        db.insert_in("bench", rich((r % 1_000_000) as i64)).unwrap();
+                    }
+                    writes.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        );
+    }
+    let seconds = 3;
+    thread::sleep(Duration::from_secs(seconds));
+    stop.store(true, Ordering::Relaxed);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    println!(
+        "4 readers, 2 writers: {:.0} reads/s, {:.0} writes/s",
+        (reads.load(Ordering::Relaxed) as f64) / (seconds as f64),
+        (writes.load(Ordering::Relaxed) as f64) / (seconds as f64)
+    );
 }

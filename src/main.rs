@@ -1,12 +1,16 @@
 use std::net::{ TcpListener, ToSocketAddrs };
-use std::path::Path;
+use std::path::{ Path, PathBuf };
 use std::process;
+#[cfg(unix)]
+use std::sync::atomic::{ AtomicI32, Ordering };
+#[cfg(unix)]
+use std::thread;
 use std::time::Duration;
 
 use crate::engine::database::Database;
 use crate::engine::memory;
 use crate::server::{ auth, tls };
-use crate::storage::log::SyncPolicy;
+use crate::storage::log::{ self, SyncPolicy };
 
 mod document;
 mod engine;
@@ -16,6 +20,44 @@ mod query;
 mod server;
 mod storage;
 mod users;
+
+#[cfg(unix)]
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+// all a signal handler may safely do is set a flag
+#[cfg(unix)]
+extern "C" fn on_signal(signum: i32) {
+    SIGNAL.store(signum, Ordering::Relaxed);
+}
+
+// sync the log and exit on SIGINT or SIGTERM
+#[cfg(unix)]
+fn sync_log_on_signal(log_path: PathBuf) {
+    unsafe {
+        signal(2, on_signal);
+        signal(15, on_signal);
+    }
+    thread::spawn(move || {
+        loop {
+            let signum = SIGNAL.load(Ordering::Relaxed);
+            if signum != 0 {
+                if let Err(e) = log::sync_path(&log_path) {
+                    eprintln!("cannot sync the log: {}", e);
+                }
+                process::exit(128 + signum);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn sync_log_on_signal(_log_path: PathBuf) {}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -53,19 +95,27 @@ fn main() {
     };
 
     let client_ca = std::env::var_os("FERRITE_TLS_CLIENT_CA");
+    let crl = std::env::var_os("FERRITE_TLS_CRL");
     let tls = match (std::env::var_os("FERRITE_TLS_CERT"), std::env::var_os("FERRITE_TLS_KEY")) {
         (Some(cert), Some(key)) => {
             let config = tls
-                ::load(Path::new(&cert), Path::new(&key), client_ca.as_deref().map(Path::new))
+                ::load(
+                    Path::new(&cert),
+                    Path::new(&key),
+                    client_ca.as_deref().map(Path::new),
+                    crl.as_deref().map(Path::new)
+                )
                 .unwrap_or_else(|e| {
                     eprintln!("{}", e);
                     process::exit(1);
                 });
             Some(config)
         }
-        (None, None) if client_ca.is_none() => None,
+        (None, None) if client_ca.is_none() && crl.is_none() => None,
         (None, None) => {
-            eprintln!("FERRITE_TLS_CLIENT_CA needs FERRITE_TLS_CERT and FERRITE_TLS_KEY");
+            eprintln!(
+                "FERRITE_TLS_CLIENT_CA and FERRITE_TLS_CRL need FERRITE_TLS_CERT and FERRITE_TLS_KEY"
+            );
             process::exit(1);
         }
         _ => {
@@ -113,14 +163,22 @@ fn main() {
         }
     };
 
+    let log_path = std::env
+        ::var_os("FERRITE_LOG")
+        .map_or_else(|| PathBuf::from("ferrite.log"), PathBuf::from);
+    let log_path = std::path::absolute(&log_path).unwrap_or(log_path);
+
+    // before the port, so clients don't sit in the backlog during a long replay
+    println!("opening {}", log_path.display());
+    let db = Database::open(&log_path, policy).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        process::exit(1);
+    });
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("cannot listen on {}: {}", addr, e);
         process::exit(1);
     });
-    let db = Database::open(Path::new("ferrite.log"), policy).unwrap_or_else(|e| {
-        eprintln!("{}", e);
-        process::exit(1);
-    });
+    sync_log_on_signal(log_path);
 
     if let Some(max) = max_memory {
         memory::watch(max, db.full_flag());
@@ -136,7 +194,7 @@ fn main() {
         },
         if token.is_some() {
             " (token required)"
-        } else if db.has_users() {
+        } else if db.auth_required() {
             " (login required)"
         } else {
             ""

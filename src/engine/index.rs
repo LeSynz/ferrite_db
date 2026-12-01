@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
-use std::collections::{ hash_set, BTreeMap, HashMap, HashSet };
+use std::collections::{ hash_set, BTreeMap, BTreeSet, HashMap, HashSet };
+use std::iter;
 use std::ops::Bound;
 
 use crate::error::Error;
@@ -94,6 +95,58 @@ fn emit(
     Ok(true)
 }
 
+// the ids of one slot, which is one id in most
+fn emit_slot(
+    ids: &Ids,
+    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
+) -> Result<bool, Error> {
+    match ids {
+        Ids::One(id) => visit(id),
+        Ids::Many(_) => emit(by_id(ids.iter()), visit),
+    }
+}
+
+fn emit_slots<'a>(
+    slots: impl Iterator<Item = &'a Ids>,
+    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
+) -> Result<bool, Error> {
+    for ids in slots {
+        if !emit_slot(ids, visit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// two sets with no id in common as one run, in order of id
+fn emit_merged(
+    a: &BTreeSet<ObjectId>,
+    b: &BTreeSet<ObjectId>,
+    visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
+) -> Result<bool, Error> {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (None, None) => {
+                return Ok(true);
+            }
+            (Some(_), None) => a.next(),
+            (None, Some(_)) => b.next(),
+            (Some(x), Some(y)) => {
+                if x < y { a.next() } else { b.next() }
+            }
+        };
+        if let Some(id) = next {
+            if !visit(id)? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+// the ids a lookup found, one at a time, so a caller that needs ten doesn't pay for ten thousand
+pub type Found<'a> = Box<dyn Iterator<Item = ObjectId> + 'a>;
+
 // the ids that have one value. Most values belong to one document, and then there is no table at all
 enum Ids {
     One(ObjectId),
@@ -129,6 +182,20 @@ impl Ids {
                 }
                 false
             }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Ids::One(_) => 1,
+            Ids::Many(set) => set.len(),
+        }
+    }
+
+    fn contains(&self, id: &ObjectId) -> bool {
+        match self {
+            Ids::One(only) => only == id,
+            Ids::Many(set) => set.contains(id),
         }
     }
 
@@ -182,15 +249,9 @@ impl Postings {
                 .or_insert(Ids::One(id));
         }
         if let Some(n) = number_order(value) {
-            self.numbers
-                .entry(n)
-                .and_modify(|ids| ids.insert(id))
-                .or_insert(Ids::One(id));
+            remember(&mut self.numbers, n, id);
         } else if let Value::String(s) = value {
-            self.strings
-                .entry(s.clone())
-                .and_modify(|ids| ids.insert(id))
-                .or_insert(Ids::One(id));
+            remember(&mut self.strings, s.clone(), id);
         }
     }
 
@@ -209,11 +270,6 @@ impl Postings {
         }
     }
 
-    fn lookup(&self, value: &Value) -> Option<Vec<ObjectId>> {
-        let key = key(value)?;
-        Some(self.entries.get(&key).map_or_else(Vec::new, |ids| ids.iter().copied().collect()))
-    }
-
     fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.numbers.is_empty() && self.strings.is_empty()
     }
@@ -226,14 +282,15 @@ pub struct Index {
     field: String,
     whole: Postings,
     elements: Postings,
-    // these sort as null
-    missing: HashSet<ObjectId>,
+    // these two sort as null, in order of id so a sort can walk them without copying
+    missing: BTreeSet<ObjectId>,
+    nulls: BTreeSet<ObjectId>,
     nans: HashSet<ObjectId>,
     // values that are not in the lookup maps, or are but are not all equal
     documents: HashSet<ObjectId>,
     arrays: HashSet<ObjectId>,
-    object_ids: HashSet<ObjectId>,
-    dates: HashSet<ObjectId>,
+    object_ids: BTreeMap<ObjectId, Ids>,
+    dates: BTreeMap<i64, Ids>,
 }
 
 impl Index {
@@ -242,93 +299,124 @@ impl Index {
             field: field.to_string(),
             whole: Postings::default(),
             elements: Postings::default(),
-            missing: HashSet::new(),
+            missing: BTreeSet::new(),
+            nulls: BTreeSet::new(),
             nans: HashSet::new(),
             documents: HashSet::new(),
             arrays: HashSet::new(),
-            object_ids: HashSet::new(),
-            dates: HashSet::new(),
+            object_ids: BTreeMap::new(),
+            dates: BTreeMap::new(),
         }
     }
 
     pub fn add(&mut self, id: ObjectId, doc: &Document) {
-        match doc.get_path(&self.field) {
-            None => {
-                self.missing.insert(id);
-            }
-            Some(value) => {
-                self.whole.add(id, value);
-                match value {
-                    Value::Int(_) | Value::Float(_) if number_order(value).is_none() => {
-                        self.nans.insert(id);
-                    }
-                    Value::Document(_) => {
-                        self.documents.insert(id);
-                    }
-                    Value::Array(_) => {
-                        self.arrays.insert(id);
-                    }
-                    Value::ObjectId(_) => {
-                        self.object_ids.insert(id);
-                    }
-                    Value::Date(_) => {
-                        self.dates.insert(id);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let direct = doc.get_path(&self.field);
+        self.add_whole(id, direct);
 
-        for value in self.element_values(doc) {
-            self.elements.add(id, value);
-        }
+        let Index { field, elements, .. } = self;
+        doc.with_values(field, |found| {
+            for value in elements_of(found, direct) {
+                elements.add(id, value);
+            }
+        });
     }
 
     pub fn remove(&mut self, id: &ObjectId, doc: &Document) {
-        match doc.get_path(&self.field) {
-            None => {
-                self.missing.remove(id);
+        let direct = doc.get_path(&self.field);
+        self.remove_whole(id, direct);
+
+        let Index { field, elements, .. } = self;
+        doc.with_values(field, |found| {
+            for value in elements_of(found, direct) {
+                elements.remove(id, value);
             }
-            Some(value) => {
-                self.whole.remove(id, value);
-                match value {
-                    Value::Int(_) | Value::Float(_) if number_order(value).is_none() => {
-                        self.nans.remove(id);
-                    }
-                    Value::Document(_) => {
-                        self.documents.remove(id);
-                    }
-                    Value::Array(_) => {
-                        self.arrays.remove(id);
-                    }
-                    Value::ObjectId(_) => {
-                        self.object_ids.remove(id);
-                    }
-                    Value::Date(_) => {
-                        self.dates.remove(id);
-                    }
-                    _ => {}
-                }
-            }
+        });
+    }
+
+    // what `remove` and then `add` do for a document that has changed, doing only what the change needs
+    pub fn update(&mut self, id: &ObjectId, old: &Document, new: &Document) {
+        let (before, after) = (old.get_path(&self.field), new.get_path(&self.field));
+        if before != after {
+            self.remove_whole(id, before);
+            self.add_whole(*id, after);
         }
 
-        for value in self.element_values(doc) {
-            self.elements.remove(id, value);
+        let Index { field, elements, .. } = self;
+        old.with_values(field, |was| {
+            new.with_values(field, |now| {
+                // a push leaves the old elements where they were and adds to the end
+                let mut rest = elements_of(now, after);
+                let kept = elements_of(was, before).all(|old| rest.next() == Some(old));
+                if kept {
+                    for value in rest {
+                        elements.add(*id, value);
+                    }
+                    return;
+                }
+                for value in elements_of(was, before) {
+                    elements.remove(id, value);
+                }
+                for value in elements_of(now, after) {
+                    elements.add(*id, value);
+                }
+            })
+        });
+    }
+
+    fn add_whole(&mut self, id: ObjectId, value: Option<&Value>) {
+        let Some(value) = value else {
+            self.missing.insert(id);
+            return;
+        };
+        self.whole.add(id, value);
+        match value {
+            Value::Null => {
+                self.nulls.insert(id);
+            }
+            Value::Int(_) | Value::Float(_) if number_order(value).is_none() => {
+                self.nans.insert(id);
+            }
+            Value::Document(_) => {
+                self.documents.insert(id);
+            }
+            Value::Array(_) => {
+                self.arrays.insert(id);
+            }
+            Value::ObjectId(own) => remember(&mut self.object_ids, *own, id),
+            Value::Date(ms) => remember(&mut self.dates, *ms, id),
+            _ => {}
         }
     }
 
-    // the elements of arrays on the path, and the values reached through an array, not the value the path leads to directly
-    fn element_values<'a>(&self, doc: &'a Document) -> Vec<&'a Value> {
-        let direct = doc.get_path(&self.field);
-        let mut values = Vec::new();
-        for value in doc.resolve(&self.field) {
-            match value {
-                Value::Array(items) => values.extend(items.iter()),
-                _ if direct.is_some_and(|direct| std::ptr::eq(direct, value)) => {}
-                _ => values.push(value),
+    fn remove_whole(&mut self, id: &ObjectId, value: Option<&Value>) {
+        let Some(value) = value else {
+            self.missing.remove(id);
+            return;
+        };
+        self.whole.remove(id, value);
+        match value {
+            Value::Null => {
+                self.nulls.remove(id);
             }
+            Value::Int(_) | Value::Float(_) if number_order(value).is_none() => {
+                self.nans.remove(id);
+            }
+            Value::Document(_) => {
+                self.documents.remove(id);
+            }
+            Value::Array(_) => {
+                self.arrays.remove(id);
+            }
+            Value::ObjectId(own) => forget(&mut self.object_ids, own, id),
+            Value::Date(ms) => forget(&mut self.dates, ms, id),
+            _ => {}
         }
-        values
+    }
+
+    // gives back the room that deleting left in the tables
+    pub fn shrink(&mut self) {
+        self.whole.entries.shrink_to_fit();
+        self.elements.entries.shrink_to_fit();
     }
 
     #[cfg(test)]
@@ -336,6 +424,7 @@ impl Index {
         self.whole.is_empty() &&
             self.elements.is_empty() &&
             self.missing.is_empty() &&
+            self.nulls.is_empty() &&
             self.nans.is_empty() &&
             self.documents.is_empty() &&
             self.arrays.is_empty() &&
@@ -368,7 +457,7 @@ impl Index {
             Group::Bools,
             Group::Dates,
         ];
-        let mut groups = GROUPS.to_vec();
+        let mut groups = GROUPS;
         if descending {
             groups.reverse();
         }
@@ -376,10 +465,7 @@ impl Index {
         let whole = &self.whole;
         for group in groups {
             let go_on = match group {
-                Group::Null => {
-                    let nulls = whole.entries.get(&Key::Null).into_iter().flatten();
-                    emit(by_id(self.missing.iter().chain(nulls)), visit)?
-                }
+                Group::Null => emit_merged(&self.missing, &self.nulls, visit)?,
                 Group::Nan => emit(by_id(self.nans.iter()), visit)?,
                 Group::Numbers => {
                     let slots: Box<dyn Iterator<Item = _>> = if descending {
@@ -390,12 +476,12 @@ impl Index {
                     let mut go_on = true;
                     for (key, ids) in slots {
                         // above 2^53 one key can hold numbers that are not equal
-                        let ids = if unorder(*key).abs() >= EXACT_ABOVE {
-                            self.by_value(ids.iter(), docs, descending)
+                        let go = if unorder(*key).abs() >= EXACT_ABOVE {
+                            emit(self.by_value(ids.iter(), docs, descending), visit)?
                         } else {
-                            by_id(ids.iter())
+                            emit_slot(ids, visit)?
                         };
-                        if !emit(ids, visit)? {
+                        if !go {
                             go_on = false;
                             break;
                         }
@@ -403,26 +489,29 @@ impl Index {
                     go_on
                 }
                 Group::Strings => {
-                    let slots: Box<dyn Iterator<Item = _>> = if descending {
-                        Box::new(whole.strings.values().rev())
+                    if descending {
+                        emit_slots(whole.strings.values().rev(), visit)?
                     } else {
-                        Box::new(whole.strings.values())
-                    };
-                    let mut go_on = true;
-                    for ids in slots {
-                        if !emit(by_id(ids.iter()), visit)? {
-                            go_on = false;
-                            break;
-                        }
+                        emit_slots(whole.strings.values(), visit)?
                     }
-                    go_on
                 }
                 Group::Documents =>
                     emit(self.by_value(self.documents.iter(), docs, descending), visit)?,
                 Group::Arrays => emit(self.by_value(self.arrays.iter(), docs, descending), visit)?,
-                Group::ObjectIds =>
-                    emit(self.by_value(self.object_ids.iter(), docs, descending), visit)?,
-                Group::Dates => emit(self.by_value(self.dates.iter(), docs, descending), visit)?,
+                Group::ObjectIds => {
+                    if descending {
+                        emit_slots(self.object_ids.values().rev(), visit)?
+                    } else {
+                        emit_slots(self.object_ids.values(), visit)?
+                    }
+                }
+                Group::Dates => {
+                    if descending {
+                        emit_slots(self.dates.values().rev(), visit)?
+                    } else {
+                        emit_slots(self.dates.values(), visit)?
+                    }
+                }
                 Group::Bools => {
                     let (no, yes) = (Key::Bool(false), Key::Bool(true));
                     let order = if descending { [&yes, &no] } else { [&no, &yes] };
@@ -467,16 +556,35 @@ impl Index {
     }
 
     // None if the value can't be looked up, then the caller has to scan.
-    pub fn lookup(&self, value: &Value) -> Option<Vec<ObjectId>> {
-        let ids = self.whole.lookup(value)?;
-        let in_arrays = self.elements.lookup(value)?;
-        Some(merge(ids, in_arrays))
+    pub fn lookup(&self, value: &Value) -> Option<Found<'_>> {
+        let key = key(value)?;
+        let whole = self.whole.entries.get(&key);
+        let elements = self.elements.entries.get(&key);
+        Some(match (whole, elements) {
+            (None, None) => Box::new(iter::empty()),
+            (Some(ids), None) | (None, Some(ids)) => Box::new(ids.iter().copied()),
+            (Some(whole), Some(elements)) => {
+                // a document can be under both, through two routes, and must not come out twice
+                let more = elements
+                    .iter()
+                    .copied()
+                    .filter(move |id| !whole.contains(id));
+                Box::new(whole.iter().copied().chain(more))
+            }
+        })
+    }
+
+    // how many ids `lookup` gives at most, without looking at them
+    pub fn count_of(&self, value: &Value) -> Option<usize> {
+        let key = key(value)?;
+        let whole = self.whole.entries.get(&key).map_or(0, Ids::len);
+        Some(whole + self.elements.entries.get(&key).map_or(0, Ids::len))
     }
 
     // takes the operators of a filter like {"$gt": 5, "$lte": 10}, None if there is no range operator. The bounds are
     // inclusive even for $gt and $lt, which can return a few too many ids but never too few: Int(2^53 + 1) and Int(2^53)
     // have the same key. The caller checks every document again
-    pub fn range(&self, ops: &Document) -> Option<Vec<ObjectId>> {
+    pub fn range(&self, ops: &Document) -> Option<Found<'_>> {
         let (mut lower, mut upper) = (None, None);
         for (op, arg) in &ops.fields {
             match op {
@@ -493,35 +601,31 @@ impl Index {
         match lower.or(upper)? {
             Value::Int(_) | Value::Float(_) => {
                 if lower.or(upper).and_then(number_order).is_none() {
-                    return Some(Vec::new());
+                    return Some(Box::new(iter::empty()));
                 }
                 let (lo, hi) = (lower.and_then(number_order), upper.and_then(number_order));
                 let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
                 // with no array on the path a document has one value and it has to meet both bounds, otherwise it can have two,
                 // one for each bound
-                let (whole_lo, whole_hi) = if self.elements.is_empty() {
-                    (lo, hi)
-                } else {
-                    (one_lo, one_hi)
-                };
+                if self.elements.is_empty() {
+                    return Some(numbers_in(&self.whole.numbers, lo, hi));
+                }
                 Some(
-                    merge(
-                        collect(&self.whole.numbers, whole_lo, whole_hi),
-                        collect(&self.elements.numbers, one_lo, one_hi)
+                    merged(
+                        numbers_in(&self.whole.numbers, one_lo, one_hi),
+                        numbers_in(&self.elements.numbers, one_lo, one_hi)
                     )
                 )
             }
             Value::String(_) => {
                 let (lo, hi) = (text(lower), text(upper));
                 let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
-                let (whole_lo, whole_hi) = if self.elements.is_empty() {
-                    (lo, hi)
-                } else {
-                    (one_lo, one_hi)
-                };
+                if self.elements.is_empty() {
+                    return Some(strings_in(&self.whole.strings, lo, hi));
+                }
                 Some(
-                    merge(
-                        strings_in(&self.whole.strings, whole_lo, whole_hi),
+                    merged(
+                        strings_in(&self.whole.strings, one_lo, one_hi),
                         strings_in(&self.elements.strings, one_lo, one_hi)
                     )
                 )
@@ -538,14 +642,15 @@ fn one_bound<T>(has_lower: bool, lo: Option<T>, hi: Option<T>) -> (Option<T>, Op
     if has_lower { (lo, None) } else { (None, hi) }
 }
 
-// A document can be in both, through two routes, and must not be found twice.
-fn merge(mut ids: Vec<ObjectId>, more: Vec<ObjectId>) -> Vec<ObjectId> {
-    if !more.is_empty() {
-        ids.extend(more);
-        ids.sort_unstable();
-        ids.dedup();
-    }
-    ids
+// a document can be in both, through two routes, and must not be found twice
+fn merged<'a>(
+    ids: impl Iterator<Item = ObjectId>,
+    more: impl Iterator<Item = ObjectId>
+) -> Found<'a> {
+    let mut ids: Vec<ObjectId> = ids.chain(more).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Box::new(ids.into_iter())
 }
 
 fn text(bound: Option<&Value>) -> Option<&str> {
@@ -553,6 +658,12 @@ fn text(bound: Option<&Value>) -> Option<&str> {
         Some(Value::String(s)) => Some(s.as_str()),
         _ => None,
     }
+}
+
+fn remember<K: Ord>(map: &mut BTreeMap<K, Ids>, key: K, id: ObjectId) {
+    map.entry(key)
+        .and_modify(|ids| ids.insert(id))
+        .or_insert(Ids::One(id));
 }
 
 fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, Ids>, key: &Q, id: &ObjectId) {
@@ -563,27 +674,46 @@ fn forget<K: Ord + Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, Ids>, key: 
     }
 }
 
-// empty when the bounds can't both be met, not a panic: BTreeMap::range refuses them
-fn strings_in(map: &BTreeMap<String, Ids>, lo: Option<&str>, hi: Option<&str>) -> Vec<ObjectId> {
-    if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
-        return Vec::new();
-    }
-    let from = lo.map_or(Bound::Unbounded, Bound::Included);
-    let to = hi.map_or(Bound::Unbounded, Bound::Included);
-    ids_in(map.range::<str, _>((from, to)))
+// What an index holds for a document apart from the value the path leads to: the elements of arrays on the path, and
+// the values reached through an array. `found` is what `Document::with_values` gives, `direct` the value the path leads to.
+fn elements_of<'a>(
+    found: &'a [&'a Value],
+    direct: Option<&'a Value>
+) -> impl Iterator<Item = &'a Value> {
+    found.iter().flat_map(move |&value| {
+        match value {
+            Value::Array(items) => items.iter(),
+            _ if direct.is_some_and(|direct| std::ptr::eq(direct, value)) => [].iter(),
+            _ => std::slice::from_ref(value).iter(),
+        }
+    })
 }
 
-fn collect(map: &BTreeMap<u64, Ids>, lo: Option<u64>, hi: Option<u64>) -> Vec<ObjectId> {
-    if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
-        return Vec::new();
-    }
+// the ids in the bounds, none when they can't both be met, not a panic: BTreeMap::range refuses them
+fn strings_in<'a>(map: &'a BTreeMap<String, Ids>, lo: Option<&str>, hi: Option<&str>) -> Found<'a> {
     let from = lo.map_or(Bound::Unbounded, Bound::Included);
     let to = hi.map_or(Bound::Unbounded, Bound::Included);
-    ids_in(map.range((from, to)))
+    let ready = !lo.zip(hi).is_some_and(|(lo, hi)| lo > hi);
+    let slots = ready.then(|| map.range::<str, _>((from, to)));
+    Box::new(
+        slots
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, ids)| ids.iter().copied())
+    )
 }
 
-fn ids_in<'a, K: 'a>(entries: impl Iterator<Item = (&'a K, &'a Ids)>) -> Vec<ObjectId> {
-    entries.flat_map(|(_, ids)| ids.iter().copied()).collect()
+fn numbers_in(map: &BTreeMap<u64, Ids>, lo: Option<u64>, hi: Option<u64>) -> Found<'_> {
+    let from = lo.map_or(Bound::Unbounded, Bound::Included);
+    let to = hi.map_or(Bound::Unbounded, Bound::Included);
+    let ready = !lo.zip(hi).is_some_and(|(lo, hi)| lo > hi);
+    let slots = ready.then(|| map.range((from, to)));
+    Box::new(
+        slots
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, ids)| ids.iter().copied())
+    )
 }
 
 #[cfg(test)]
@@ -610,6 +740,14 @@ mod tests {
 
     use super::*;
 
+    fn lookup(index: &Index, value: &Value) -> Option<Vec<ObjectId>> {
+        index.lookup(value).map(|found| found.collect())
+    }
+
+    fn range(index: &Index, ops: &Document) -> Option<Vec<ObjectId>> {
+        index.range(ops).map(|found| found.collect())
+    }
+
     fn doc(value: Value) -> Document {
         Document::from_pairs(vec![("x", value)])
     }
@@ -620,15 +758,15 @@ mod tests {
         let id = ObjectId::new();
         index.add(id, &doc(Value::Int(1)));
 
-        assert_eq!(index.lookup(&Value::Float(1.0)).unwrap().len(), 1);
-        assert_eq!(index.lookup(&Value::Int(2)).unwrap().len(), 0);
+        assert_eq!(lookup(&index, &Value::Float(1.0)).unwrap().len(), 1);
+        assert_eq!(lookup(&index, &Value::Int(2)).unwrap().len(), 0);
     }
 
     #[test]
     fn zero_and_negative_zero_share_a_key() {
         let mut index = Index::new("x");
         index.add(ObjectId::new(), &doc(Value::Float(-0.0)));
-        assert_eq!(index.lookup(&Value::Int(0)).unwrap().len(), 1);
+        assert_eq!(lookup(&index, &Value::Int(0)).unwrap().len(), 1);
     }
 
     #[test]
@@ -636,8 +774,8 @@ mod tests {
         let mut index = Index::new("x");
         index.add(ObjectId::new(), &doc(Value::String(String::from("1"))));
         index.add(ObjectId::new(), &doc(Value::Bool(true)));
-        assert_eq!(index.lookup(&Value::Int(1)).unwrap().len(), 0);
-        assert_eq!(index.lookup(&Value::Null).unwrap().len(), 0);
+        assert_eq!(lookup(&index, &Value::Int(1)).unwrap().len(), 0);
+        assert_eq!(lookup(&index, &Value::Null).unwrap().len(), 0);
     }
 
     #[test]
@@ -649,28 +787,28 @@ mod tests {
         index.add(b, &d);
 
         index.remove(&a, &d);
-        assert!(index.lookup(&Value::Int(1)).unwrap() == vec![b]);
+        assert!(lookup(&index, &Value::Int(1)).unwrap() == vec![b]);
         index.remove(&b, &d);
-        assert!(index.lookup(&Value::Int(1)).unwrap().is_empty());
+        assert!(lookup(&index, &Value::Int(1)).unwrap().is_empty());
     }
 
     #[test]
     fn arrays_and_documents_are_not_indexed() {
         let mut index = Index::new("x");
         index.add(ObjectId::new(), &doc(Value::Array(vec![])));
-        assert!(index.lookup(&Value::Array(vec![])).is_none());
-        assert!(index.lookup(&Value::Document(Document::new())).is_none());
+        assert!(lookup(&index, &Value::Array(vec![])).is_none());
+        assert!(lookup(&index, &Value::Document(Document::new())).is_none());
     }
 
     #[test]
     fn missing_field_is_not_indexed() {
         let mut index = Index::new("x");
         index.add(ObjectId::new(), &Document::new());
-        assert!(index.lookup(&Value::Null).unwrap().is_empty());
+        assert!(lookup(&index, &Value::Null).unwrap().is_empty());
     }
 
     fn range_of(index: &Index, ops: Vec<(&str, Value)>) -> usize {
-        index.range(&Document::from_pairs(ops)).unwrap().len()
+        range(&index, &Document::from_pairs(ops)).unwrap().len()
     }
 
     fn numbers_index() -> Index {
@@ -714,8 +852,8 @@ mod tests {
             Value::Array(vec![]),
             Value::Document(Document::new()),
         ] {
-            assert!(index.range(&Document::from_pairs(vec![("$gt", bound.clone())])).is_none());
-            assert!(index.range(&Document::from_pairs(vec![("$gte", bound)])).is_none());
+            assert!(range(&index, &Document::from_pairs(vec![("$gt", bound.clone())])).is_none());
+            assert!(range(&index, &Document::from_pairs(vec![("$gte", bound)])).is_none());
         }
 
         let (a, b) = (Value::String(String::from("a")), Value::String(String::from("b")));
@@ -725,8 +863,8 @@ mod tests {
     #[test]
     fn no_range_operator_is_none() {
         let index = numbers_index();
-        assert!(index.range(&Document::from_pairs(vec![("$ne", Value::Int(1))])).is_none());
-        assert!(index.range(&Document::new()).is_none());
+        assert!(range(&index, &Document::from_pairs(vec![("$ne", Value::Int(1))])).is_none());
+        assert!(range(&index, &Document::new()).is_none());
     }
 
     #[test]
@@ -875,14 +1013,14 @@ mod tests {
         let mut index = Index::new("items.price");
         index.add(ida, &a);
         index.add(idb, &b);
-        assert_eq!(index.lookup(&Value::Int(5)).unwrap(), vec![ida]);
-        assert_eq!(index.lookup(&Value::Int(7)).unwrap().len(), 2);
+        assert_eq!(lookup(&index, &Value::Int(5)).unwrap(), vec![ida]);
+        assert_eq!(lookup(&index, &Value::Int(7)).unwrap().len(), 2);
         assert_eq!(range_of(&index, vec![("$gt", Value::Int(6))]), 2);
         assert_eq!(range_of(&index, vec![("$lt", Value::Int(6))]), 1);
 
         index.remove(&ida, &a);
-        assert!(index.lookup(&Value::Int(5)).unwrap().is_empty());
-        assert_eq!(index.lookup(&Value::Int(7)).unwrap(), vec![idb]);
+        assert!(lookup(&index, &Value::Int(5)).unwrap().is_empty());
+        assert_eq!(lookup(&index, &Value::Int(7)).unwrap(), vec![idb]);
         index.remove(&idb, &b);
         assert!(index.is_empty());
     }
@@ -895,12 +1033,12 @@ mod tests {
         index.add(id, &list(vec![1, 2, 3]));
         index.add(scalar, &doc(Value::Int(2)));
 
-        let mut found = index.lookup(&Value::Int(2)).unwrap();
+        let mut found = lookup(&index, &Value::Int(2)).unwrap();
         found.sort();
         let mut both = vec![id, scalar];
         both.sort();
         assert_eq!(found, both);
-        assert_eq!(index.lookup(&Value::Int(3)).unwrap(), vec![id]);
+        assert_eq!(lookup(&index, &Value::Int(3)).unwrap(), vec![id]);
         assert_eq!(range_of(&index, vec![("$gte", Value::Int(2))]), 2);
 
         let mut docs = HashMap::new();
@@ -936,8 +1074,160 @@ mod tests {
         let id = ObjectId::new();
         let mut index = Index::new("list.0");
         index.add(id, &a);
-        assert_eq!(index.lookup(&Value::Int(5)).unwrap(), vec![id]);
+        assert_eq!(lookup(&index, &Value::Int(5)).unwrap(), vec![id]);
         index.remove(&id, &a);
+        assert!(index.is_empty());
+    }
+
+    fn ints(values: &[i64]) -> Value {
+        Value::Array(
+            values
+                .iter()
+                .map(|n| Value::Int(*n))
+                .collect()
+        )
+    }
+
+    fn walk(index: &Index, docs: &HashMap<ObjectId, Document>, descending: bool) -> Vec<ObjectId> {
+        let mut seen = Vec::new();
+        index
+            .in_order(
+                docs,
+                descending,
+                &mut (|id| {
+                    seen.push(*id);
+                    Ok(true)
+                })
+            )
+            .unwrap();
+        seen
+    }
+
+    #[test]
+    fn an_update_leaves_the_index_as_a_remove_and_an_add_would() {
+        let items = |values: &[i64]| {
+            let items = values
+                .iter()
+                .map(|n| Value::Document(Document::from_pairs(vec![("y", Value::Int(*n))])))
+                .collect();
+            Document::from_pairs(vec![("x", Value::Array(items))])
+        };
+        let docs = vec![
+            Document::new(),
+            doc(Value::Null),
+            doc(Value::Int(1)),
+            doc(Value::Float(f64::NAN)),
+            doc(Value::String(String::from("s"))),
+            doc(ints(&[])),
+            doc(ints(&[1])),
+            doc(ints(&[1, 1])),
+            doc(ints(&[1, 2])),
+            doc(ints(&[2, 1])),
+            doc(ints(&[1, 2, 3])),
+            doc(Value::Date(5)),
+            items(&[]),
+            items(&[1, 2]),
+            items(&[1, 2, 3]),
+            items(&[3])
+        ];
+        let probes = [Value::Int(1), Value::Int(2), Value::Int(3), Value::Null];
+
+        for field in ["x", "x.y"] {
+            for old in &docs {
+                for new in &docs {
+                    let id = ObjectId::new();
+                    let (mut updated, mut fresh) = (Index::new(field), Index::new(field));
+                    updated.add(id, old);
+                    updated.update(&id, old, new);
+                    fresh.add(id, new);
+                    for probe in &probes {
+                        assert_eq!(lookup(&updated, probe), lookup(&fresh, probe));
+                    }
+                    let both = HashMap::from([(id, new.clone())]);
+                    assert_eq!(walk(&updated, &both, false), walk(&fresh, &both, false));
+                    updated.remove(&id, new);
+                    assert!(updated.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dates_and_ids_come_in_order_both_ways_with_equal_ones_by_id() {
+        let mut index = Index::new("x");
+        let mut docs = HashMap::new();
+        let mut made = Vec::new();
+        for (i, ms) in [30, 10, 20, 10, 30, -5].into_iter().enumerate() {
+            let id = ObjectId::new();
+            let value = if i % 2 == 0 { Value::Date(ms) } else { Value::ObjectId(ObjectId::new()) };
+            let d = doc(value.clone());
+            index.add(id, &d);
+            docs.insert(id, d);
+            made.push((id, value));
+        }
+        for descending in [false, true] {
+            let mut expected: Vec<_> = made.iter().collect();
+            expected.sort_by(|a, b| {
+                let order = a.1.sort_cmp(&b.1).then_with(|| a.0.cmp(&b.0));
+                if descending {
+                    b.1.sort_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                } else {
+                    order
+                }
+            });
+            let expected: Vec<ObjectId> = expected
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            assert!(walk(&index, &docs, descending) == expected);
+        }
+        for (id, value) in &made {
+            index.remove(id, &doc(value.clone()));
+        }
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn missing_and_null_come_together_in_order_of_id() {
+        let mut index = Index::new("x");
+        let mut docs = HashMap::new();
+        let mut nothing = Vec::new();
+        for i in 0..8 {
+            let id = ObjectId::new();
+            let d = match i % 3 {
+                0 => Document::new(),
+                1 => doc(Value::Null),
+                _ => doc(Value::Int(i)),
+            };
+            index.add(id, &d);
+            if i % 3 != 2 {
+                nothing.push(id);
+            }
+            docs.insert(id, d);
+        }
+        nothing.sort();
+        let ascending = walk(&index, &docs, false);
+        assert!(ascending[..nothing.len()] == nothing[..]);
+        let descending = walk(&index, &docs, true);
+        assert!(descending[descending.len() - nothing.len()..] == nothing[..]);
+    }
+
+    #[test]
+    fn a_pushed_element_is_all_an_update_adds() {
+        let mut index = Index::new("x");
+        let id = ObjectId::new();
+        let mut old = doc(ints(&[]));
+        index.add(id, &old);
+        for n in 1..=5 {
+            let mut values: Vec<i64> = (1..=n).collect();
+            values.push(n);
+            let new = doc(ints(&values));
+            index.update(&id, &old, &new);
+            old = new;
+        }
+        assert_eq!(index.count_of(&Value::Int(5)), Some(1));
+        assert_eq!(lookup(&index, &Value::Int(1)).unwrap(), vec![id]);
+        index.remove(&id, &old);
         assert!(index.is_empty());
     }
 }

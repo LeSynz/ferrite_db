@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use super::document::Document;
+use super::fields::{ Fields, LIST_MAX, name_order };
 use super::object_id::ObjectId;
 
 use crate::error::Error;
@@ -64,21 +65,7 @@ impl Value {
                 }
                 a.len().cmp(&b.len())
             }
-            (Value::Document(a), Value::Document(b)) => {
-                let (mut a, mut b): (Vec<_>, Vec<_>) = (
-                    a.fields.iter().collect(),
-                    b.fields.iter().collect(),
-                );
-                a.sort_by(|x, y| x.0.cmp(y.0));
-                b.sort_by(|x, y| x.0.cmp(y.0));
-                for (x, y) in a.iter().zip(&b) {
-                    let order = x.0.cmp(y.0).then_with(|| x.1.sort_cmp(y.1));
-                    if order != Ordering::Equal {
-                        return order;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
+            (Value::Document(a), Value::Document(b)) => fields_cmp(&a.fields, &b.fields),
             (a, b) if a.sort_rank() == 1 => {
                 match a.compare(b) {
                     Some(order) => order,
@@ -144,9 +131,56 @@ impl Value {
     // how deep arrays and documents sit in each other: 0 for a plain value, 1 for an empty array
     pub fn depth(&self) -> usize {
         match self {
-            Value::Array(items) => 1 + items.iter().map(Value::depth).max().unwrap_or(0),
-            Value::Document(doc) => 1 + doc.fields.values().map(Value::depth).max().unwrap_or(0),
+            Value::Array(items) => 1 + deepest(items.iter()),
+            Value::Document(doc) => 1 + deepest(doc.fields.values()),
             _ => 0,
+        }
+    }
+}
+
+// most values in a big array are plain, so only a container is asked
+fn deepest<'a>(values: impl Iterator<Item = &'a Value>) -> usize {
+    let mut deepest = 0;
+    for value in values {
+        if matches!(value, Value::Array(_) | Value::Document(_)) {
+            deepest = deepest.max(value.depth());
+        }
+    }
+    deepest
+}
+
+// fields have no order, so both sides go through by name. A plain list of up to LIST_MAX
+// fields is ordered on the stack, which allocates nothing.
+fn fields_cmp(a: &Fields, b: &Fields) -> Ordering {
+    match (a.as_list(), b.as_list()) {
+        (Some(a), Some(b)) if a.len() <= LIST_MAX && b.len() <= LIST_MAX => {
+            let (mut order_a, mut order_b) = ([0; LIST_MAX], [0; LIST_MAX]);
+            let (order_a, order_b) = (name_order(a, &mut order_a), name_order(b, &mut order_b));
+            let a = order_a.iter().map(|&i| (&*a[i as usize].0, &a[i as usize].1));
+            let b = order_b.iter().map(|&i| (&*b[i as usize].0, &b[i as usize].1));
+            merge_cmp(a, b)
+        }
+        _ => {
+            let (mut a, mut b): (Vec<_>, Vec<_>) = (a.iter().collect(), b.iter().collect());
+            a.sort_unstable_by(|x, y| x.0.cmp(y.0));
+            b.sort_unstable_by(|x, y| x.0.cmp(y.0));
+            merge_cmp(a.into_iter(), b.into_iter())
+        }
+    }
+}
+
+fn merge_cmp<'a>(
+    mut a: impl Iterator<Item = (&'a str, &'a Value)>,
+    mut b: impl Iterator<Item = (&'a str, &'a Value)>
+) -> Ordering {
+    loop {
+        let (x, y) = (a.next(), b.next());
+        let (Some(x), Some(y)) = (x, y) else {
+            return x.is_some().cmp(&y.is_some());
+        };
+        let order = x.0.cmp(y.0).then_with(|| x.1.sort_cmp(y.1));
+        if order != Ordering::Equal {
+            return order;
         }
     }
 }
@@ -228,6 +262,47 @@ mod tests {
                 assert_eq!(a.sort_cmp(b), i.cmp(&j), "{} against {}", i, j);
             }
         }
+    }
+
+    #[test]
+    fn sort_cmp_on_documents_goes_by_name_whatever_the_order_they_were_made_in() {
+        let doc = |pairs: Vec<(String, i64)>| {
+            let pairs = pairs
+                .iter()
+                .map(|(name, n)| (name.as_str(), Value::Int(*n)))
+                .collect();
+            Value::Document(Document::from_pairs(pairs))
+        };
+        for size in [3usize, 24, 25, 40] {
+            let names: Vec<String> = (0..size).map(|i| format!("f{:02}", i)).collect();
+            let forward: Vec<_> = names
+                .iter()
+                .map(|n| (n.clone(), 1))
+                .collect();
+            let backward: Vec<_> = names
+                .iter()
+                .rev()
+                .map(|n| (n.clone(), 1))
+                .collect();
+            assert_eq!(doc(forward.clone()).sort_cmp(&doc(backward.clone())), Ordering::Equal);
+
+            let mut bigger = backward.clone();
+            bigger[0].1 = 2;
+            assert_eq!(doc(forward.clone()).sort_cmp(&doc(bigger.clone())), Ordering::Less);
+            assert_eq!(doc(bigger).sort_cmp(&doc(forward.clone())), Ordering::Greater);
+
+            let mut earlier = backward.clone();
+            earlier.push((String::from("a"), 0));
+            assert_eq!(doc(earlier.clone()).sort_cmp(&doc(forward.clone())), Ordering::Less);
+            earlier.pop();
+            earlier.push((String::from("zz"), 0));
+            assert_eq!(doc(forward.clone()).sort_cmp(&doc(earlier.clone())), Ordering::Less);
+            assert_eq!(doc(earlier).sort_cmp(&doc(forward)), Ordering::Greater);
+        }
+        let few = doc(vec![(String::from("f00"), 1), (String::from("f01"), 1)]);
+        let names: Vec<_> = (0..30).map(|i| (format!("f{:02}", i), 1)).collect();
+        assert_eq!(few.sort_cmp(&doc(names.clone())), Ordering::Less);
+        assert_eq!(doc(names).sort_cmp(&few), Ordering::Greater);
     }
 
     #[test]

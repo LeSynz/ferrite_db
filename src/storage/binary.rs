@@ -16,6 +16,9 @@ const ARRAY: u8 = 7;
 const DOCUMENT: u8 = 8;
 const DATE: u8 = 9;
 
+// the most a list or a document reserves up front, the rest grows as items arrive
+const PREALLOCATE: usize = 1024;
+
 // little endian. a string is a u32 length and its bytes, an array or document a u32 count and the items,
 // a document item is a name and a value
 pub fn put_u32(out: &mut Vec<u8>, n: u32) {
@@ -153,7 +156,7 @@ impl<'a> Reader<'a> {
         }
         // a name is 4 bytes of length and a value is at least 1
         let count = self.count(5)?;
-        let mut fields = Fields::with_capacity(count);
+        let mut fields = Fields::with_capacity(count.min(PREALLOCATE));
         for _ in 0..count {
             let name = self.string()?;
             fields.insert(name, self.value_at(depth)?);
@@ -193,7 +196,7 @@ impl<'a> Reader<'a> {
                     return Err(Error::limit("values are nested too deep"));
                 }
                 let count = self.count(1)?;
-                let mut items = Vec::with_capacity(count);
+                let mut items = Vec::with_capacity(count.min(PREALLOCATE));
                 for _ in 0..count {
                     items.push(self.value_at(depth + 1)?);
                 }
@@ -256,7 +259,7 @@ mod tests {
                 ("small", Value::Int(-7)),
                 ("min", Value::Int(i64::MIN)),
                 ("max", Value::Int(i64::MAX)),
-                ("pi", Value::Float(3.14159)),
+                ("half", Value::Float(2.5)),
                 ("one", Value::Float(1.0)),
                 ("text", Value::String(String::from("héllo 日本 😀 \"q\" \t \n \0"))),
                 ("empty", Value::String(String::new())),
@@ -345,6 +348,30 @@ mod tests {
     }
 
     #[test]
+    fn lists_and_documents_longer_than_the_first_reservation_read_back_whole() {
+        let items: Vec<Value> = (0..(PREALLOCATE as i64) * 3 + 1).map(Value::Int).collect();
+        let mut doc = Document::new();
+        for n in 0..PREALLOCATE * 3 + 1 {
+            doc.fields.insert(format!("f{}", n), Value::Int(n as i64));
+        }
+        let original = doc_with("a", Value::Array(items.clone()));
+        let back = read(&write(&original)).unwrap();
+        assert!(matches!(back.fields.get("a"), Some(Value::Array(found)) if *found == items));
+        assert!(read(&write(&doc)).unwrap() == doc);
+
+        let mut bytes = Vec::new();
+        put_u32(&mut bytes, 1);
+        put_string(&mut bytes, "a");
+        bytes.push(ARRAY);
+        put_u32(&mut bytes, 100_000);
+        bytes.extend_from_slice(&[NULL; 100_000]);
+        let Some(Value::Array(nulls)) = read(&bytes).unwrap().fields.remove("a") else {
+            panic!("not an array");
+        };
+        assert_eq!(nulls.len(), 100_000);
+    }
+
+    #[test]
     fn a_bad_tag_or_bad_text_is_refused() {
         let mut bytes = Vec::new();
         put_u32(&mut bytes, 1);
@@ -370,10 +397,8 @@ mod tests {
             deep = Value::Array(vec![deep]);
         }
         assert!(read(&write(&doc_with("a", deep))).is_err());
-        let bytes = [
-            vec![1, 0, 0, 0, 1, 0, 0, 0, b'a'],
-            vec![ARRAY, 1, 0, 0, 0].repeat(100_000),
-        ].concat();
+        let mut bytes = vec![1, 0, 0, 0, 1, 0, 0, 0, b'a'];
+        bytes.extend([ARRAY, 1, 0, 0, 0].repeat(100_000));
         assert!(read(&bytes).is_err());
     }
 

@@ -186,16 +186,17 @@ fn add(root: &mut Node, path: &str, slice: Option<Slice>) -> Result<(), Error> {
 
 fn include_document(doc: &Document, node: &Node) -> Document {
     let mut out = Document::new();
-    for (name, child) in &node.children {
-        let Some(value) = doc.fields.get(name) else {
+    // the fields go in the order the document has them
+    for (name, value) in &doc.fields {
+        let Some(child) = node.children.get(name) else {
             continue;
         };
         if child.leaf {
-            out.fields.insert(name.as_str(), value.clone());
+            out.fields.insert(name, value.clone());
         } else if let Some(slice) = &child.slice {
-            out.fields.insert(name.as_str(), sliced(value, slice));
+            out.fields.insert(name, sliced(value, slice));
         } else if let Some(inner) = include_value(value, child) {
-            out.fields.insert(name.as_str(), inner);
+            out.fields.insert(name, inner);
         }
     }
     out
@@ -458,5 +459,19 @@ mod tests {
             project(r#"{"items.k":0,"items.t":{"$slice":-1}}"#, items),
             r#"{"_id":1,"items":[{"t":[3]},{"t":[5]}]}"#
         );
+    }
+
+    #[test]
+    fn included_fields_keep_the_order_of_the_document() {
+        let doc = json(r#"{"z":1,"a":2,"m":{"y":1,"b":2,"c":3},"b":4}"#);
+        let projection = Projection::parse(
+            &json(r#"{"b":1,"m.c":1,"m.y":1,"a":1,"z":1}"#)
+        ).unwrap();
+        for _ in 0..20 {
+            let out = projection.apply(&doc);
+            assert_eq!(out.fields.keys().take(4).collect::<Vec<_>>(), ["z", "a", "m", "b"]);
+            let Some(Value::Document(m)) = out.fields.get("m") else { panic!("no m") };
+            assert_eq!(m.fields.keys().collect::<Vec<_>>(), ["y", "c"]);
+        }
     }
 }

@@ -1,15 +1,15 @@
 use std::io::{ self, BufRead, BufReader, ErrorKind, Read, Write };
 use std::collections::HashMap;
-use std::net::{ IpAddr, Shutdown, TcpListener, TcpStream };
-use std::sync::atomic::{ AtomicUsize, Ordering };
+use std::net::{ IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream };
+use std::sync::atomic::{ AtomicU64, AtomicUsize, Ordering };
 use std::sync::{ Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard };
 use std::thread;
 use std::time::{ Duration, Instant };
 
-use rustls::{ ServerConfig, ServerConnection, StreamOwned };
+use rustls::{ ServerConnection, StreamOwned };
 
 use crate::engine::database::Database;
-use crate::error::Error;
+use crate::error::{ Error, Throttle };
 use crate::document::document::Document;
 use crate::document::json::document_to_json;
 use crate::protocol::request::{
@@ -20,6 +20,7 @@ use crate::protocol::request::{
     read,
     scram_reply,
     too_big,
+    unconfirmed,
     write_exclusive,
     write_shared,
 };
@@ -27,6 +28,8 @@ use crate::protocol::wire::{ self, MAGIC };
 use crate::storage::log::Durable;
 use crate::users::Role;
 use crate::users::scram::{ self, Exchange };
+
+use tls::Tls;
 
 pub mod auth;
 pub mod tls;
@@ -39,8 +42,12 @@ pub struct Limits {
     pub max_per_address: usize,
     // a client that sends or reads nothing for this long is dropped
     pub idle_timeout: Duration,
-    // a client that has not logged in by then is dropped, when there is a token
+    // a client that has not logged in by then is dropped, when a login is needed (a token or users)
     pub login_timeout: Duration,
+    // an address that gets this many logins wrong, each within `lockout` of the one before, can't log in until it has
+    // been quiet for that long
+    pub max_failed_logins: usize,
+    pub lockout: Duration,
 }
 
 impl Default for Limits {
@@ -51,6 +58,8 @@ impl Default for Limits {
             max_per_address: 100,
             idle_timeout: Duration::from_secs(60),
             login_timeout: Duration::from_secs(10),
+            max_failed_logins: 5,
+            lockout: Duration::from_secs(60),
         }
     }
 }
@@ -65,14 +74,31 @@ const WRONG_TOKEN_DELAY: Duration = Duration::from_millis(300);
 
 const HANG_UP_TIME: Duration = Duration::from_secs(2);
 
+// each of these can happen on every connection at once, so each prints a line a second at most
+static ACCEPT_LOG: Throttle = Throttle::new();
+static SPAWN_LOG: Throttle = Throttle::new();
+static CONNECTION_LOG: Throttle = Throttle::new();
+
 // a connection that has to finish by a deadline. A socket's timeouts start over with every byte, so a
 // client sending one byte a minute never trips them. This takes what is left of the deadline before each read and write
 struct Timed {
     stream: TcpStream,
     deadline: Instant,
+    // what the socket's timeouts are set to
+    read_armed: Duration,
+    write_armed: Duration,
+}
+
+// setting a socket timeout is a system call, so it is set again only when what is left has moved an eighth away from it
+fn drifted(armed: Duration, left: Duration) -> bool {
+    armed.abs_diff(left) > armed / 8
 }
 
 impl Timed {
+    fn new(stream: TcpStream, deadline: Instant) -> Timed {
+        Timed { stream, deadline, read_armed: Duration::ZERO, write_armed: Duration::ZERO }
+    }
+
     fn left(&self) -> io::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -85,14 +111,22 @@ impl Timed {
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
+        let left = self.left()?;
+        if drifted(self.read_armed, left) {
+            self.stream.set_read_timeout(Some(left))?;
+            self.read_armed = left;
+        }
         self.stream.read(buf)
     }
 }
 
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
+        let left = self.left()?;
+        if drifted(self.write_armed, left) {
+            self.stream.set_write_timeout(Some(left))?;
+            self.write_armed = left;
+        }
         self.stream.write(buf)
     }
 
@@ -129,29 +163,36 @@ impl Connection for StreamOwned<ServerConnection, Timed> {
     }
 }
 
-// with a token a connection has to authenticate first, with a TLS config every connection is TLS
+// an IPv6 customer has a whole /64, so a host can't get round a limit by changing the end of its address
+fn address_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))),
+        ip => ip,
+    }
+}
+
+// with a token or users a connection has to log in first, with a TLS config every connection is TLS
 pub fn serve_with(
     listener: TcpListener,
     db: Database,
     limits: Limits,
     token: Option<String>,
-    tls: Option<Arc<ServerConfig>>
+    tls: Option<Arc<Tls>>
 ) {
     let durable = db.durable();
     let db = Arc::new(RwLock::new(db));
     let token: Option<Arc<str>> = token.map(Arc::from);
     let active = Arc::new(AtomicUsize::new(0));
     let per_address: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut last_report: Option<Instant> = None;
+    let failures = Arc::new(Failures::new(limits.max_failed_logins, limits.lockout));
 
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
                 // running out of file descriptors fails every accept at once, so wait instead of spinning
-                if last_report.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+                if ACCEPT_LOG.ready() {
                     eprintln!("accept failed: {}", e);
-                    last_report = Some(Instant::now());
                 }
                 thread::sleep(Duration::from_millis(100));
                 continue;
@@ -162,7 +203,7 @@ pub fn serve_with(
             continue;
         };
         // an IPv4 client on a dual-stack socket shows up as ::ffff:a.b.c.d
-        let ip = peer.ip().to_canonical();
+        let ip = address_key(peer.ip().to_canonical());
 
         if active.fetch_add(1, Ordering::AcqRel) >= limits.max_connections {
             active.fetch_sub(1, Ordering::AcqRel);
@@ -190,31 +231,46 @@ pub fn serve_with(
         let durable = durable.clone();
         let token = token.clone();
         let tls = tls.clone();
+        let failures = Arc::clone(&failures);
         let spawned = thread::Builder::new().spawn(move || {
             let _slot = slot;
-            let result = run(stream, tls, &db, durable.as_ref(), limits, token.as_deref());
-            match result {
-                // a client that goes away, or sends what is not TLS to a TLS port, is its own business
-                Err(e) if
-                    !matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock |
-                            ErrorKind::TimedOut |
-                            ErrorKind::UnexpectedEof |
-                            ErrorKind::InvalidData |
-                            ErrorKind::ConnectionReset |
-                            ErrorKind::BrokenPipe
-                    )
-                => {
-                    eprintln!("connection closed: {}", e);
+            let context = Context {
+                db: &db,
+                durable: durable.as_ref(),
+                limits,
+                token: token.as_deref(),
+                failures: &failures,
+                ip,
+            };
+            if let Err(e) = run(stream, tls, &context) {
+                if !ordinary(&e) && CONNECTION_LOG.ready() {
+                    eprintln!("connection from {} closed: {}", ip, e);
                 }
-                _ => {}
             }
         });
         if let Err(e) = spawned {
-            eprintln!("cannot start a thread for the connection: {}", e);
+            if SPAWN_LOG.ready() {
+                eprintln!("cannot start a thread for the connection: {}", e);
+            }
         }
     }
+}
+
+// a client that goes away, or sends what is not TLS to a TLS port, is its own business. Any other TLS failure, a
+// certificate that is refused or no version in common, is worth a line
+fn ordinary(e: &io::Error) -> bool {
+    let inner = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    if matches!(inner, Some(rustls::Error::InvalidMessage(_))) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock |
+            ErrorKind::TimedOut |
+            ErrorKind::UnexpectedEof |
+            ErrorKind::ConnectionReset |
+            ErrorKind::BrokenPipe
+    )
 }
 
 // a client that is waiting to start TLS can't read a plain answer
@@ -245,32 +301,92 @@ impl Drop for Slot {
     }
 }
 
-fn run(
-    stream: TcpStream,
-    tls: Option<Arc<ServerConfig>>,
-    db: &RwLock<Database>,
-    durable: Option<&Durable>,
+// wrong logins for each address, so that guessing a password or a token can't go on as fast as a client can reconnect
+struct Failures {
+    max: usize,
+    period: Duration,
+    // how many, and when the last one was
+    seen: Mutex<HashMap<IpAddr, (usize, Instant)>>,
+}
+
+impl Failures {
+    fn new(max: usize, period: Duration) -> Failures {
+        Failures { max, period, seen: Mutex::new(HashMap::new()) }
+    }
+
+    fn locked(&self, ip: IpAddr) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match seen.get(&ip) {
+            Some((count, last)) => *count >= self.max && last.elapsed() < self.period,
+            None => false,
+        }
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let entry = seen.entry(ip).or_insert((0, now));
+        if entry.1.elapsed() >= self.period {
+            entry.0 = 0;
+        }
+        entry.0 += 1;
+        entry.1 = now;
+        if seen.len() > 10_000 {
+            let period = self.period;
+            seen.retain(|_, (_, last)| { last.elapsed() < period });
+        }
+    }
+}
+
+// what the connections of one server have in common, and where this one is from
+struct Context<'a> {
+    db: &'a RwLock<Database>,
+    durable: Option<&'a Durable>,
     limits: Limits,
-    token: Option<&str>
-) -> io::Result<()> {
+    token: Option<&'a str>,
+    failures: &'a Failures,
+    ip: IpAddr,
+}
+
+// follows the changes to the users, so a connection can find out that its own user was changed
+struct Watch {
+    generation: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl Watch {
+    fn new(generation: Arc<AtomicU64>) -> Watch {
+        let seen = generation.load(Ordering::Relaxed);
+        Watch { generation, seen }
+    }
+
+    // true once for each change
+    fn changed(&mut self) -> bool {
+        let now = self.generation.load(Ordering::Relaxed);
+        let changed = now != self.seen;
+        self.seen = now;
+        changed
+    }
+}
+
+fn run(stream: TcpStream, tls: Option<Arc<Tls>>, context: &Context) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    // a login is needed with a token or with users. A connection that is open stays open when the first user is made
-    let required =
-        token.is_some() ||
-        db
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .has_users();
+    // a login is needed with a token or when there have been users. A connection that is open when the first user
+    // is made has to log in from then on, see `handle`
+    let (required, watch) = {
+        let db = shared(context.db);
+        (context.token.is_some() || db.auth_required(), Watch::new(db.user_generation()))
+    };
     // handle moves the deadline on, this is for the TLS handshake and the first request
-    let first = if required { limits.login_timeout } else { limits.idle_timeout };
-    let stream = Timed { stream, deadline: Instant::now() + first };
+    let first = if required { context.limits.login_timeout } else { context.limits.idle_timeout };
+    let stream = Timed::new(stream, Instant::now() + first);
 
     match tls {
-        Some(config) => {
-            let conn = ServerConnection::new(config).map_err(io::Error::other)?;
-            handle(StreamOwned::new(conn, stream), db, durable, limits, token, required)
+        Some(tls) => {
+            let conn = ServerConnection::new(tls.current()).map_err(io::Error::other)?;
+            handle(StreamOwned::new(conn, stream), context, required, watch)
         }
-        None => handle(stream, db, durable, limits, token, required),
+        None => handle(stream, context, required, watch),
     }
 }
 
@@ -282,16 +398,18 @@ enum Format {
 
 fn handle<S: Connection>(
     stream: S,
-    db: &RwLock<Database>,
-    durable: Option<&Durable>,
-    limits: Limits,
-    token: Option<&str>,
-    required: bool
+    context: &Context,
+    mut required: bool,
+    mut watch: Watch
 ) -> io::Result<()> {
+    let limits = context.limits;
     let mut role = if required { None } else { Some(Role::Admin) };
-    let mut pending: Option<Exchange> = None;
-    // with a token the whole login has this long, so blank lines can't keep a connection that never logs in
-    let login_by = Instant::now() + limits.login_timeout;
+    // the name of a user who logged in with a password. The token, and an open server, have none
+    let mut user: Option<String> = None;
+    // the login in the middle, and what the users were when it started
+    let mut pending: Option<(Exchange, u64)> = None;
+    // with a login needed the whole login has this long, so blank lines can't keep a connection that never logs in
+    let mut login_by = Instant::now() + limits.login_timeout;
     // when the request being waited for has to be all there, moved only by one that was answered
     let mut deadline =
         Instant::now() + (if role.is_some() { limits.idle_timeout } else { limits.login_timeout });
@@ -376,15 +494,61 @@ fn handle<S: Connection>(
             }
         };
 
+        // When the users have changed, a user who is gone or has another role is done. A connection that got in
+        // before there were any users has to log in now, and goes on as one that has not
+        if let Some(current) = role {
+            if watch.changed() {
+                match &user {
+                    Some(name) => {
+                        if
+                            shared(context.db)
+                                .user(name)
+                                .map(|user| user.role) != Some(current)
+                        {
+                            let refusal = error(
+                                &Error::unauthorized(
+                                    "your user was changed or dropped, log in again"
+                                )
+                            );
+                            reply(&mut reader, format, &refusal, limits.idle_timeout)?;
+                            return hang_up(&mut reader);
+                        }
+                    }
+                    None if !required => {
+                        required = true;
+                        role = None;
+                        login_by = Instant::now() + limits.login_timeout;
+                    }
+                    None => {}
+                }
+            }
+        }
+
         let response = match role {
             None => {
-                match login(request, token, db, &mut pending) {
-                    Login::Accepted(allowed, response) => {
+                let trying = matches!(
+                    request,
+                    Ok(Request::Auth { .. } | Request::ScramStart { .. })
+                );
+                if trying && context.failures.locked(context.ip) {
+                    let refusal = error(
+                        &Error::limit("too many failed logins from this address, try again later")
+                    );
+                    reply(&mut reader, format, &refusal, limits.idle_timeout)?;
+                    return hang_up(&mut reader);
+                }
+                match login(request, context, &watch, &mut pending) {
+                    Login::Accepted { role: allowed, response, user: who } => {
                         role = Some(allowed);
+                        if let Some((name, seen)) = who {
+                            user = Some(name);
+                            watch.seen = seen;
+                        }
                         response
                     }
                     Login::Next(response) => response,
                     Login::Wrong => {
+                        context.failures.failed(context.ip);
                         thread::sleep(WRONG_TOKEN_DELAY);
                         let refusal = error(&Error::unauthorized("authentication failed"));
                         reply(&mut reader, format, &refusal, limits.idle_timeout)?;
@@ -393,7 +557,7 @@ fn handle<S: Connection>(
                     Login::Required => error(&Error::unauthorized("authentication required")),
                 }
             }
-            Some(role) => respond(db, durable, required, role, request),
+            Some(role) => respond(context.db, context.durable, required, role, request),
         };
         reply(&mut reader, format, &response, limits.idle_timeout)?;
 
@@ -432,7 +596,12 @@ fn render(format: Format, response: &Document) -> Vec<u8> {
 }
 
 enum Login {
-    Accepted(Role, Document),
+    // `user` is the name and what the users were when the login started, for a login with a password
+    Accepted {
+        role: Role,
+        response: Document,
+        user: Option<(String, u64)>,
+    },
     Next(Document),
     Wrong,
     Required,
@@ -441,29 +610,26 @@ enum Login {
 // anything that is not a login, even a line that is not JSON, gets the same answer, so nothing is learned before logging in
 fn login(
     request: Result<Request, Error>,
-    token: Option<&str>,
-    db: &RwLock<Database>,
-    pending: &mut Option<Exchange>
+    context: &Context,
+    watch: &Watch,
+    pending: &mut Option<(Exchange, u64)>
 ) -> Login {
     match request {
         Ok(Request::Auth { token: given }) => {
-            match token {
+            match context.token {
                 Some(token) if auth::same(given.as_bytes(), token.as_bytes()) => {
-                    Login::Accepted(Role::Admin, authenticated())
+                    Login::Accepted { role: Role::Admin, response: authenticated(), user: None }
                 }
                 _ => Login::Wrong,
             }
         }
         Ok(Request::ScramStart { payload }) => {
-            let find = |name: &str| {
-                db.read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .user(name)
-                    .cloned()
-            };
+            // before the lookup, so a change in between is still seen later
+            let seen = watch.generation.load(Ordering::Relaxed);
+            let find = |name: &str| { shared(context.db).user(name).cloned() };
             match scram::start(&payload, find) {
                 Ok((exchange, first)) => {
-                    *pending = Some(exchange);
+                    *pending = Some((exchange, seen));
                     Login::Next(scram_reply(&first))
                 }
                 Err(_) => Login::Wrong,
@@ -471,11 +637,19 @@ fn login(
         }
         Ok(Request::ScramFinish { payload }) => {
             match pending.take() {
-                Some(exchange) =>
+                Some((exchange, seen)) => {
+                    let name = exchange.name().to_string();
                     match exchange.finish(&payload) {
-                        Ok((role, last)) => Login::Accepted(role, scram_reply(&last)),
+                        Ok((role, last)) => {
+                            Login::Accepted {
+                                role,
+                                response: scram_reply(&last),
+                                user: Some((name, seen)),
+                            }
+                        }
                         Err(_) => Login::Wrong,
                     }
+                }
                 None => Login::Required,
             }
         }
@@ -486,8 +660,8 @@ fn login(
 // closing with unread data makes the OS reset the connection, which can wipe out a reply that
 // was not read yet. So stop sending, read what is left for a while, then close
 fn hang_up<S: Connection>(reader: &mut BufReader<S>) -> io::Result<()> {
-    reader.get_mut().stop_sending()?;
     reader.get_mut().set_deadline(Instant::now() + HANG_UP_TIME);
+    reader.get_mut().stop_sending()?;
     let _ = io::copy(&mut reader.take(1 << 20), &mut io::sink());
     Ok(())
 }
@@ -527,9 +701,11 @@ fn respond(
         }
         Ok(request) if request.is_write() => {
             let response = run_write(db, request);
-            if let Some(durable) = durable {
-                if let Err(e) = durable.wait(durable.appended()) {
-                    return error(&e);
+            // taken on this thread right after the write, so it is this write's place in the log and no other's
+            let position = Database::take_position();
+            if let (Some(durable), Some(position)) = (durable, position) {
+                if let Err(e) = durable.wait(position) {
+                    return unconfirmed(&e);
                 }
             }
             response
@@ -550,19 +726,25 @@ pub(crate) fn exclusive(db: &RwLock<Database>) -> RwLockWriteGuard<'_, Database>
 
 fn run_write(db: &RwLock<Database>, request: Request) -> Document {
     if request.exclusive() {
+        let keys = request.keys();
         let mut db = exclusive(db);
-        let response = write_exclusive(&mut db, request);
+        let response = write_exclusive(&mut db, request, keys);
         db.compact_if_wanted();
         return response;
     }
 
+    let mut guard = shared(db);
     if let Some(collection) = request.creates() {
-        if !shared(db).has_collection(collection) {
+        if !guard.has_collection(collection) {
+            drop(guard);
             exclusive(db).ensure_collection(collection);
+            guard = shared(db);
         }
     }
-    let response = write_shared(&shared(db), request);
-    if shared(db).wants_compaction() {
+    let response = write_shared(&guard, request);
+    let wanted = guard.wants_compaction();
+    drop(guard);
+    if wanted {
         exclusive(db).compact_if_wanted();
     }
     response
@@ -946,7 +1128,7 @@ mod tests {
 
     #[test]
     fn a_wrong_token_is_refused_and_the_connection_closed() {
-        let addr = start_locked(Limits::default());
+        let addr = start_locked(Limits { max_failed_logins: 100, ..Limits::default() });
 
         let wrong = [
             "wrong",
@@ -1064,7 +1246,7 @@ mod tests {
         }
     }
 
-    fn server_config(identity: &Identity) -> Arc<ServerConfig> {
+    fn server_config(identity: &Identity) -> Arc<Tls> {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.clone()));
         tls::config(vec![identity.cert.clone()], key).unwrap()
     }
@@ -1083,11 +1265,7 @@ mod tests {
         Arc::new(config)
     }
 
-    fn start_tls(
-        config: Arc<ServerConfig>,
-        limits: Limits,
-        token: Option<&str>
-    ) -> std::net::SocketAddr {
+    fn start_tls(config: Arc<Tls>, limits: Limits, token: Option<&str>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = token.map(String::from);
@@ -1280,25 +1458,28 @@ mod tests {
         let dir = tls_dir("pem_files");
         let (cert, key) = write_identity(&dir, &id);
 
-        let config = tls::load(&cert, &key, None).unwrap();
+        let config = tls::load(&cert, &key, None, None).unwrap();
         let addr = start_tls(config, Limits::default(), None);
         let mut client = TlsClient::connect(addr, &client_config(Some(&id)));
         assert!(client.ask(FIND).contains(r#""ok":true"#));
 
         let missing = dir.join("nope.pem");
-        assert!(tls::load(&missing, &key, None).unwrap_err().contains("nope.pem"));
-        assert!(tls::load(&cert, &missing, None).unwrap_err().contains("nope.pem"));
-        assert!(tls::load(&key, &key, None).is_err(), "a key is not a certificate");
-        assert!(tls::load(&cert, &cert, None).is_err(), "a certificate is not a key");
+        assert!(tls::load(&missing, &key, None, None).unwrap_err().contains("nope.pem"));
+        assert!(tls::load(&cert, &missing, None, None).unwrap_err().contains("nope.pem"));
+        assert!(tls::load(&key, &key, None, None).is_err(), "a key is not a certificate");
+        assert!(tls::load(&cert, &cert, None, None).is_err(), "a certificate is not a key");
 
         let empty = dir.join("empty.pem");
         std::fs::write(&empty, "").unwrap();
-        assert!(tls::load(&empty, &key, None).unwrap_err().contains("no certificate"));
+        assert!(tls::load(&empty, &key, None, None).unwrap_err().contains("no certificate"));
 
         let other = identity(&["localhost"]);
         let other_key = dir.join("other_key.pem");
         std::fs::write(&other_key, &other.key_pem).unwrap();
-        assert!(tls::load(&cert, &other_key, None).is_err(), "the key of another certificate");
+        assert!(
+            tls::load(&cert, &other_key, None, None).is_err(),
+            "the key of another certificate"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1368,7 +1549,7 @@ mod tests {
         let ca = dir.join("ca.pem");
         std::fs::write(&ca, ca_pem).unwrap();
 
-        let config = tls::load(&cert, &key, Some(&ca)).unwrap();
+        let config = tls::load(&cert, &key, Some(&ca), None).unwrap();
         let addr = start_tls(config, Limits::default(), Some(TOKEN));
 
         // the certificate is the way in, and the login still comes after it
@@ -1394,11 +1575,11 @@ mod tests {
         let (cert, key) = write_identity(&dir, &server);
 
         let missing = dir.join("nope.pem");
-        assert!(tls::load(&cert, &key, Some(&missing)).unwrap_err().contains("nope.pem"));
+        assert!(tls::load(&cert, &key, Some(&missing), None).unwrap_err().contains("nope.pem"));
         let empty = dir.join("empty.pem");
         std::fs::write(&empty, "").unwrap();
-        assert!(tls::load(&cert, &key, Some(&empty)).unwrap_err().contains("no certificate"));
-        assert!(tls::load(&cert, &key, Some(&key)).is_err());
+        assert!(tls::load(&cert, &key, Some(&empty), None).unwrap_err().contains("no certificate"));
+        assert!(tls::load(&cert, &key, Some(&key), None).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1420,7 +1601,7 @@ mod tests {
         let dir = tls_dir("reload");
         let (cert, key) = write_identity(&dir, &first);
 
-        let config = tls::load_often(&cert, &key, None).unwrap();
+        let config = tls::load_often(&cert, &key, None, None).unwrap();
         let addr = start_tls(config, Limits::default(), None);
         let mut open = TlsClient::connect(addr, &client_config(Some(&first)));
         assert!(open.ask(FIND).contains(r#""ok":true"#));
@@ -1783,9 +1964,9 @@ mod tests {
         let addr = start_with_users(
             None,
             &[
+                ("boss", "boss password", Role::Admin),
                 ("reader", "reader password", Role::Read),
                 ("writer", "writer password", Role::ReadWrite),
-                ("boss", "boss password", Role::Admin),
             ]
         );
 
@@ -1889,7 +2070,13 @@ mod tests {
 
     #[test]
     fn the_token_still_logs_in_as_an_admin_next_to_users() {
-        let addr = start_with_users(Some(TOKEN), &[("reader", "reader password", Role::Read)]);
+        let addr = start_with_users(
+            Some(TOKEN),
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("reader", "reader password", Role::Read),
+            ]
+        );
 
         let mut client = Client::connect(addr);
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""authenticated":true"#));
@@ -1919,7 +2106,9 @@ mod tests {
                 )
                 .contains(r#""created":true"#)
         );
-        // the connection that was open stays open, a new one has to log in
+        // the connection that was open has to log in too, as a new one does
+        assert!(open.ask(FIND).contains("authentication required"));
+        assert!(login_as(&mut open, "boss", "boss password"));
         assert!(open.ask(FIND).contains(r#""a":1"#));
         let mut fresh = Client::connect(addr);
         assert!(fresh.ask(FIND).contains("authentication required"));
@@ -2263,5 +2452,445 @@ mod tests {
         run("insert, binary", each, binary_inserts);
         run("find 100, JSON", each / 10, json_inserts);
         run("find 100, binary", each / 10, binary_inserts);
+    }
+
+    // ---- address keys, wrong logins, users that change
+
+    #[test]
+    fn an_ipv6_address_is_counted_by_its_64() {
+        let ip = |text: &str| address_key(text.parse().unwrap());
+        assert_eq!(ip("2001:db8::1"), ip("2001:db8::ffff:2"));
+        assert_ne!(ip("2001:db8::1"), ip("2001:db8:0:1::1"));
+        assert_eq!(ip("192.168.1.7"), "192.168.1.7".parse::<IpAddr>().unwrap());
+        assert_ne!(ip("192.168.1.7"), ip("192.168.1.8"));
+    }
+
+    #[test]
+    fn an_address_that_gets_logins_wrong_is_locked_until_it_has_been_quiet() {
+        let failures = Failures::new(3, Duration::from_millis(300));
+        let (one, other): (IpAddr, IpAddr) = (
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+        );
+
+        failures.failed(one);
+        failures.failed(one);
+        assert!(!failures.locked(one));
+        failures.failed(one);
+        assert!(failures.locked(one));
+        assert!(!failures.locked(other));
+
+        thread::sleep(Duration::from_millis(350));
+        assert!(!failures.locked(one));
+        failures.failed(one);
+        assert!(!failures.locked(one), "the count starts again after a quiet period");
+    }
+
+    #[test]
+    fn wrong_logins_from_one_address_lock_it_out_for_a_while() {
+        let limits = Limits {
+            max_failed_logins: 2,
+            lockout: Duration::from_millis(1500),
+            ..Limits::default()
+        };
+        let addr = start_locked(limits);
+
+        for _ in 0..2 {
+            let reply = Client::connect(addr).ask(&auth_line("not the token not the token"));
+            assert!(reply.contains("authentication failed"), "{}", reply);
+        }
+        let mut locked = Client::connect(addr);
+        let reply = locked.ask(&auth_line(TOKEN));
+        assert!(reply.contains("too many failed logins"), "{}", reply);
+        assert!(reply.contains(r#""code":"limit""#), "{}", reply);
+        assert_eq!(locked.ask(FIND), "");
+
+        thread::sleep(Duration::from_millis(1400));
+        assert!(Client::connect(addr).ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_wrong_password_counts_as_a_wrong_login() {
+        let limits = Limits { max_failed_logins: 1, ..Limits::default() };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut db = Database::new();
+        db.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
+        thread::spawn(move || serve_with(listener, db, limits, None, None));
+
+        assert!(!login_as(&mut Client::connect(addr), "boss", "wrong password"));
+        let mut client = Client::connect(addr);
+        let reply = client.ask(r#"{"cmd":"scramStart","payload":"n,,n=boss,r=abc"}"#);
+        assert!(reply.contains("too many failed logins"), "{}", reply);
+    }
+
+    #[test]
+    fn a_connection_ends_when_its_user_is_dropped_or_has_another_role() {
+        let addr = start_with_users(
+            Some(TOKEN),
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("zed", "zed password", Role::ReadWrite),
+                ("amy", "amy password", Role::ReadWrite),
+            ]
+        );
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+        let mut by_token = Client::connect(addr);
+        assert!(by_token.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        let (mut zed, mut amy) = (Client::connect(addr), Client::connect(addr));
+        assert!(login_as(&mut zed, "zed", "zed password"));
+        assert!(login_as(&mut amy, "amy", "amy password"));
+        assert!(zed.ask(INSERT).contains(r#""ok":true"#));
+        assert!(amy.ask(INSERT).contains(r#""ok":true"#));
+
+        let demote = r#"{"cmd":"updateUser","user":"zed","role":"read"}"#;
+        assert!(boss.ask(demote).contains(r#""updated":true"#));
+        let reply = zed.ask(INSERT);
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(zed.ask(FIND), "");
+        let mut again = Client::connect(addr);
+        assert!(login_as(&mut again, "zed", "zed password"));
+        assert!(again.ask(INSERT).contains("needs readWrite"));
+
+        assert!(boss.ask(r#"{"cmd":"dropUser","user":"amy"}"#).contains(r#""dropped":true"#));
+        let reply = amy.ask(FIND);
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(amy.ask(FIND), "");
+
+        // a user changing own password, and the token, are not ended by changes to the users
+        let own = r#"{"cmd":"updateUser","user":"boss","password":"boss new password"}"#;
+        assert!(boss.ask(own).contains(r#""updated":true"#));
+        assert!(boss.ask(FIND).contains(r#""ok":true"#));
+        assert!(by_token.ask(INSERT).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_user_who_logged_in_while_the_users_changed_is_checked_against_the_new_ones() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("zed", "zed password", Role::ReadWrite),
+            ]
+        );
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+
+        let mut zed = Client::connect(addr);
+        let first = "n,,n=zed,r=clientnonce0123";
+        let reply = zed.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
+        // changed between the two messages
+        assert!(boss.ask(r#"{"cmd":"dropUser","user":"zed"}"#).contains(r#""dropped":true"#));
+        let (last, _) = scram::client_final("zed password", first, &payload(&reply));
+        let reply = zed.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last));
+        assert!(reply.contains(r#""ok":true"#), "{}", reply);
+        let reply = zed.ask(FIND);
+        assert!(reply.contains("log in again"), "{}", reply);
+    }
+
+    #[test]
+    fn a_connection_that_was_open_before_the_first_user_has_to_log_in_after_it() {
+        let limits = Limits { login_timeout: Duration::from_millis(300), ..Limits::default() };
+        let addr = start_limited(limits);
+        let mut open = Client::connect(addr);
+        assert!(open.ask(INSERT).contains(r#""ok":true"#));
+        let mut other = Client::connect(addr);
+        let make =
+            r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#;
+        assert!(other.ask(make).contains(r#""created":true"#));
+
+        let reply = open.ask(INSERT);
+        assert!(reply.contains("authentication required"), "{}", reply);
+        assert!(open.ask(FIND).contains("authentication required"));
+        // and it has the time of a login now, not the idle time
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(open.ask(FIND), "");
+
+        let mut again = Client::connect(addr);
+        assert!(login_as(&mut again, "boss", "boss password"));
+        assert!(again.ask(FIND).contains(r#""a":1"#));
+    }
+
+    #[test]
+    fn dropping_every_user_does_not_open_the_server_again() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("zed", "zed password", Role::Read),
+            ]
+        );
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+        assert!(boss.ask(r#"{"cmd":"dropUser","user":"zed"}"#).contains(r#""dropped":true"#));
+        assert!(Client::connect(addr).ask(FIND).contains("authentication required"));
+    }
+
+    #[test]
+    fn a_write_takes_its_own_place_in_the_log_and_nobody_elses() {
+        let path = temp_path("own_place");
+        let db = Database::open(&path, SyncPolicy::Group).unwrap();
+        let durable = db.durable().unwrap();
+        let db = RwLock::new(db);
+
+        let ask = |line: &str| {
+            let reply = respond(&db, Some(&durable), false, Role::Admin, Request::parse(line));
+            let reply = document_to_json(&reply);
+            assert!(reply.contains(r#""ok":true"#), "{}", reply);
+            Database::take_position()
+        };
+        assert_eq!(ask(INSERT), None, "the place was taken by the server already");
+        let nothing =
+            r#"{"cmd":"update","collection":"u","filter":{"a":2},"update":{"$set":{"a":3}}}"#;
+        assert_eq!(ask(nothing), None);
+        drop(db);
+        assert_eq!(crate::storage::log::count_records(&path), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    struct Probe {
+        deadline: Instant,
+        when_stopped: Option<Instant>,
+    }
+
+    impl Read for Probe {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Connection for Probe {
+        fn set_deadline(&mut self, deadline: Instant) {
+            self.deadline = deadline;
+        }
+
+        fn stop_sending(&mut self) -> io::Result<()> {
+            self.when_stopped = Some(self.deadline);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hanging_up_sends_what_is_left_under_the_short_deadline() {
+        let long = Instant::now() + Duration::from_secs(60);
+        let mut reader = BufReader::new(Probe { deadline: long, when_stopped: None });
+        hang_up(&mut reader).unwrap();
+        let used = reader.get_ref().when_stopped.unwrap();
+        assert!(used <= Instant::now() + HANG_UP_TIME, "{:?} left", used - Instant::now());
+    }
+
+    #[test]
+    fn a_socket_timeout_is_set_again_only_when_it_has_drifted() {
+        let ms = Duration::from_millis;
+        assert!(drifted(Duration::ZERO, ms(5)));
+        assert!(!drifted(ms(60_000), ms(59_000)));
+        assert!(!drifted(ms(100), ms(95)));
+        assert!(drifted(ms(100), ms(80)));
+        assert!(drifted(ms(60_000), ms(30_000)));
+        assert!(drifted(ms(10_000), ms(60_000)));
+    }
+
+    #[test]
+    fn only_what_is_not_a_plain_client_or_not_tls_is_worth_a_line() {
+        let wrapped = |e: rustls::Error| io::Error::new(ErrorKind::InvalidData, e);
+        let not_tls = rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType);
+        assert!(ordinary(&wrapped(not_tls)));
+        let bad_certificate = rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature
+        );
+        assert!(!ordinary(&wrapped(bad_certificate)));
+        assert!(!ordinary(&io::Error::new(ErrorKind::InvalidData, "something else")));
+        for kind in [ErrorKind::TimedOut, ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset] {
+            assert!(ordinary(&io::Error::from(kind)));
+        }
+        assert!(!ordinary(&io::Error::from(ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    fn tls_is_version_1_3() {
+        let id = identity(&["localhost"]);
+        let addr = start_tls(server_config(&id), Limits::default(), None);
+        let mut client = TlsClient::connect(addr, &client_config(Some(&id)));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+        let version = client.reader.get_ref().conn.protocol_version();
+        assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3));
+    }
+
+    #[test]
+    fn a_replaced_file_is_noticed_by_its_length_even_with_the_old_modified_time() {
+        let first = identity(&["localhost"]);
+        let second = identity(&["localhost", "a-much-longer-name.example.com"]);
+        let dir = tls_dir("same_time");
+        let (cert, key) = write_identity(&dir, &first);
+        let times: Vec<_> = [&cert, &key]
+            .iter()
+            .map(|path| std::fs::metadata(path).unwrap().modified().unwrap())
+            .collect();
+
+        let config = tls::load_often(&cert, &key, None, None).unwrap();
+        let addr = start_tls(config, Limits::default(), None);
+        assert!(trusted_within_a_while(addr, &first));
+
+        write_identity(&dir, &second);
+        for (path, time) in [&cert, &key].iter().zip(times) {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        assert!(trusted_within_a_while(addr, &second));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct Authority {
+        pem: String,
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    }
+
+    fn authority() -> Authority {
+        use rcgen::{ BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose };
+
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let key = KeyPair::generate().unwrap();
+        let ca = params.self_signed(&key).unwrap();
+        Authority { pem: ca.pem(), issuer: Issuer::new(params, key) }
+    }
+
+    fn client_of(
+        authority: &Authority,
+        serial: u64
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        use rcgen::{ CertificateParams, KeyPair, SerialNumber };
+
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![String::from("client")]).unwrap();
+        params.serial_number = Some(SerialNumber::from(serial));
+        let cert = params.signed_by(&key, &authority.issuer).unwrap();
+        (cert.der().clone(), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())))
+    }
+
+    fn revocations(authority: &Authority, revoked: &[u64]) -> String {
+        use rcgen::{
+            CertificateRevocationListParams,
+            KeyIdMethod,
+            RevocationReason,
+            RevokedCertParams,
+            SerialNumber,
+            date_time_ymd,
+        };
+
+        let revoked_certs = revoked
+            .iter()
+            .map(|serial| RevokedCertParams {
+                serial_number: SerialNumber::from(*serial),
+                revocation_time: date_time_ymd(2024, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect();
+        let list = CertificateRevocationListParams {
+            this_update: date_time_ymd(2024, 1, 1),
+            next_update: date_time_ymd(2099, 1, 1),
+            crl_number: SerialNumber::from(1),
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: KeyIdMethod::Sha256,
+        };
+        list.signed_by(&authority.issuer).unwrap().pem().unwrap()
+    }
+
+    fn shown_certificate_gets_in(
+        addr: std::net::SocketAddr,
+        server: &Identity,
+        client: &(CertificateDer<'static>, PrivateKeyDer<'static>)
+    ) -> bool {
+        let config = client_config_with_certificate(server, client.0.clone(), client.1.clone_key());
+        TlsClient::connect(addr, &config).ask(FIND).contains(r#""ok":true"#)
+    }
+
+    fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if check() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn the_client_authorities_are_loaded_again_when_their_file_changes() {
+        let server = identity(&["localhost"]);
+        let (old, new) = (authority(), authority());
+        let (from_old, from_new) = (client_of(&old, 1), client_of(&new, 1));
+        let dir = tls_dir("new_ca");
+        let (cert, key) = write_identity(&dir, &server);
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, &old.pem).unwrap();
+
+        let config = tls::load_often(&cert, &key, Some(&ca), None).unwrap();
+        let addr = start_tls(config, Limits::default(), None);
+        assert!(shown_certificate_gets_in(addr, &server, &from_old));
+        assert!(!shown_certificate_gets_in(addr, &server, &from_new));
+
+        std::fs::write(&ca, &new.pem).unwrap();
+        assert!(eventually(|| shown_certificate_gets_in(addr, &server, &from_new)));
+        assert!(!shown_certificate_gets_in(addr, &server, &from_old));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_revoked_client_certificate_is_refused_and_a_new_list_is_used() {
+        let server = identity(&["localhost"]);
+        let ca = authority();
+        let (kept, revoked) = (client_of(&ca, 1), client_of(&ca, 2));
+        let dir = tls_dir("revoked");
+        let (cert, key) = write_identity(&dir, &server);
+        let (ca_file, crl) = (dir.join("ca.pem"), dir.join("crl.pem"));
+        std::fs::write(&ca_file, &ca.pem).unwrap();
+        std::fs::write(&crl, revocations(&ca, &[2])).unwrap();
+
+        let config = tls::load_often(&cert, &key, Some(&ca_file), Some(&crl)).unwrap();
+        let addr = start_tls(config, Limits::default(), None);
+        assert!(shown_certificate_gets_in(addr, &server, &kept));
+        assert!(!shown_certificate_gets_in(addr, &server, &revoked));
+
+        std::fs::write(&crl, revocations(&ca, &[1, 2])).unwrap();
+        assert!(eventually(|| !shown_certificate_gets_in(addr, &server, &kept)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_of_revocations_has_to_be_usable_and_needs_authorities() {
+        let server = identity(&["localhost"]);
+        let ca = authority();
+        let dir = tls_dir("bad_crl");
+        let (cert, key) = write_identity(&dir, &server);
+        let (ca_file, crl) = (dir.join("ca.pem"), dir.join("crl.pem"));
+        std::fs::write(&ca_file, &ca.pem).unwrap();
+        std::fs::write(&crl, revocations(&ca, &[])).unwrap();
+
+        assert!(tls::load(&cert, &key, None, Some(&crl)).unwrap_err().contains("CLIENT_CA"));
+        let missing = dir.join("nope.pem");
+        assert!(
+            tls::load(&cert, &key, Some(&ca_file), Some(&missing)).unwrap_err().contains("nope.pem")
+        );
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let error = tls::load(&cert, &key, Some(&ca_file), Some(&empty)).unwrap_err();
+        assert!(error.contains("no revocation list"), "{}", error);
+        assert!(tls::load(&cert, &key, Some(&ca_file), Some(&crl)).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

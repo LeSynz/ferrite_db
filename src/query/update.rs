@@ -6,8 +6,10 @@ use crate::error::Error;
 use crate::document::json::MAX_DOC_DEPTH;
 use crate::document::document::{ Document, array_index, bad_field_name };
 use crate::document::value::Value;
-use crate::query::filter::{ element_matches, validate_condition };
+use crate::query::filter::{ Element, validate_condition };
 use crate::query::positional::{ self, ArrayFilters, Context };
+
+static NULL: Value = Value::Null;
 
 const UPDATE_OPS: [&str; 15] = [
     "$set",
@@ -56,7 +58,13 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
             positional |= info.positional;
             used.extend(info.identifiers);
             if parts[0] == "_id" {
-                return Err(Error::invalid("_id cannot be changed"));
+                // a $set can only repeat the id, an upsert can make one with $setOnInsert
+                if parts.len() > 1 || !matches!(op, "$set" | "$setOnInsert") {
+                    return Err(Error::invalid("_id cannot be changed"));
+                }
+                if !matches!(value, Value::ObjectId(_)) {
+                    return Err(Error::invalid("_id must be an ObjectId"));
+                }
             }
 
             let depth = match op {
@@ -223,6 +231,7 @@ pub fn apply_validated(
 
 fn apply_one(doc: &mut Document, op: &str, name: &str, value: &Value) -> Result<(), Error> {
     match op {
+        "$set" if name == "_id" => set_id(doc, value)?,
         "$set" => doc.set_path(name, value.clone())?,
         // only when an upsert makes a document, where it is a $set, see upsert.rs
         "$setOnInsert" => {}
@@ -247,6 +256,15 @@ fn apply_one(doc: &mut Document, op: &str, name: &str, value: &Value) -> Result<
         }
     }
     Ok(())
+}
+
+// an id that is there can't change, one that is missing (an upsert) is set
+fn set_id(doc: &mut Document, id: &Value) -> Result<(), Error> {
+    match doc.fields.get("_id") {
+        Some(current) if current.equals(id) => Ok(()),
+        Some(_) => Err(Error::invalid("_id cannot be changed")),
+        None => doc.set_path("_id", id.clone()),
+    }
 }
 
 fn increment(doc: &mut Document, name: &str, amount: &Value) -> Result<(), Error> {
@@ -396,16 +414,8 @@ fn add(items: &mut Vec<Value>, spec: &Push, unique: bool) {
     );
 
     if let Some((ascending, field)) = spec.sort {
-        let key = |value: &Value| {
-            match (field, value) {
-                (Some(field), Value::Document(doc)) =>
-                    doc.get_path(field).cloned().unwrap_or(Value::Null),
-                (Some(_), _) => Value::Null,
-                (None, value) => value.clone(),
-            }
-        };
         items.sort_by(|a, b| {
-            let order = key(a).sort_cmp(&key(b));
+            let order = sort_key(field, a).sort_cmp(sort_key(field, b));
             if ascending {
                 order
             } else {
@@ -421,6 +431,14 @@ fn add(items: &mut Vec<Value>, spec: &Push, unique: bool) {
             items.drain(..drop);
         }
         None => {}
+    }
+}
+
+fn sort_key<'a>(field: Option<&str>, value: &'a Value) -> &'a Value {
+    match (field, value) {
+        (Some(field), Value::Document(doc)) => doc.get_path(field).unwrap_or(&NULL),
+        (Some(_), _) => &NULL,
+        (None, value) => value,
     }
 }
 
@@ -459,7 +477,9 @@ pub fn stamp_time(update: &Document, at: i64) -> Result<Option<Document>, Error>
     };
     for (name, arg) in &targets.fields {
         current_date(arg)?;
-        set.fields.insert(name, Value::Date(at));
+        if set.fields.insert(name, Value::Date(at)).is_some() {
+            return Err(Error::invalid(format!("the updates to {} and {} overlap", name, name)));
+        }
     }
 
     let mut stamped = update.clone();
@@ -590,17 +610,9 @@ fn take(doc: &mut Document, path: &str) -> Result<Option<Value>, Error> {
 fn pull(doc: &mut Document, name: &str, condition: &Value) -> Result<(), Error> {
     match doc.get_path_mut(name) {
         Some(Value::Array(items)) => {
-            let mut failure = None;
-            items.retain(|item| {
-                match element_matches(item, condition) {
-                    Ok(hit) => !hit,
-                    Err(e) => {
-                        failure = Some(e);
-                        true
-                    }
-                }
-            });
-            failure.map_or(Ok(()), Err)
+            let test = Element::pulled(condition)?;
+            items.retain(|item| !test.holds(item));
+            Ok(())
         }
         Some(_) =>
             Err(Error::invalid(format!("cannot $pull from field {}, it is not an array", name))),
@@ -1353,6 +1365,77 @@ mod tests {
     }
 
     #[test]
+    fn a_current_date_that_clashes_with_a_set_is_an_error() {
+        let clash = json(r#"{"$currentDate":{"a":true},"$set":{"a":1}}"#);
+        assert!(stamp_time(&clash, 5).is_err());
+        let inside = json(r#"{"$currentDate":{"a.b":true},"$set":{"a":1}}"#);
+        let stamped = stamp_time(&inside, 5).unwrap().unwrap();
+        assert!(validate_update(&stamped).is_err());
+        let apart = json(r#"{"$currentDate":{"a":true},"$set":{"b":1}}"#);
+        assert!(stamp_time(&apart, 5).unwrap().is_some());
+    }
+
+    const ID_ONE: &str = r#"{"$oid":"000000000000000000000001"}"#;
+    const ID_TWO: &str = r#"{"$oid":"000000000000000000000002"}"#;
+
+    #[test]
+    fn set_can_repeat_the_id_and_set_on_insert_can_give_one() {
+        let doc = format!(r#"{{"_id":{},"a":1}}"#, ID_ONE);
+        let same = format!(r#"{{"$set":{{"_id":{},"a":2}}}}"#, ID_ONE);
+        assert_eq!(after(&doc, &same), after(&doc, r#"{"$set":{"a":2}}"#));
+        let other = format!(r#"{{"$set":{{"_id":{}}}}}"#, ID_TWO);
+        assert!(refused(&doc, &other));
+        let ignored = format!(r#"{{"$setOnInsert":{{"_id":{}}}}}"#, ID_TWO);
+        assert_eq!(after(&doc, &ignored), after(&doc, r#"{"$set":{"a":1}}"#));
+
+        for change in [
+            r#"{"$set":{"_id":1}}"#,
+            r#"{"$setOnInsert":{"_id":"x"}}"#,
+            r#"{"$set":{"_id.x":1}}"#,
+            r#"{"$inc":{"_id":1}}"#,
+            r#"{"$unset":{"_id":""}}"#,
+        ] {
+            assert!(validate_update(&json(change)).is_err(), "{}", change);
+        }
+
+        let made = json(&format!(r#"{{"$setOnInsert":{{"_id":{}}},"$inc":{{"n":1}}}}"#, ID_TWO));
+        assert!(validate_update(&made).is_ok());
+        let mut fresh = Document::new();
+        let for_new = crate::query::upsert::for_insert(&made).unwrap();
+        apply_validated(&mut fresh, &for_new, &Document::new()).unwrap();
+        assert_eq!(
+            crate::document::json::to_json(&Value::Document(fresh)),
+            format!(r#"{{"_id":{},"n":1}}"#, ID_TWO)
+        );
+        let mut seeded = json(&format!(r#"{{"_id":{}}}"#, ID_ONE));
+        let for_new = crate::query::upsert::for_insert(&made).unwrap();
+        assert!(apply_validated(&mut seeded, &for_new, &Document::new()).is_err());
+    }
+
+    #[test]
+    fn pull_takes_and_or_nor_over_elements_that_are_documents() {
+        let doc = r#"{"a":[{"x":1},{"y":2},{"x":3,"y":3}],"n":[1,2]}"#;
+        assert_eq!(
+            after(doc, r#"{"$pull":{"a":{"$or":[{"x":1},{"y":2}]}}}"#),
+            r#"{"a":[{"x":3,"y":3}],"n":[1,2]}"#
+        );
+        assert_eq!(
+            after(doc, r#"{"$pull":{"a":{"$and":[{"x":3},{"y":3}]}}}"#),
+            r#"{"a":[{"x":1},{"y":2}],"n":[1,2]}"#
+        );
+        assert_eq!(
+            after(doc, r#"{"$pull":{"a":{"$nor":[{"x":1}]}}}"#),
+            r#"{"a":[{"x":1}],"n":[1,2]}"#
+        );
+        assert_eq!(
+            after(doc, r#"{"$pull":{"n":{"$or":[{"x":1}]}}}"#),
+            after(doc, r#"{"$set":{"n":[1,2]}}"#)
+        );
+        assert!(validate_update(&json(r#"{"$pull":{"a":{"$or":[{"x":{"$nope":1}}]}}}"#)).is_err());
+        assert!(validate_update(&json(r#"{"$pull":{"a":{"$gt":1,"b":2}}}"#)).is_err());
+    }
+
+    #[test]
     fn pull_all_takes_out_every_listed_value() {
         assert_eq!(after(r#"{"a":[1,2,3,2,1]}"#, r#"{"$pullAll":{"a":[1,2]}}"#), r#"{"a":[3]}"#);
         assert_eq!(after(r#"{"a":[1,2,3]}"#, r#"{"$pullAll":{"a":[2.0]}}"#), r#"{"a":[1,3]}"#);
@@ -1543,6 +1626,32 @@ mod tests {
         ] {
             assert!(with(r#"{"a":[1,2]}"#, change, filters).is_err(), "{} {}", change, filters);
         }
+    }
+
+    #[test]
+    fn dollar_refuses_a_condition_that_is_about_the_whole_array() {
+        let doc = r#"{"g":[1,2,3],"i":[{"k":"a","v":1},{"k":"b","v":2}]}"#;
+        let set = r#"{"$set":{"g.$":0}}"#;
+        for filter in [
+            r#"{"g":{"$ne":5}}"#,
+            r#"{"g":{"$nin":[5]}}"#,
+            r#"{"g":{"$size":3}}"#,
+            r#"{"g":{"$all":[1,2]}}"#,
+            r#"{"g":{"$not":{"$gt":5}}}"#,
+            r#"{"g":{"$exists":true}}"#,
+        ] {
+            assert!(found_error(doc, filter, set), "{}", filter);
+        }
+        assert!(found_error(doc, r#"{"i.k":{"$ne":"a"}}"#, r#"{"$set":{"i.$.v":0}}"#));
+        assert_eq!(found(doc, r#"{"g":{"$in":[2,3]}}"#, set), found(doc, r#"{"g":2}"#, set));
+        assert_eq!(
+            filtered(
+                r#"{"a":[1,2,1]}"#,
+                r#"{"$set":{"a.$[x]":0}}"#,
+                r#"[{"x":{"$ne":1}}]"#
+            ).unwrap(),
+            r#"{"a":[1,0,1]}"#
+        );
     }
 
     #[test]

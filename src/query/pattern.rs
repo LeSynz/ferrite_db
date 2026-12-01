@@ -8,14 +8,55 @@ use crate::error::Error;
 
 // a pattern is user input run on every document, so its length and compiled size are bounded
 const MAX_PATTERN: usize = 4096;
-const MAX_SIZE: usize = 1 << 20;
+const MAX_SIZE: usize = 256 << 10;
+const MAX_DFA: usize = 1 << 20;
 const CACHE_MAX: usize = 64;
 
-// per thread, since a scan asks for the same pattern for every document
-type Cache = HashMap<String, HashMap<String, Arc<Regex>>>;
+// per thread, and when it is full the pattern asked for longest ago goes
+#[derive(Default)]
+struct Cache {
+    // options, then pattern, with the tick it was last asked for
+    entries: HashMap<String, HashMap<String, (Arc<Regex>, u64)>>,
+    tick: u64,
+}
+
+impl Cache {
+    fn get(&mut self, pattern: &str, options: &str) -> Option<Arc<Regex>> {
+        self.tick += 1;
+        let entry = self.entries.get_mut(options)?.get_mut(pattern)?;
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    fn len(&self) -> usize {
+        self.entries.values().map(HashMap::len).sum()
+    }
+
+    fn insert(&mut self, pattern: &str, options: &str, regex: Arc<Regex>) {
+        if self.len() >= CACHE_MAX {
+            let oldest = self.entries
+                .iter()
+                .flat_map(|(options, by_pattern)| {
+                    by_pattern.iter().map(move |(pattern, entry)| (entry.1, options, pattern))
+                })
+                .min_by_key(|(tick, ..)| *tick)
+                .map(|(_, options, pattern)| (options.clone(), pattern.clone()));
+            if let Some((options, pattern)) = oldest {
+                if let Some(by_pattern) = self.entries.get_mut(&options) {
+                    by_pattern.remove(&pattern);
+                }
+            }
+        }
+        self.tick += 1;
+        self.entries
+            .entry(options.to_string())
+            .or_default()
+            .insert(pattern.to_string(), (regex, self.tick));
+    }
+}
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
 pub fn check_options(options: &str) -> Result<(), Error> {
@@ -27,14 +68,7 @@ pub fn check_options(options: &str) -> Result<(), Error> {
 
 // Shared, since cloning a Regex builds a new set of scratch space for it each time.
 pub fn compile(pattern: &str, options: &str) -> Result<Arc<Regex>, Error> {
-    let cached = CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get(options)
-            .and_then(|by_pattern| by_pattern.get(pattern))
-            .cloned()
-    });
-    if let Some(found) = cached {
+    if let Some(found) = CACHE.with(|cache| cache.borrow_mut().get(pattern, options)) {
         return Ok(found);
     }
 
@@ -49,6 +83,7 @@ pub fn compile(pattern: &str, options: &str) -> Result<Arc<Regex>, Error> {
         .dot_matches_new_line(has('s'))
         .ignore_whitespace(has('x'))
         .size_limit(MAX_SIZE)
+        .dfa_size_limit(MAX_DFA)
         .build()
         .map_err(|e| {
             // the last line says what is wrong, the rest draws the pattern
@@ -60,13 +95,7 @@ pub fn compile(pattern: &str, options: &str) -> Result<Arc<Regex>, Error> {
         })?;
     let built = Arc::new(built);
 
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.values().map(HashMap::len).sum::<usize>() >= CACHE_MAX {
-            cache.clear();
-        }
-        cache.entry(options.to_string()).or_default().insert(pattern.to_string(), built.clone());
-    });
+    CACHE.with(|cache| cache.borrow_mut().insert(pattern, options, built.clone()));
     Ok(built)
 }
 
@@ -128,22 +157,10 @@ mod tests {
 
     #[test]
     fn the_same_pattern_is_built_once() {
-        compile("cached pattern", "i").unwrap();
-        let counted = CACHE.with(|cache|
-            cache
-                .borrow()
-                .get("i")
-                .map(|m| m.len())
-        );
-        assert!(counted.is_some_and(|n| n >= 1));
-        compile("cached pattern", "i").unwrap();
-        let again = CACHE.with(|cache|
-            cache
-                .borrow()
-                .get("i")
-                .map(|m| m.len())
-        );
-        assert_eq!(counted, again);
+        let first = compile("cached pattern", "i").unwrap();
+        let again = compile("cached pattern", "i").unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!Arc::ptr_eq(&first, &compile("cached pattern", "").unwrap()));
     }
 
     #[test]
@@ -151,7 +168,34 @@ mod tests {
         for i in 0..CACHE_MAX * 3 {
             compile(&format!("pattern{}", i), "").unwrap();
         }
-        let size = CACHE.with(|cache| cache.borrow().values().map(HashMap::len).sum::<usize>());
+        let size = CACHE.with(|cache| cache.borrow().len());
         assert!(size <= CACHE_MAX, "{}", size);
+    }
+
+    #[test]
+    fn a_full_cache_drops_the_one_asked_for_longest_ago() {
+        let first = compile("keep me", "").unwrap();
+        for i in 0..CACHE_MAX - 1 {
+            compile(&format!("filler{}", i), "").unwrap();
+            compile("keep me", "").unwrap();
+        }
+        compile("one more", "").unwrap();
+        assert_eq!(
+            CACHE.with(|cache| cache.borrow().len()),
+            CACHE_MAX
+        );
+        assert!(Arc::ptr_eq(&first, &compile("keep me", "").unwrap()));
+    }
+
+    #[test]
+    fn the_size_limit_still_takes_ordinary_patterns() {
+        for pattern in [
+            r"^\w+@\w+\.\w+$",
+            r"\d{3}-\d{4}",
+            r"(\w+\s){5}",
+            r"^[A-Z][a-z]{1,20}(\s[A-Z][a-z]{1,20})*$",
+        ] {
+            assert!(compile(pattern, "i").is_ok(), "{}", pattern);
+        }
     }
 }

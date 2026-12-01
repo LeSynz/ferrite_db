@@ -1,16 +1,22 @@
 use std::collections::{ HashMap, HashSet };
 
-use super::index::Index;
+use super::index::{ Found, Index };
 use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::fields::Name;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
-use crate::query::filter::{ is_operator_doc, matches, validate };
+use crate::query::filter::{ Filter, is_operator_doc };
 use crate::query::find::{ Direction, FindOptions, arrange };
 use crate::query::update::{ apply_validated, validate_update };
 
 const NAMES_MAX: usize = 10_000;
+
+// how many ids of a range are counted to tell how many candidates it gives
+const PROBE: usize = 4096;
+
+// a collection this small keeps its room
+const SHRINK_ABOVE: usize = 1024;
 
 pub struct Collection {
     docs: HashMap<ObjectId, Document>,
@@ -54,7 +60,19 @@ impl Collection {
         for index in self.indexes.values_mut() {
             index.remove(id, &doc);
         }
+        self.shrink();
         Some(doc)
+    }
+
+    // after most documents are gone the tables still have the room they grew to
+    fn shrink(&mut self) {
+        let room = self.docs.capacity();
+        if room > SHRINK_ABOVE && self.docs.len() < room / 4 {
+            self.docs.shrink_to_fit();
+            for index in self.indexes.values_mut() {
+                index.shrink();
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -89,20 +107,24 @@ impl Collection {
     }
 
     pub fn find(&self, filter: &Document, options: &FindOptions) -> Result<Vec<&Document>, Error> {
-        if let Some(found) = self.find_in_index_order(filter, options)? {
+        let compiled = Filter::compile(filter)?;
+        let plan = self.plan(filter);
+        if let Some(found) = self.walk_index(&compiled, options, plan.as_ref())? {
             return Ok(found);
         }
 
-        let found = self.matching(filter, options.needed())?;
-        Ok(arrange(found, options))
+        let found = self.collect_matches(&compiled, plan.as_ref(), options.needed());
+        Ok(arrange(found?, options))
     }
 
-    // reads documents off the index in order and stops after skip + limit matches, but not when
-    // another index can already pick the candidates, those are usually few
-    fn find_in_index_order(
+    // reads documents off the index in order and stops after skip + limit matches. That pays unless an
+    // index can pick out so few candidates that sorting them is quicker: walking looks at about
+    // needed * docs / candidates documents to find what it needs, sorting looks at all the candidates
+    fn walk_index(
         &self,
-        filter: &Document,
-        options: &FindOptions
+        filter: &Filter,
+        options: &FindOptions,
+        plan: Option<&Plan>
     ) -> Result<Option<Vec<&Document>>, Error> {
         let ([(field, direction)], Some(limit)) = (options.sort.as_slice(), options.limit) else {
             return Ok(None);
@@ -110,11 +132,19 @@ impl Collection {
         let Some(index) = self.indexes.get(field) else {
             return Ok(None);
         };
-        if !index.can_walk_in_order() || self.candidates(filter).is_some() {
+        if !index.can_walk_in_order() {
+            return Ok(None);
+        }
+        let candidates = plan.and_then(|plan| self.estimate(plan.field, plan.condition));
+        let needed = options.skip.saturating_add(limit);
+        if
+            candidates.is_some_and(
+                |n| n.saturating_mul(n) <= needed.saturating_mul(self.docs.len())
+            )
+        {
             return Ok(None);
         }
 
-        validate(filter)?;
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -127,7 +157,7 @@ impl Collection {
                 let Some(doc) = self.docs.get(id) else {
                     return Ok(true);
                 };
-                if !matches(doc, filter)? {
+                if !filter.matches(doc) {
                     return Ok(true);
                 }
                 if skip > 0 {
@@ -145,7 +175,14 @@ impl Collection {
         if filter.fields.is_empty() {
             return Ok(self.docs.len());
         }
-        Ok(self.matching(filter, None)?.len())
+        let compiled = Filter::compile(filter)?;
+        let plan = self.plan(filter);
+        let mut count = 0;
+        self.each_match(&compiled, plan.as_ref(), |_, _| {
+            count += 1;
+            true
+        })?;
+        Ok(count)
     }
 
     // all or nothing, no document changes if one fails
@@ -164,14 +201,14 @@ impl Collection {
         }
 
         let mut ids = Vec::with_capacity(changed.len());
-        for (id, new_doc) in changed {
-            if let Some(old) = self.docs.get(&id) {
+        for (id, mut new_doc) in changed {
+            new_doc.fields.share_names(&mut self.names, NAMES_MAX);
+            if let Some(slot) = self.docs.get_mut(&id) {
+                let old = std::mem::replace(slot, new_doc);
                 for index in self.indexes.values_mut() {
-                    index.remove(&id, old);
-                    index.add(id, &new_doc);
+                    index.update(&id, &old, slot);
                 }
             }
-            self.docs.insert(id, new_doc);
             ids.push(id);
         }
         Ok(ids)
@@ -198,54 +235,127 @@ impl Collection {
         filter: &Document,
         limit: Option<usize>
     ) -> Result<Vec<(&ObjectId, &Document)>, Error> {
-        validate(filter)?;
+        let compiled = Filter::compile(filter)?;
+        let plan = self.plan(filter);
+        self.collect_matches(&compiled, plan.as_ref(), limit)
+    }
 
+    // the filter has to have been validated
+    fn collect_matches(
+        &self,
+        filter: &Filter,
+        plan: Option<&Plan>,
+        limit: Option<usize>
+    ) -> Result<Vec<(&ObjectId, &Document)>, Error> {
         let max = limit.unwrap_or(usize::MAX);
         let mut found = Vec::new();
-        match self.candidates(filter) {
+        if max > 0 {
+            self.each_match(filter, plan, |id, doc| {
+                found.push((id, doc));
+                found.len() < max
+            })?;
+        }
+        Ok(found)
+    }
+
+    // gives each match to `visit` until it says false
+    fn each_match<'a>(
+        &'a self,
+        filter: &Filter,
+        plan: Option<&Plan>,
+        mut visit: impl FnMut(&'a ObjectId, &'a Document) -> bool
+    ) -> Result<(), Error> {
+        match plan.and_then(|plan| self.ids_for(plan)) {
             Some(ids) => {
                 for id in ids {
-                    if found.len() >= max {
-                        break;
-                    }
                     if let Some((id, doc)) = self.docs.get_key_value(&id) {
-                        if matches(doc, filter)? {
-                            found.push((id, doc));
+                        if filter.matches(doc) && !visit(id, doc) {
+                            break;
                         }
                     }
                 }
             }
             None => {
                 for (id, doc) in &self.docs {
-                    if found.len() >= max {
+                    if filter.matches(doc) && !visit(id, doc) {
                         break;
                     }
-                    if matches(doc, filter)? {
-                        found.push((id, doc));
-                    }
                 }
             }
         }
-        Ok(found)
+        Ok(())
     }
 
-    // an index answer for any top-level entry holds every match, `matches` still checks the whole filter
-    fn candidates(&self, filter: &Document) -> Option<Vec<ObjectId>> {
-        for (name, condition) in &filter.fields {
-            if !name.starts_with('$') {
-                if let Some(ids) = self.lookup(name, condition) {
-                    return Some(ids);
+    // Which top-level entry of the filter to take the candidates from. Any one an index can answer holds every
+    // match, `matches` still checks the whole filter. With several the smallest answer is the best, and the sizes
+    // are only worked out then, since with one there is no choice
+    fn plan<'a>(&self, filter: &'a Document) -> Option<Plan<'a>> {
+        let mut usable = filter.fields.iter().filter(|(name, _)| self.can_answer(name));
+        let (field, condition) = usable.next()?;
+        let Some(second) = usable.next() else {
+            return Some(Plan { field, condition });
+        };
+
+        let mut best = None;
+        let mut best_size = usize::MAX;
+        for (field, condition) in [(field, condition), second].into_iter().chain(usable) {
+            if let Some(size) = self.estimate(field, condition) {
+                if size < best_size {
+                    best = Some(Plan { field, condition });
+                    best_size = size;
                 }
             }
         }
-        None
+        best
     }
 
-    fn lookup(&self, field: &str, condition: &Value) -> Option<Vec<ObjectId>> {
+    fn can_answer(&self, field: &str) -> bool {
+        !field.starts_with('$') && (field == "_id" || self.indexes.contains_key(field))
+    }
+
+    // how many candidates there are at most, None if an index can't answer. A range is only counted to a point
+    fn estimate(&self, field: &str, condition: &Value) -> Option<usize> {
         if field == "_id" {
             match condition {
                 Value::ObjectId(id) => {
-                    return Some(if self.docs.contains_key(id) { vec![*id] } else { vec![] });
+                    return Some(self.docs.contains_key(id) as usize);
+                }
+                Value::Document(ops) if is_operator_doc(ops) => {
+                    if let Some(Value::Array(values)) = ops.fields.get("$in") {
+                        return Some(values.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let index = self.indexes.get(field)?;
+        // a missing field counts as null in a filter, and an index has nothing for those under null
+        if matches!(condition, Value::Null) {
+            return None;
+        }
+        match condition {
+            Value::Document(ops) if is_operator_doc(ops) => {
+                let Some(Value::Array(values)) = ops.fields.get("$in") else {
+                    return index.range(ops).map(|ids| ids.take(PROBE).count());
+                };
+                values.iter().try_fold(0usize, |sum, value| {
+                    if matches!(value, Value::Null) {
+                        return None;
+                    }
+                    Some(sum + index.count_of(value)?)
+                })
+            }
+            _ => index.count_of(condition),
+        }
+    }
+
+    fn ids_for(&self, plan: &Plan) -> Option<Found<'_>> {
+        let (field, condition) = (plan.field, plan.condition);
+        if field == "_id" {
+            match condition {
+                Value::ObjectId(id) => {
+                    return Some(Box::new(self.docs.contains_key(id).then_some(*id).into_iter()));
                 }
                 Value::Document(ops) if is_operator_doc(ops) => {
                     if let Some(Value::Array(values)) = ops.fields.get("$in") {
@@ -255,7 +365,7 @@ impl Collection {
                                 _ => None,
                             }
                         });
-                        return Some(ids.collect::<HashSet<_>>().into_iter().collect());
+                        return Some(Box::new(ids.collect::<HashSet<_>>().into_iter()));
                     }
                 }
                 _ => {}
@@ -263,26 +373,56 @@ impl Collection {
         }
 
         let index = self.indexes.get(field)?;
+        if matches!(condition, Value::Null) {
+            return None;
+        }
         match condition {
             Value::Document(ops) if is_operator_doc(ops) => {
                 let Some(Value::Array(values)) = ops.fields.get("$in") else {
                     return index.range(ops);
                 };
+                if values.iter().any(|value| matches!(value, Value::Null)) {
+                    return None;
+                }
+                if let [only] = values.as_slice() {
+                    return index.lookup(only);
+                }
                 let mut ids = HashSet::new();
                 for value in values {
                     ids.extend(index.lookup(value)?);
                 }
-                Some(ids.into_iter().collect())
+                Some(Box::new(ids.into_iter()))
             }
             _ => index.lookup(condition),
         }
     }
 }
 
+// the entry of a filter that the candidates come from
+struct Plan<'a> {
+    field: &'a str,
+    condition: &'a Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::query::find::Direction;
+
+    impl Collection {
+        fn candidates(&self, filter: &Document) -> Option<Found<'_>> {
+            self.ids_for(&self.plan(filter)?)
+        }
+
+        fn find_in_index_order(
+            &self,
+            filter: &Document,
+            options: &FindOptions
+        ) -> Result<Option<Vec<&Document>>, Error> {
+            let compiled = Filter::compile(filter)?;
+            self.walk_index(&compiled, options, self.plan(filter).as_ref())
+        }
+    }
 
     #[test]
     fn insert_then_get() {
@@ -1135,19 +1275,30 @@ mod tests {
         };
         assert!(indexed.find_in_index_order(&none, &two).unwrap().is_none());
 
-        // another index picks the documents, so the sort is left to `arrange`
-        let mut c = indexed;
+        // few candidates from another index are sorted, many are found by walking the sorted index
+        let mut c = Collection::new();
+        c.create_index("v");
         c.create_index("g");
+        for i in 0..1000 {
+            let group = if i == 0 { 1 } else { 0 };
+            c.insert(
+                Document::from_pairs(vec![("v", Value::Int(i)), ("g", Value::Int(group))])
+            ).unwrap();
+        }
+        let few = eq("g", Value::Int(1));
         assert!(
             c
-                .find_in_index_order(&group_filter(), &by("v", Some(3)))
+                .find_in_index_order(&few, &by("v", Some(3)))
                 .unwrap()
                 .is_none()
         );
-    }
-
-    fn group_filter() -> Document {
-        eq("g", Value::Int(1))
+        let most = eq("g", Value::Int(0));
+        assert!(
+            c
+                .find_in_index_order(&most, &by("v", Some(3)))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1764,5 +1915,143 @@ mod tests {
                 assert!(key(&a) == key(&b), "{:?} {:?}", limit, direction as u8);
             }
         }
+    }
+
+    // 1000 documents: v is different in each, g has 25 of each of 40 values, h has half of each of two
+    fn spread() -> (Collection, Collection) {
+        let (mut plain, mut indexed) = (Collection::new(), Collection::new());
+        for field in ["v", "g", "h"] {
+            indexed.create_index(field);
+        }
+        for i in 0..1000i64 {
+            let pairs = vec![
+                ("v", Value::Int((i * 7919) % 1000)),
+                ("g", Value::Int(i % 40)),
+                ("h", Value::Int(i % 2)),
+                ("k", Value::Int(i % 200))
+            ];
+            let mut doc = Document::from_pairs(pairs);
+            doc.ensure_id();
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        (plain, indexed)
+    }
+
+    fn by_v(direction: Direction, skip: usize, limit: usize) -> FindOptions {
+        FindOptions { sort: vec![(String::from("v"), direction)], skip, limit: Some(limit) }
+    }
+
+    #[test]
+    fn candidates_a_sorted_index_and_a_limit_give_what_a_scan_gives() {
+        let (plain, indexed) = spread();
+        let mut both = eq("g", Value::Int(3));
+        both.fields.insert("h", Value::Int(1));
+        let filters = [
+            eq("g", Value::Int(3)),
+            eq("h", Value::Int(0)),
+            both,
+            eq("g", Value::Document(eq("$lt", Value::Int(5)))),
+            eq("v", Value::Document(eq("$gte", Value::Int(500)))),
+        ];
+        for filter in &filters {
+            for direction in [Direction::Ascending, Direction::Descending] {
+                for (skip, limit) in [
+                    (0, 10),
+                    (7, 10),
+                    (0, 1),
+                    (20, 1000),
+                ] {
+                    let options = by_v(direction, skip, limit);
+                    assert_eq!(
+                        in_order(&plain, filter, &options),
+                        in_order(&indexed, filter, &options),
+                        "{:?} {} {}",
+                        direction,
+                        skip,
+                        limit
+                    );
+                }
+            }
+        }
+
+        // 25 candidates are sorted, 500 are not worth it for ten, they are found by walking
+        let options = by_v(Direction::Ascending, 0, 10);
+        assert!(indexed.find_in_index_order(&filters[0], &options).unwrap().is_none());
+        assert!(indexed.find_in_index_order(&filters[1], &options).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_skip_past_the_matches_is_nothing_when_the_index_is_walked() {
+        let (plain, indexed) = spread();
+        // no index on k, so there are no candidates and the walk goes through every document
+        let five = eq("k", Value::Int(0));
+        for skip in [3, 4, 5, 6, 5000] {
+            let options = by_v(Direction::Descending, skip, 10);
+            let walked = indexed.find_in_index_order(&five, &options).unwrap().unwrap();
+            assert_eq!(walked.len(), (5usize).saturating_sub(skip), "skip {}", skip);
+            assert_eq!(in_order(&plain, &five, &options), in_order(&indexed, &five, &options));
+        }
+        let none = eq("h", Value::Int(9));
+        assert!(indexed.find(&none, &by_v(Direction::Ascending, 3, 10)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_index_with_the_fewest_candidates_is_the_one_used() {
+        let (_, indexed) = spread();
+        for (first, second) in [
+            ("h", "v"),
+            ("v", "h"),
+        ] {
+            let mut filter = Document::new();
+            for field in [first, second] {
+                filter.fields.insert(field, Value::Int(1));
+            }
+            assert_eq!(indexed.plan(&filter).unwrap().field, "v");
+        }
+        let wide = eq("v", Value::Document(eq("$gte", Value::Int(0))));
+        let mut filter = eq("g", Value::Int(2));
+        filter.fields.insert("v", wide.fields["v"].clone());
+        assert_eq!(indexed.plan(&filter).unwrap().field, "g");
+        assert_eq!(indexed.candidates(&filter).unwrap().count(), 25);
+    }
+
+    #[test]
+    fn a_limit_stops_the_candidates_early_and_a_count_sees_all_of_them() {
+        let (plain, indexed) = spread();
+        let half = eq("h", Value::Int(1));
+        let options = FindOptions { limit: Some(3), ..FindOptions::default() };
+        assert_eq!(indexed.find(&half, &options).unwrap().len(), 3);
+        assert_eq!(indexed.count(&half).unwrap(), 500);
+        assert_eq!(plain.count(&half).unwrap(), 500);
+        let mut narrow = half.clone();
+        narrow.fields.insert("g", Value::Int(1));
+        assert_eq!(indexed.count(&narrow).unwrap(), 25);
+        assert!(indexed.count(&eq("$nope", Value::Int(1))).is_err());
+    }
+
+    #[test]
+    fn deleting_most_documents_gives_the_room_back() {
+        let (_, mut c) = spread();
+        let before = c.docs.capacity();
+        for i in 0..1000i64 {
+            c.insert(
+                Document::from_pairs(vec![("v", Value::Int(i)), ("g", Value::Int(i % 40))])
+            ).unwrap();
+        }
+        let big = c.docs.capacity();
+        assert!(big > before);
+
+        let keep = eq("v", Value::Document(eq("$gte", Value::Int(10))));
+        c.delete_many(&keep, None).unwrap();
+        assert!(c.len() < 40);
+        assert!(c.docs.capacity() < big / 4, "{} of {}", c.docs.capacity(), big);
+        assert_eq!(
+            c
+                .find(&eq("v", Value::Int(3)), &FindOptions::default())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

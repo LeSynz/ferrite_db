@@ -1,14 +1,28 @@
 use std::sync::atomic::{ AtomicBool, Ordering };
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{ Duration, Instant };
 
 const EVERY: Duration = Duration::from_millis(100);
 
+// trimming a big heap isn't cheap, so not on every sample
+const TRIM_EVERY: Duration = Duration::from_secs(1);
+
+#[cfg(target_env = "gnu")]
 unsafe extern "C" {
     // glibc, hands free memory back to the system
     fn malloc_trim(pad: usize) -> i32;
 }
+
+#[cfg(target_env = "gnu")]
+fn trim() {
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim() {}
 
 // from the VmRSS line of /proc/self/status, None where there is no /proc
 pub fn resident() -> Option<usize> {
@@ -26,15 +40,23 @@ fn next(full: bool, size: usize, max: usize) -> bool {
 // sampled, since reading /proc on every insert would be a syscall each
 pub fn watch(max: usize, full: Arc<AtomicBool>) {
     thread::spawn(move || {
+        let mut last_trim: Option<Instant> = None;
         loop {
-            if let Some(size) = resident() {
+            if let Some(mut size) = resident() {
                 let now = full.load(Ordering::Relaxed);
-                if now {
-                    unsafe {
-                        malloc_trim(0);
+                let mut after = next(now, size, max);
+                if after && last_trim.is_none_or(|at| at.elapsed() >= TRIM_EVERY) {
+                    // read the size again, the trim changes it
+                    trim();
+                    last_trim = Some(Instant::now());
+                    if let Some(trimmed) = resident() {
+                        size = trimmed;
+                        after = next(now, size, max);
                     }
                 }
-                let after = next(now, size, max);
+                if !after {
+                    last_trim = None;
+                }
                 if after != now {
                     full.store(after, Ordering::Relaxed);
                 }

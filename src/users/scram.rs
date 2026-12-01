@@ -71,6 +71,7 @@ fn pretend_salt(name: &str) -> Vec<u8> {
 }
 
 pub struct Exchange {
+    name: String,
     client_first_bare: String,
     server_first: String,
     nonce: String,
@@ -123,6 +124,7 @@ fn start_with(
     let nonce = format!("{}{}", client_nonce, server_nonce);
     let server_first = format!("r={},s={},i={}", nonce, base64(&salt), iterations);
     let exchange = Exchange {
+        name: name.to_string(),
         client_first_bare: bare.to_string(),
         server_first: server_first.clone(),
         nonce,
@@ -134,6 +136,10 @@ fn start_with(
 }
 
 impl Exchange {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     // the client's last message, "c=biws,r=<nonce>,p=<proof>". Gives the role and the server's "v=<signature>"
     pub fn finish(self, client_final: &str) -> Result<(Role, String), Error> {
         let failed = || Error::unauthorized("authentication failed");
@@ -396,6 +402,12 @@ mod tests {
         assert!(start(&long, |_| None).is_err());
         let longest = format!("n,,n=alice,r={}", "x".repeat(MAX_CLIENT_NONCE));
         assert!(start(&longest, |_| None).is_ok());
+    }
+
+    #[test]
+    fn an_exchange_knows_the_name_it_started_with() {
+        let (exchange, _) = start("n,,n=alice,r=abc", |_| None).unwrap();
+        assert_eq!(exchange.name(), "alice");
     }
 
     #[test]
