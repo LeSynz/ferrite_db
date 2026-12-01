@@ -16,9 +16,8 @@ const ARRAY: u8 = 7;
 const DOCUMENT: u8 = 8;
 const DATE: u8 = 9;
 
-// Numbers are little endian. A string is its length as a u32 and then its bytes, an
-// array or a document is its count as a u32 and then the items, and a document item
-// is a name and a value.
+// little endian. a string is a u32 length and its bytes, an array or document a u32 count and the items,
+// a document item is a name and a value
 pub fn put_u32(out: &mut Vec<u8>, n: u32) {
     out.extend_from_slice(&n.to_le_bytes());
 }
@@ -82,7 +81,6 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
 pub struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    // how many more values may be read, and whether a float has to be a number
     budget: usize,
     finite: bool,
 }
@@ -92,9 +90,7 @@ impl<'a> Reader<'a> {
         Reader { bytes, pos: 0, budget: usize::MAX, finite: false }
     }
 
-    // For bytes from a client, which get the limits that JSON does: at most `MAX_VALUES`
-    // values, since a value is 1 byte and takes 32 in memory, and no NaN or infinity,
-    // which JSON can't write and the rest of the database has never seen.
+    // for bytes from a client: the limits JSON has, at most MAX_VALUES values and no NaN or infinity
     pub fn for_wire(bytes: &'a [u8]) -> Reader<'a> {
         Reader { bytes, pos: 0, budget: MAX_VALUES, finite: true }
     }
@@ -122,8 +118,7 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    // A count that was read from the file, checked against what is left, so a bad one
-    // can't make a huge list. Every item takes at least `least` bytes.
+    // checks a count read from the file against what is left, so a bad one can't make a huge list
     pub fn count(&mut self, least: usize) -> Result<usize, Error> {
         let count = self.u32()? as usize;
         if count > (self.bytes.len() - self.pos) / least {
@@ -209,7 +204,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    // an entry that has bytes left over is not the entry that was written
     pub fn finish(&self) -> Result<(), Error> {
         if self.pos != self.bytes.len() {
             return Err(Error::storage("there are bytes after the end of the entry"));

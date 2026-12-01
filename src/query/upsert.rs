@@ -3,10 +3,8 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// The document that an upsert starts from when nothing matched: what the filter says
-// a document has to be, which is its plain equalities, at the top and in an $and. The
-// rest of the filter (ranges, $in, $or) says nothing a new document could copy.
-// {"name": "a", "address.city": "b"} gives {"name": "a", "address": {"city": "b"}}.
+// the plain equalities of the filter, at the top and in an $and
+// {"name": "a", "address.city": "b"} gives {"name": "a", "address": {"city": "b"}}
 pub fn seed(filter: &Document) -> Result<Document, Error> {
     let mut doc = Document::new();
     add_equalities(&mut doc, filter)?;
@@ -50,8 +48,7 @@ fn clash(key: &str) -> Error {
     )
 }
 
-// The update for a document that is made: $setOnInsert is a $set there, and nothing
-// where a document is found. None if it has no $setOnInsert.
+// $setOnInsert as a $set for a document that is made, None without one
 pub fn for_insert(update: &Document) -> Option<Document> {
     let Some(Value::Document(only)) = update.fields.get("$setOnInsert") else {
         return None;
@@ -98,7 +95,6 @@ mod tests {
             seeded(r#"{"$and":[{"a":1},{"b":2,"$and":[{"c":3}]}]}"#),
             r#"{"a":1,"b":2,"c":3}"#
         );
-        // what is not an equality says nothing to copy
         assert_eq!(seeded(r#"{"a":{"$gt":1},"b":{"$in":[1,2]},"c":3}"#), r#"{"c":3}"#);
         assert_eq!(seeded(r#"{"$or":[{"a":1},{"b":2}],"c":3}"#), r#"{"c":3}"#);
         assert_eq!(seeded(r#"{"a":{"$not":{"$gt":1}}}"#), "{}");

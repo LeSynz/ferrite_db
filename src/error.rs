@@ -7,11 +7,8 @@ pub enum Error {
     BadRequest(String),
     // a filter, update or document that can't be used as it is
     Invalid(String),
-    // an _id that is already taken
     Duplicate(String),
-    // not logged in, or the wrong token
     Unauthorized(String),
-    // too big, too deep, or too many
     Limit(String),
     // the disk, or the log on it. Not the client's doing
     Storage(String),

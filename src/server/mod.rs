@@ -36,7 +36,6 @@ pub struct Limits {
     // longest request in bytes, newline included
     pub max_line: usize,
     pub max_connections: usize,
-    // open connections from one IP address, so that one client can't use up all the slots
     pub max_per_address: usize,
     // a client that sends or reads nothing for this long is dropped
     pub idle_timeout: Duration,
@@ -56,7 +55,6 @@ impl Default for Limits {
     }
 }
 
-// a connection's read buffer is not kept above this between requests
 const KEEP_BUFFER: usize = 64 << 10;
 
 // a login is a short line, so a client that has not logged in gets less room
@@ -65,13 +63,10 @@ const LOGIN_LINE: usize = 4096;
 // slows down guessing, each wrong guess also costs the client its connection
 const WRONG_TOKEN_DELAY: Duration = Duration::from_millis(300);
 
-// how long a connection that is being closed has to read what is left in it
 const HANG_UP_TIME: Duration = Duration::from_secs(2);
 
-// A connection that has to finish what it is doing by a deadline. The timeouts of
-// a socket start over with every byte that comes in, so a client that sends one byte a
-// minute is never too slow for them and can hold a thread for as long as it likes.
-// This takes what is left of the deadline before each read and each write.
+// a connection that has to finish by a deadline. A socket's timeouts start over with every byte, so a
+// client sending one byte a minute never trips them. This takes what is left of the deadline before each read and write
 struct Timed {
     stream: TcpStream,
     deadline: Instant,
@@ -106,12 +101,9 @@ impl Write for Timed {
     }
 }
 
-// What the server needs from a connection, plain or TLS.
 trait Connection: Read + Write {
-    // what is read and written from now on has to be done by then
     fn set_deadline(&mut self, deadline: Instant);
 
-    // stop sending, and tell the other end so
     fn stop_sending(&mut self) -> io::Result<()>;
 }
 
@@ -137,8 +129,7 @@ impl Connection for StreamOwned<ServerConnection, Timed> {
     }
 }
 
-// With a token, a connection has to send {"cmd":"auth","token":"..."} before
-// anything else is answered. With a TLS config, every connection is TLS.
+// with a token a connection has to authenticate first, with a TLS config every connection is TLS
 pub fn serve_with(
     listener: TcpListener,
     db: Database,
@@ -157,8 +148,7 @@ pub fn serve_with(
         let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
-                // Running out of file descriptors fails every accept at once, and trying
-                // again straight away would spin and fill the log. Wait for some to free up.
+                // running out of file descriptors fails every accept at once, so wait instead of spinning
                 if last_report.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
                     eprintln!("accept failed: {}", e);
                     last_report = Some(Instant::now());
@@ -168,7 +158,6 @@ pub fn serve_with(
             }
         };
 
-        // a client that has already gone has no address, and nothing to answer
         let Ok(peer) = stream.peer_addr() else {
             continue;
         };
@@ -236,7 +225,7 @@ fn turn_away(mut stream: TcpStream, tls: bool, message: &str) {
     }
 }
 
-// counts a connection, in all and for its address, until its thread ends, however it ends
+// counts a connection until its thread ends, however it ends
 struct Slot {
     active: Arc<AtomicUsize>,
     per_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -249,7 +238,6 @@ impl Drop for Slot {
         let mut counts = self.per_address.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(count) = counts.get_mut(&self.ip) {
             *count -= 1;
-            // so the map doesn't keep every address that ever connected
             if *count == 0 {
                 counts.remove(&self.ip);
             }
@@ -266,8 +254,7 @@ fn run(
     token: Option<&str>
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    // A login is needed with a token, and when there are users. A connection that is
-    // open keeps being open if the first user is made while it is there.
+    // a login is needed with a token or with users. A connection that is open stays open when the first user is made
     let required =
         token.is_some() ||
         db
@@ -287,12 +274,9 @@ fn run(
     }
 }
 
-// What a connection speaks, decided by its first byte.
 #[derive(Clone, Copy)]
 enum Format {
-    // one JSON document a line, in and out
     Json,
-    // the magic, then messages that are a length and a document in the encoding of the log
     Binary,
 }
 
@@ -304,22 +288,17 @@ fn handle<S: Connection>(
     token: Option<&str>,
     required: bool
 ) -> io::Result<()> {
-    // what the connection may do, once it has logged in
     let mut role = if required { None } else { Some(Role::Admin) };
-    // the login with a name and a password is two messages
     let mut pending: Option<Exchange> = None;
-    // With a token, the whole login has this long, however many lines the client sends,
-    // so that blank lines every few seconds can't keep a connection that never logs in.
+    // with a token the whole login has this long, so blank lines can't keep a connection that never logs in
     let login_by = Instant::now() + limits.login_timeout;
-    // when the request that is being waited for has to be all there, and not later: it is
-    // not moved by blank lines, only by a request that was answered
+    // when the request being waited for has to be all there, moved only by one that was answered
     let mut deadline =
         Instant::now() + (if role.is_some() { limits.idle_timeout } else { limits.login_timeout });
     let mut spoke = false;
     let mut format = Format::Json;
 
     let mut reader = BufReader::new(stream);
-    // a line, or the document of a message
     let mut line: Vec<u8> = Vec::new();
 
     loop {
@@ -328,8 +307,7 @@ fn handle<S: Connection>(
         reader.get_mut().set_deadline(by);
         let max_line = if logged_in { limits.max_line } else { LOGIN_LINE.min(limits.max_line) };
 
-        // The first byte of the connection says what it speaks. 0xFE is not in UTF-8, so it
-        // can't be the start of a JSON request, and every other first byte is JSON, or refused.
+        // the first byte says what the connection speaks. 0xFE is not UTF-8, so it can't start a JSON request
         if !spoke && reader.fill_buf()?.first() == Some(&MAGIC[0]) {
             let mut magic = [0u8; 4];
             reader.read_exact(&mut magic)?;
@@ -356,16 +334,14 @@ fn handle<S: Connection>(
                     return hang_up(&mut reader);
                 }
 
-                // None if it is not text. It still counts as a line, and is answered.
+                // None if it is not text, which is still answered
                 let text = std::str::from_utf8(&line).ok().map(str::trim);
                 if text == Some("") {
                     continue;
                 }
 
-                // The first thing on a connection has to look like a request. A web page can make
-                // a browser send HTTP to this port, a request line and headers it does not
-                // control, and then a body that it does. Those lines are refused one by one, and
-                // the body would be run. Closing at the first one that is not ours ends that.
+                // the first thing sent has to look like a request: a web page can make a browser send HTTP to
+                // this port, and a body that it controls would be run. Closing at the first line that isn't ours ends that
                 if !spoke {
                     spoke = true;
                     if !text.is_some_and(|text| text.starts_with('{')) {
@@ -421,7 +397,6 @@ fn handle<S: Connection>(
         };
         reply(&mut reader, format, &response, limits.idle_timeout)?;
 
-        // answered, so the next request has the full time
         deadline = Instant::now() + limits.idle_timeout;
         if line.capacity() > KEEP_BUFFER {
             line = Vec::new();
@@ -429,7 +404,6 @@ fn handle<S: Connection>(
     }
 }
 
-// sends a reply, all of it by `wait` from now
 fn reply<S: Connection>(
     reader: &mut BufReader<S>,
     format: Format,
@@ -440,9 +414,7 @@ fn reply<S: Connection>(
     send(reader.get_mut(), &render(format, response))
 }
 
-// The reply as it goes on the wire, a line or a length and a document. One that is over
-// `MAX_REPLY` is an error instead, and is found out here, after it was written, since
-// that is the first time its size is known.
+// a reply over MAX_REPLY is an error instead, found out here since this is the first time its size is known
 fn render(format: Format, response: &Document) -> Vec<u8> {
     let (bytes, overhead) = match format {
         Format::Json => {
@@ -461,14 +433,12 @@ fn render(format: Format, response: &Document) -> Vec<u8> {
 
 enum Login {
     Accepted(Role, Document),
-    // the first message of a login with a name and a password, answered
     Next(Document),
     Wrong,
     Required,
 }
 
-// anything that is not a login, including a line that is not even JSON, gets the
-// same answer, so a client that has not logged in learns nothing about the protocol
+// anything that is not a login, even a line that is not JSON, gets the same answer, so nothing is learned before logging in
 fn login(
     request: Result<Request, Error>,
     token: Option<&str>,
@@ -513,9 +483,8 @@ fn login(
     }
 }
 
-// Closing a socket that still has unread data in it makes the OS reset the
-// connection, and the reset can wipe out the reply the client has not read yet.
-// So stop sending, read what is left (not too much of it, and not for long), then close.
+// closing with unread data makes the OS reset the connection, which can wipe out a reply that
+// was not read yet. So stop sending, read what is left for a while, then close
 fn hang_up<S: Connection>(reader: &mut BufReader<S>) -> io::Result<()> {
     reader.get_mut().stop_sending()?;
     reader.get_mut().set_deadline(Instant::now() + HANG_UP_TIME);
@@ -558,7 +527,6 @@ fn respond(
         }
         Ok(request) if request.is_write() => {
             let response = run_write(db, request);
-            // after the write, so what is waited for is at least that
             if let Some(durable) = durable {
                 if let Err(e) = durable.wait(durable.appended()) {
                     return error(&e);
@@ -570,11 +538,8 @@ fn respond(
     }
 }
 
-// The lock around the whole database is held for reading by everything that works on one
-// collection, so any number of them go on at once and each is held up only by the others
-// that want the same collection. It is held for writing only by what has to have it all:
-// making a collection (once, the first time it is used), the users, and the log being
-// rewritten.
+// held for reading by everything that works on one collection, so those run together, and for writing only by
+// what needs it all: making a collection, the users, and the log being rewritten
 pub(crate) fn shared(db: &RwLock<Database>) -> RwLockReadGuard<'_, Database> {
     db.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -695,7 +660,6 @@ mod tests {
         let reply = client.ask("not json");
         assert!(reply.contains(r#""ok":false"#), "{}", reply);
 
-        // the connection survives a bad request
         let reply = client.ask(r#"{"cmd":"find","collection":"users"}"#);
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
     }
@@ -744,7 +708,6 @@ mod tests {
                     let mut client = Client::connect(addr);
                     for i in 0..50 {
                         assert!(client.ask(&insert_line(c, i)).contains(r#""ok":true"#));
-                        // the reply came back, so this entry is already in the file
                         assert!(crate::storage::log::count_records(&path) > i);
                     }
                 })
@@ -855,7 +818,6 @@ mod tests {
         assert!(reply.contains(r#""ok":false"#), "{}", reply);
         assert!(reply.contains("nested too deeply"), "{}", reply);
 
-        // the server is still there
         assert!(client.ask(FIND).contains(r#""ok":true"#));
         assert!(Client::connect(addr).ask(FIND).contains(r#""ok":true"#));
     }
@@ -875,7 +837,6 @@ mod tests {
         assert!(reply.contains("too many connections"), "{}", reply);
         assert!(reply.contains(r#""code":"limit""#), "{}", reply);
 
-        // closing one frees a slot, once the server's thread notices
         drop(first);
         let mut served = false;
         for _ in 0..100 {
@@ -903,7 +864,6 @@ mod tests {
         assert!(reply.contains("too many connections from this address"), "{}", reply);
         assert!(reply.contains(r#""code":"limit""#), "{}", reply);
 
-        // the slot of an address comes back when its connection ends
         drop(first);
         let mut served = false;
         for _ in 0..100 {
@@ -964,7 +924,6 @@ mod tests {
             assert!(reply.contains(r#""code":"unauthorized""#), "{} gave {}", line, reply);
         }
 
-        // and nothing got through
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
         assert!(client.ask(FIND).contains(r#""docs":[]"#));
     }
@@ -980,7 +939,6 @@ mod tests {
                 .contains(r#""ok":true"#)
         );
         assert!(client.ask(FIND).contains(r#""a":1"#));
-        // a second login is refused, whatever the token, and the connection stays as it was
         assert!(client.ask(&auth_line(TOKEN)).contains("already logged in"));
         assert!(client.ask(&auth_line("not the token")).contains("already logged in"));
         assert!(client.ask(FIND).contains(r#""ok":true"#));
@@ -1111,7 +1069,6 @@ mod tests {
         tls::config(vec![identity.cert.clone()], key).unwrap()
     }
 
-    // a client that trusts the given certificate, or nothing at all
     fn client_config(trusts: Option<&Identity>) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         if let Some(identity) = trusts {
@@ -1215,7 +1172,6 @@ mod tests {
         let mut wrong_ca = TlsClient::connect(addr, &client_config(Some(&stranger)));
         assert_eq!(wrong_ca.ask(FIND), "");
 
-        // the server is still fine for one that does
         let mut good = TlsClient::connect(addr, &client_config(Some(&id)));
         assert!(good.ask(FIND).contains(r#""ok":true"#));
     }
@@ -1321,40 +1277,173 @@ mod tests {
     #[test]
     fn certificates_and_keys_load_from_pem_files() {
         let id = identity(&["localhost"]);
-        let dir = std::path::PathBuf::from(format!("target/ferrite_tls_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-        std::fs::write(&cert, &id.cert_pem).unwrap();
-        std::fs::write(&key, &id.key_pem).unwrap();
+        let dir = tls_dir("pem_files");
+        let (cert, key) = write_identity(&dir, &id);
 
-        let config = tls::load(&cert, &key).unwrap();
+        let config = tls::load(&cert, &key, None).unwrap();
         let addr = start_tls(config, Limits::default(), None);
         let mut client = TlsClient::connect(addr, &client_config(Some(&id)));
         assert!(client.ask(FIND).contains(r#""ok":true"#));
 
-        // each way it can go wrong is an error with the file named
         let missing = dir.join("nope.pem");
-        assert!(tls::load(&missing, &key).unwrap_err().contains("nope.pem"));
-        assert!(tls::load(&cert, &missing).unwrap_err().contains("nope.pem"));
-        assert!(tls::load(&key, &key).is_err(), "a key is not a certificate");
-        assert!(tls::load(&cert, &cert).is_err(), "a certificate is not a key");
+        assert!(tls::load(&missing, &key, None).unwrap_err().contains("nope.pem"));
+        assert!(tls::load(&cert, &missing, None).unwrap_err().contains("nope.pem"));
+        assert!(tls::load(&key, &key, None).is_err(), "a key is not a certificate");
+        assert!(tls::load(&cert, &cert, None).is_err(), "a certificate is not a key");
 
         let empty = dir.join("empty.pem");
         std::fs::write(&empty, "").unwrap();
-        assert!(tls::load(&empty, &key).unwrap_err().contains("no certificate"));
+        assert!(tls::load(&empty, &key, None).unwrap_err().contains("no certificate"));
 
         let other = identity(&["localhost"]);
         let other_key = dir.join("other_key.pem");
         std::fs::write(&other_key, &other.key_pem).unwrap();
-        assert!(tls::load(&cert, &other_key).is_err(), "the key of another certificate");
+        assert!(tls::load(&cert, &other_key, None).is_err(), "the key of another certificate");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn tls_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(
+            format!("target/ferrite_tls_{}_{}", name, std::process::id())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_identity(
+        dir: &std::path::Path,
+        id: &Identity
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, &id.cert_pem).unwrap();
+        std::fs::write(&key, &id.key_pem).unwrap();
+        (cert, key)
+    }
+
+    fn authority_and_client() -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
+        use rcgen::{ BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose };
+
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(params, ca_key);
+
+        let client_key = KeyPair::generate().unwrap();
+        let client = CertificateParams::new(vec![String::from("client")])
+            .unwrap()
+            .signed_by(&client_key, &issuer)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der()));
+        (ca.pem(), client.der().clone(), key)
+    }
+
+    fn client_config_with_certificate(
+        trusts: &Identity,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>
+    ) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(trusts.cert.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], key)
+            .unwrap();
+        Arc::new(config)
+    }
+
+    #[test]
+    fn with_client_authorities_only_a_client_with_a_certificate_from_them_gets_in() {
+        let server = identity(&["localhost"]);
+        let (ca_pem, client_cert, client_key) = authority_and_client();
+        let (_, stranger_cert, stranger_key) = authority_and_client();
+        let dir = tls_dir("clients");
+        let (cert, key) = write_identity(&dir, &server);
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, ca_pem).unwrap();
+
+        let config = tls::load(&cert, &key, Some(&ca)).unwrap();
+        let addr = start_tls(config, Limits::default(), Some(TOKEN));
+
+        // the certificate is the way in, and the login still comes after it
+        let shown = client_config_with_certificate(&server, client_cert.clone(), client_key);
+        let mut client = TlsClient::connect(addr, &shown);
+        assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
+        assert!(client.ask(FIND).contains(r#""ok":true"#));
+
+        let mut bare = TlsClient::connect(addr, &client_config(Some(&server)));
+        assert_eq!(bare.ask(&auth_line(TOKEN)), "");
+
+        let wrong = client_config_with_certificate(&server, stranger_cert, stranger_key);
+        let mut impostor = TlsClient::connect(addr, &wrong);
+        assert_eq!(impostor.ask(&auth_line(TOKEN)), "");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_authorities_that_cannot_be_used_stops_the_load() {
+        let server = identity(&["localhost"]);
+        let dir = tls_dir("bad_ca");
+        let (cert, key) = write_identity(&dir, &server);
+
+        let missing = dir.join("nope.pem");
+        assert!(tls::load(&cert, &key, Some(&missing)).unwrap_err().contains("nope.pem"));
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert!(tls::load(&cert, &key, Some(&empty)).unwrap_err().contains("no certificate"));
+        assert!(tls::load(&cert, &key, Some(&key)).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn trusted_within_a_while(addr: std::net::SocketAddr, id: &Identity) -> bool {
+        let config = client_config(Some(id));
+        for _ in 0..100 {
+            if TlsClient::connect(addr, &config).ask(FIND).contains(r#""ok":true"#) {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_changed_certificate_is_used_for_new_connections_and_a_bad_one_is_not() {
+        let (first, second) = (identity(&["localhost"]), identity(&["localhost"]));
+        let dir = tls_dir("reload");
+        let (cert, key) = write_identity(&dir, &first);
+
+        let config = tls::load_often(&cert, &key, None).unwrap();
+        let addr = start_tls(config, Limits::default(), None);
+        let mut open = TlsClient::connect(addr, &client_config(Some(&first)));
+        assert!(open.ask(FIND).contains(r#""ok":true"#));
+        assert_eq!(TlsClient::connect(addr, &client_config(Some(&second))).ask(FIND), "");
+
+        write_identity(&dir, &second);
+        assert!(trusted_within_a_while(addr, &second));
+        assert_eq!(TlsClient::connect(addr, &client_config(Some(&first))).ask(FIND), "");
+        assert!(open.ask(FIND).contains(r#""ok":true"#));
+
+        // a file that is not a certificate leaves the one in use, and mending it is noticed
+        std::fs::write(&cert, "not a certificate").unwrap();
+        thread::sleep(std::time::Duration::from_millis(400));
+        assert!(trusted_within_a_while(addr, &second));
+        write_identity(&dir, &first);
+        assert!(trusted_within_a_while(addr, &first));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // ---- slow clients, and what is sent that is not the protocol
 
-    // Sends `bytes` one at a time with `gap` between, until the server has closed the
-    // connection or `give_up` has passed. Returns how long the server let it go on.
+    // sends `bytes` one at a time with `gap` between, until the server closes or `give_up` passes. Returns how long it lasted
     fn drip(
         addr: std::net::SocketAddr,
         bytes: &[u8],
@@ -1399,7 +1488,6 @@ mod tests {
             ..Limits::default()
         };
         let addr = start_limited(limits);
-        // never a newline, so it is never a whole request
         let lasted = drip(addr, b"{ ", GAP, std::time::Duration::from_secs(5));
         assert!(lasted >= std::time::Duration::from_millis(400), "{:?}", lasted);
         assert!(lasted < std::time::Duration::from_millis(2500), "{:?}", lasted);
@@ -1424,7 +1512,6 @@ mod tests {
             ..Limits::default()
         };
         let addr = start_locked(limits);
-        // blank lines, and then lines that are refused one by one
         for line in [&b"\n"[..], &b"{\"cmd\":\"count\",\"collection\":\"c\"}\n"[..]] {
             let lasted = drip(addr, line, GAP, std::time::Duration::from_secs(8));
             assert!(lasted < std::time::Duration::from_millis(3000), "{:?}", lasted);
@@ -1456,7 +1543,6 @@ mod tests {
         stream.set_nodelay(true).unwrap();
         stream.write_all(&[b'x'; 150]).unwrap();
 
-        // it gets its answer, and then goes on sending a byte every so often
         let start = std::time::Instant::now();
         stream.set_read_timeout(Some(std::time::Duration::from_millis(1))).unwrap();
         loop {
@@ -1493,7 +1579,6 @@ mod tests {
         );
         assert!(lasted < std::time::Duration::from_millis(3000), "{:?}", lasted);
 
-        // and the server is fine
         let mut good = TlsClient::connect(addr, &client_config(Some(&id)));
         assert!(good.ask(FIND).contains(r#""ok":true"#));
     }
@@ -1520,7 +1605,6 @@ mod tests {
             reader.read_line(&mut first).unwrap();
             assert!(first.contains(r#""code":"bad_request""#), "{}", first);
             assert!(first.contains("not the ferrite protocol"), "{}", first);
-            // and then nothing more: closed, no answers to the other lines
             let mut rest = String::new();
             let _ = reader.read_to_string(&mut rest);
             assert!(!rest.contains(r#""ok":true"#), "{}", rest);
@@ -1611,7 +1695,6 @@ mod tests {
     fn a_panic_in_one_request_does_not_take_every_later_request_with_it() {
         let db = Arc::new(RwLock::new(Database::new()));
 
-        // a thread that panics while it holds the write lock poisons it
         let poisoner = Arc::clone(&db);
         let result = thread
             ::spawn(move || {
@@ -1661,7 +1744,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    // a server with users, and maybe a token
     fn start_with_users(token: Option<&str>, users: &[(&str, &str, Role)]) -> std::net::SocketAddr {
         let mut db = Database::new();
         for (name, password, role) in users {
@@ -1679,8 +1761,7 @@ mod tests {
         doc.text_field("payload").unwrap_or_else(|_| panic!("no payload in {}", reply))
     }
 
-    // the whole login of a client that knows SCRAM. True if the server let it in, and
-    // then it has proved itself to the client too.
+    // the whole login of a client that knows SCRAM, true if the server let it in and proved itself too
     fn login_as(client: &mut Client, name: &str, password: &str) -> bool {
         let first = format!("n,,n={},r=clientnonce0123", name);
         let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
@@ -1714,7 +1795,6 @@ mod tests {
         let reply = client.ask(INSERT);
         assert!(reply.contains(r#""code":"unauthorized""#), "{}", reply);
         assert!(reply.contains("needs readWrite"), "{}", reply);
-        // still connected after being told no
         assert!(client.ask(FIND).contains(r#""ok":true"#));
 
         let mut client = Client::connect(addr);
@@ -1731,11 +1811,9 @@ mod tests {
         assert!(client.ask(MAKE_USER).contains(r#""created":true"#));
         let listing = client.ask(r#"{"cmd":"users"}"#);
         assert!(listing.contains(r#""name":"zed""#) && listing.contains(r#""role":"read""#));
-        // not what it needs to check a login, and not the password
         assert!(!listing.contains("zed has a password"));
         assert!(!listing.contains("salt") && !listing.contains("key"));
 
-        // the user that was just made can log in on its own connection
         let mut other = Client::connect(addr);
         assert!(login_as(&mut other, "zed", "zed has a password"));
         assert!(other.ask(FIND).contains(r#""a":1"#));
@@ -1756,7 +1834,6 @@ mod tests {
             let reply = client.ask(line);
             assert!(reply.contains("authentication required"), "{} gave {}", line, reply);
         }
-        // what a login that has not started is told is the same as for any other line
         assert!(login_as(&mut client, "boss", "boss password"));
         assert!(client.ask(FIND).contains(r#""ok":true"#));
     }
@@ -1780,7 +1857,6 @@ mod tests {
             let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
             let (last, _) = scram::client_final("a password", first, &payload(&reply));
             answers.push(client.ask(&format!(r#"{{"cmd":"scramFinish","payload":"{}"}}"#, last)));
-            // and then the connection is closed
             assert_eq!(client.ask(FIND), "");
         }
         assert!(answers[0].contains("authentication failed"), "{}", answers[0]);
@@ -1802,7 +1878,6 @@ mod tests {
             assert_eq!(client.ask(FIND), "");
         }
 
-        // a finish that does not belong to what was started
         let mut client = Client::connect(addr);
         let first = "n,,n=boss,r=abc";
         let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
@@ -1820,7 +1895,6 @@ mod tests {
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""authenticated":true"#));
         assert!(client.ask(INSERT).contains(r#""ok":true"#));
         assert!(client.ask(MAKE_USER).contains(r#""created":true"#));
-        // a second login is refused whichever way it is made
         assert!(client.ask(&auth_line(TOKEN)).contains("already logged in"));
         assert!(
             client
@@ -1851,7 +1925,6 @@ mod tests {
         assert!(fresh.ask(FIND).contains("authentication required"));
         assert!(login_as(&mut fresh, "boss", "boss password"));
         assert!(fresh.ask(FIND).contains(r#""a":1"#));
-        // and there is no token to use on a server that has none
         let mut other = Client::connect(addr);
         assert!(other.ask(&auth_line(TOKEN)).contains("authentication failed"));
     }
@@ -1904,7 +1977,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    // a client of the binary wire
     struct Binary {
         stream: TcpStream,
     }
@@ -1921,7 +1993,6 @@ mod tests {
             self.stream.write_all(&wire::encode(request)).unwrap();
         }
 
-        // None when the server has closed the connection
         fn receive(&mut self) -> Option<Document> {
             let mut len = [0u8; 4];
             self.stream.read_exact(&mut len).ok()?;
@@ -1985,7 +2056,6 @@ mod tests {
 
         assert!(matches!(client.ask(&count_all()).fields.get("count"), Some(Value::Int(1))));
 
-        // a bad request is answered, and the connection goes on
         let reply = client.ask(&request(vec![("cmd", text("explode")), ("collection", text("c"))]));
         assert!(!succeeded(&reply));
         assert!(
@@ -2013,7 +2083,6 @@ mod tests {
         let from_binary_reply = binary.ask(&find_request);
         assert!(from_json_reply == from_binary_reply);
 
-        // and the other way round
         let person = request(vec![("n", Value::Int(2)), ("id", Value::ObjectId(ObjectId::new()))]);
         assert!(
             succeeded(
@@ -2059,7 +2128,6 @@ mod tests {
         client.stream.shutdown(Shutdown::Write).unwrap();
         assert!(client.receive().is_none());
 
-        // the server is fine
         assert!(succeeded(&Binary::connect(addr).ask(&count_all())));
     }
 
@@ -2080,7 +2148,6 @@ mod tests {
             matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "bad_request")
         );
 
-        // not a document at all, and bytes after the end
         for body in [vec![1u8, 2, 3], vec![0u8, 0, 0, 0, 7]] {
             client.stream.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
             client.stream.write_all(&body).unwrap();
@@ -2159,7 +2226,6 @@ mod tests {
             vec![("cmd", text("find")), ("collection", text("b")), ("limit", Value::Int(100))]
         );
 
-        // run `work` on every client at once, and say how long all of it took
         let run = |name: &str, ops: usize, work: fn(std::net::SocketAddr, usize, Document)| {
             let start = Instant::now();
             let threads: Vec<_> = (0..clients)
@@ -2195,7 +2261,6 @@ mod tests {
 
         run("insert, JSON", each, json_inserts);
         run("insert, binary", each, binary_inserts);
-        // 100 documents in each reply
         run("find 100, JSON", each / 10, json_inserts);
         run("find 100, binary", each / 10, binary_inserts);
     }

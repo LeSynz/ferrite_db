@@ -45,8 +45,7 @@ pub fn matches(doc: &Document, filter: &Document) -> Result<bool, Error> {
     Ok(true)
 }
 
-// Checks the shape of a filter without a document, so a bad filter is an
-// error even when an index says nothing can match.
+// checks the shape of a filter without a document, so a bad one is an error even when an index says nothing can match
 pub fn validate(filter: &Document) -> Result<(), Error> {
     for (key, condition) in &filter.fields {
         match key {
@@ -158,9 +157,8 @@ fn sub_filters<'a>(op: &str, condition: &'a Value) -> Result<Vec<&'a Document>, 
         .collect()
 }
 
-// `values` is what the field's path leads to, none if it leads nowhere. A value
-// that is an array is also tried element by element, so {"tags": "red"} finds
-// ["red", "blue"], and {"scores": {"$gt": 5}} finds [1, 9]. Only one level deep.
+// `values` is what the path leads to. An array value is also tried element by element, so {"tags": "red"}
+// finds ["red", "blue"], one level deep
 fn field_matches(values: &[&Value], condition: &Value) -> Result<bool, Error> {
     match condition {
         Value::Document(ops) if is_operator_doc(ops) => all_operators(values, ops, true),
@@ -168,12 +166,10 @@ fn field_matches(values: &[&Value], condition: &Value) -> Result<bool, Error> {
     }
 }
 
-// `expand` is whether an array in `values` is also tried element by element. Inside
-// $elemMatch it is not: the elements are looked at one at a time, not the ones in them.
+// `expand` is whether an array in `values` is also tried element by element, which it isn't inside $elemMatch
 fn all_operators(values: &[&Value], ops: &Document, expand: bool) -> Result<bool, Error> {
     for (op, arg) in &ops.fields {
         let ok = match (op, arg) {
-            // $options is read with the $regex it belongs to
             ("$options", _) => true,
             ("$regex", Value::String(pattern)) => {
                 let re = pattern::compile(pattern, regex_options(ops)?)?;
@@ -193,7 +189,6 @@ fn all_operators(values: &[&Value], ops: &Document, expand: bool) -> Result<bool
     Ok(true)
 }
 
-// the $options that go with a $regex, or none
 fn regex_options(ops: &Document) -> Result<&str, Error> {
     match ops.fields.get("$options") {
         None => Ok(""),
@@ -325,8 +320,7 @@ fn apply_operator(op: &str, values: &[&Value], arg: &Value, expand: bool) -> Res
     }
 }
 
-// An item of $in or $nin that is {"$regex": ..., "$options": ...} is a pattern to match,
-// as in MongoDB where it is a regular expression. Any other document is a value.
+// an item of $in or $nin that is {"$regex": ..., "$options": ...} is a pattern, as in MongoDB, any other document is a value
 fn regex_item(item: &Value) -> Result<Option<Arc<Regex>>, Error> {
     let Value::Document(doc) = item else {
         return Ok(None);
@@ -340,7 +334,6 @@ fn regex_item(item: &Value) -> Result<Option<Arc<Regex>>, Error> {
     pattern::compile(pattern, regex_options(doc)?).map(Some)
 }
 
-// whether any of the values is in the list, where an item that is a pattern is
 // matched and any other is compared
 fn in_list(values: &[&Value], expand: bool, items: &[Value]) -> Result<bool, Error> {
     let mut patterns = Vec::new();
@@ -362,8 +355,7 @@ fn in_list(values: &[&Value], expand: bool, items: &[Value]) -> Result<bool, Err
     )
 }
 
-// The integer part of a number, for $mod. None for anything else, and for a float
-// that is not a number or doesn't fit.
+// the integer part of a number for $mod, None for anything else and for a float that doesn't fit
 fn whole_part(value: &Value) -> Option<i64> {
     match value {
         Value::Int(n) => Some(*n),
@@ -385,7 +377,6 @@ const TYPE_NAMES: [&str; 10] = [
     "object",
 ];
 
-// $type takes a name or a list of them
 fn type_names(arg: &Value) -> Result<Vec<&str>, Error> {
     match arg {
         Value::Array(names) if !names.is_empty() => names.iter().map(type_name).collect(),
@@ -417,9 +408,8 @@ fn is_type(value: &Value, name: &str) -> bool {
     }
 }
 
-// For the positional operators: whether an element meets a condition on the array it is
-// in. Operators are met by the element, and any other value is what it has to equal,
-// a document too (unlike $pull, where a document is a filter).
+// for the positional operators: whether an element meets a condition on its array. Operators are met by the
+// element, any other value must equal it, a document too (unlike $pull)
 pub fn element_test(item: &Value, condition: &Value) -> Result<bool, Error> {
     match condition {
         Value::Document(ops) if is_operator_doc(ops) => all_operators(&[item], ops, false),
@@ -427,9 +417,8 @@ pub fn element_test(item: &Value, condition: &Value) -> Result<bool, Error> {
     }
 }
 
-// The first element of an array that a condition on the array is about: for
-// {"grades": {"$gte": 8}} the first one that is 8 or more, and for $elemMatch the first
-// that meets all of it.
+// the first element a condition on the array is about: for {"grades": {"$gte": 8}} the first that is 8 or more,
+// for $elemMatch the first that meets all of it
 pub fn first_element(items: &[Value], condition: &Value) -> Result<Option<usize>, Error> {
     let elem_match = match condition {
         Value::Document(ops) if is_operator_doc(ops) =>
@@ -456,7 +445,6 @@ pub fn first_element(items: &[Value], condition: &Value) -> Result<Option<usize>
     Ok(None)
 }
 
-// The same for a condition on a field of the elements: {"items.price": {"$gt": 5}}
 pub fn first_element_with(
     items: &[Value],
     field: &str,
@@ -473,9 +461,8 @@ pub fn first_element_with(
     Ok(None)
 }
 
-// For $pull: whether one element of an array is what a condition says. A value is
-// equal to it, a document of operators is met by it, and any other document is a
-// filter that an element that is a document has to match.
+// for $pull: whether an element is what a condition says. A value equals it, a document of operators is met by it,
+// any other document is a filter for elements that are documents
 pub fn element_matches(item: &Value, condition: &Value) -> Result<bool, Error> {
     match condition {
         Value::Document(ops) if is_operator_doc(ops) => all_operators(&[item], ops, false),
@@ -488,7 +475,6 @@ pub fn element_matches(item: &Value, condition: &Value) -> Result<bool, Error> {
     }
 }
 
-// the same checks as for the filter, without an element
 pub fn validate_condition(condition: &Value) -> Result<(), Error> {
     match condition {
         Value::Document(ops) if is_operator_doc(ops) => validate_operators(ops),
@@ -497,7 +483,6 @@ pub fn validate_condition(condition: &Value) -> Result<(), Error> {
     }
 }
 
-// One element has to satisfy all of it: the operators for an element that is a
 // plain value, or the filter for an element that is a document.
 fn elem_match(values: &[&Value], cond: &Document) -> Result<bool, Error> {
     for value in values {
@@ -521,8 +506,8 @@ fn elem_match(values: &[&Value], cond: &Document) -> Result<bool, Error> {
     Ok(false)
 }
 
-// `or_equal` is for $gte and $lte: values that have no order, true and true or two
-// nulls, are not above or below each other but can be equal.
+// `or_equal` is for $gte and $lte: values with no order, true and true or two nulls, are not above or below each
+// other but can be equal
 fn compare_is(
     values: &[&Value],
     expand: bool,
@@ -719,7 +704,6 @@ mod tests {
         assert!(!found(&doc, vec![("name.first", s("Dylan"))]));
         assert!(!found(&doc, vec![("address.city.name.x", s("Leeds"))]));
         assert!(!found(&doc, vec![("address.country", op("$gt", Value::Int(0)))]));
-        // $ne matches a missing field, as it does without a path
         assert!(found(&doc, vec![("address.country", op("$ne", s("UK")))]));
     }
 
@@ -784,7 +768,6 @@ mod tests {
         assert!(lists(vec![("scores", Value::Float(9.0))]));
         assert!(!lists(vec![("scores", Value::Int(5))]));
         assert!(!lists(vec![("empty", Value::Int(1))]));
-        // and a plain value is still found as before
         assert!(lists(vec![("one", s("red"))]));
     }
 
@@ -807,19 +790,16 @@ mod tests {
         assert!(lists(vec![("scores", op("$gte", Value::Int(9)))]));
         assert!(!lists(vec![("scores", op("$lt", Value::Int(1)))]));
         assert!(!lists(vec![("empty", op("$gt", Value::Int(0)))]));
-        // a string element is not above a number
         assert!(!lists(vec![("tags", op("$gt", Value::Int(0)))]));
         assert!(lists(vec![("tags", op("$gt", s("g")))]));
     }
 
     #[test]
     fn two_operators_can_be_met_by_different_elements() {
-        // 9 is above 5 and 1 is below 5
         let both = Value::Document(
             Document::from_pairs(vec![("$gt", Value::Int(5)), ("$lt", Value::Int(5))])
         );
         assert!(lists(vec![("scores", both)]));
-        // $elemMatch needs one element to meet both
         let same = Value::Document(
             Document::from_pairs(vec![("$gt", Value::Int(5)), ("$lt", Value::Int(5))])
         );
@@ -836,7 +816,6 @@ mod tests {
         assert!(!lists(vec![("tags", op("$in", list(vec![s("green")])))]));
         assert!(lists(vec![("tags", op("$in", list(vec![list(vec![s("red"), s("blue")])])))]));
 
-        // $ne means none of the elements
         assert!(!lists(vec![("tags", op("$ne", s("red")))]));
         assert!(lists(vec![("tags", op("$ne", s("green")))]));
         assert!(lists(vec![("nope", op("$ne", s("red")))]));
@@ -844,7 +823,6 @@ mod tests {
         assert!(lists(vec![("tags", op("$all", list(vec![s("blue"), s("red")])))]));
         assert!(!lists(vec![("tags", op("$all", list(vec![s("blue"), s("green")])))]));
         assert!(lists(vec![("one", op("$all", list(vec![s("red")])))]));
-        // an empty list matches nothing
         assert!(!lists(vec![("tags", op("$all", list(vec![])))]));
     }
 
@@ -853,10 +831,8 @@ mod tests {
         assert!(lists(vec![("tags", op("$size", Value::Int(2)))]));
         assert!(!lists(vec![("tags", op("$size", Value::Int(1)))]));
         assert!(lists(vec![("empty", op("$size", Value::Int(0)))]));
-        // not an array, so no size
         assert!(!lists(vec![("one", op("$size", Value::Int(1)))]));
         assert!(!lists(vec![("nope", op("$size", Value::Int(0)))]));
-        // only the array itself, not the arrays inside it
         assert!(lists(vec![("grid", op("$size", Value::Int(2)))]));
     }
 
@@ -879,7 +855,6 @@ mod tests {
         );
         assert!(lists(vec![("items", op("$elemMatch", named))]));
 
-        // the same without $elemMatch can be met by different items
         assert!(
             lists(
                 vec![
@@ -908,7 +883,6 @@ mod tests {
         assert!(lists(vec![("items.name", op("$ne", s("c")))]));
         assert!(!lists(vec![("items.name", op("$ne", s("a")))]));
 
-        // a number goes to that position
         assert!(lists(vec![("scores.0", Value::Int(1))]));
         assert!(!lists(vec![("scores.0", Value::Int(9))]));
         assert!(lists(vec![("scores.1", op("$gt", Value::Int(5)))]));
@@ -993,10 +967,8 @@ mod tests {
         // [[0, 5]]: the same, and 5 and 0 can't make up for each other through it
         assert!(!check(&spread, &wide));
         assert!(!check(&spread, &gt1));
-        // [0, 5]: no one element is between 1 and 3
         assert!(!check(&flat, &wide));
         assert!(check(&flat, &gt1));
-        // without $elemMatch the whole array is still looked into one level
         assert!(matches(&flat, &Document::from_pairs(vec![("a", wide.clone())])).unwrap());
         assert!(matches(&nested, &Document::from_pairs(vec![("a", gt1.clone())])).is_ok());
     }
@@ -1034,7 +1006,6 @@ mod tests {
             assert!(!check("t", operator, Value::Null), "{}", operator);
             assert!(!check("n", operator, Value::Bool(true)), "{}", operator);
         }
-        // $gt and $lt still mean strictly
         assert!(!check("n", "$gt", Value::Null));
         assert!(!check("n", "$lt", Value::Null));
         assert!(!check("d", "$gt", Value::Document(Document::new())));
@@ -1057,7 +1028,6 @@ mod tests {
         assert!(!check("id", "$gt", Value::ObjectId(high)));
         assert!(check("id", "$lte", Value::ObjectId(low)));
         assert!(!check("id", "$gt", Value::ObjectId(low)));
-        // a bool is not above a number
         assert!(!check("f", "$lt", Value::Int(5)));
     }
 
@@ -1090,7 +1060,6 @@ mod tests {
         assert!(!hit(doc, r#"{"a":{"$exists":false}}"#));
         assert!(hit(doc, r#"{"b":{"$exists":false}}"#));
         assert!(!hit(doc, r#"{"b":{"$exists":true}}"#));
-        // null is a value
         assert!(hit(doc, r#"{"n":{"$exists":true}}"#));
         assert!(hit(doc, r#"{"x.y":{"$exists":true}}"#));
         assert!(hit(doc, r#"{"x.z":{"$exists":false}}"#));
@@ -1107,9 +1076,7 @@ mod tests {
         assert!(!hit(doc, r#"{"a":{"$nin":[3,1]}}"#));
         assert!(hit(doc, r#"{"a":{"$nin":[]}}"#));
         assert!(hit(doc, r#"{"b":{"$nin":[1]}}"#));
-        // 1.0 is 1
         assert!(!hit(doc, r#"{"a":{"$nin":[1.0]}}"#));
-        // an array is out if any element is in
         assert!(!hit(doc, r#"{"tags":{"$nin":["y","z"]}}"#));
         assert!(hit(doc, r#"{"tags":{"$nin":["z"]}}"#));
     }
@@ -1119,14 +1086,12 @@ mod tests {
         let doc = r#"{"a":10,"tags":[1,9]}"#;
         assert!(hit(doc, r#"{"a":{"$not":{"$gt":50}}}"#));
         assert!(!hit(doc, r#"{"a":{"$not":{"$gt":5}}}"#));
-        // all of them have to hold for the not to be false
         assert!(hit(doc, r#"{"a":{"$not":{"$gt":5,"$lt":8}}}"#));
         assert!(!hit(doc, r#"{"a":{"$not":{"$gt":5,"$lt":50}}}"#));
         assert!(hit(doc, r#"{"missing":{"$not":{"$gt":5}}}"#));
         assert!(hit(doc, r#"{"a":{"$not":{"$in":[1,2]}}}"#));
         assert!(!hit(doc, r#"{"a":{"$not":{"$exists":true}}}"#));
         assert!(hit(doc, r#"{"a":{"$not":{"$not":{"$gt":5}}}}"#));
-        // an array has an element above 5, so it is not "not above 5"
         assert!(!hit(doc, r#"{"tags":{"$not":{"$gt":5}}}"#));
         assert!(hit(doc, r#"{"tags":{"$not":{"$gt":50}}}"#));
     }
@@ -1172,7 +1137,6 @@ mod tests {
         assert!(!hit(doc, r#"{"s":{"$type":"number"}}"#));
         assert!(hit(doc, r#"{"s":{"$type":["int","string"]}}"#));
         assert!(!hit(doc, r#"{"s":{"$type":["int","bool"]}}"#));
-        // the elements of an array count too
         assert!(hit(doc, r#"{"l":{"$type":"string"}}"#));
         assert!(hit(doc, r#"{"l":{"$type":"int"}}"#));
         assert!(!hit(doc, r#"{"l":{"$type":"object"}}"#));
@@ -1236,10 +1200,8 @@ mod tests {
         assert!(!hit(doc, r#"{"name":{"$regex":"smith"}}"#));
         assert!(hit(doc, r#"{"name":{"$regex":"smith","$options":"i"}}"#));
         assert!(hit(doc, r#"{"x.y":{"$regex":"^dee"}}"#));
-        // an array matches if one element does
         assert!(hit(doc, r#"{"tags":{"$regex":"^bl","$options":"i"}}"#));
         assert!(!hit(doc, r#"{"tags":{"$regex":"^green"}}"#));
-        // what is not text is not matched, and neither is what is not there
         assert!(!hit(doc, r#"{"n":{"$regex":"5"}}"#));
         assert!(!hit(doc, r#"{"none":{"$regex":""}}"#));
         assert!(!hit(doc, r#"{"missing":{"$regex":""}}"#));
@@ -1258,7 +1220,6 @@ mod tests {
         assert!(hit(doc, r#"{"tags":{"$elemMatch":{"$regex":"^b","$options":"i"}}}"#));
         assert!(!hit(doc, r#"{"tags":{"$elemMatch":{"$regex":"^g"}}}"#));
         assert!(hit(doc, r#"{"$or":[{"name":{"$regex":"^S"}},{"tags":{"$regex":"ed$"}}]}"#));
-        // $options on its own is nothing, $regex without it is fine
         assert!(hit(doc, r#"{"name":{"$regex":"Dylan","$options":""}}"#));
     }
 
@@ -1296,7 +1257,6 @@ mod tests {
         assert!(hit(doc, r#"{"d":{"$type":"date"}}"#));
         assert!(hit(doc, r#"{"list":{"$type":"date"}}"#));
         assert!(!hit(doc, r#"{"n":{"$type":"date"}}"#));
-        // a number is not a date, whatever it holds
         assert!(!hit(doc, r#"{"d":1000}"#));
         assert!(!hit(doc, r#"{"n":{"$date":1000}}"#));
         assert!(!hit(doc, r#"{"d":{"$gt":0}}"#));
@@ -1315,7 +1275,6 @@ mod tests {
         assert!(hit(doc, r#"{"name":{"$nin":[{"$regex":"^X"},"Sam"]}}"#));
         assert!(hit(doc, r#"{"missing":{"$nin":[{"$regex":"^X"}]}}"#));
         assert!(!hit(doc, r#"{"n":{"$in":[{"$regex":"5"}]}}"#));
-        // a document that has other things in it is a value
         assert!(!hit(doc, r#"{"name":{"$in":[{"$regex":"^Dy","x":1}]}}"#));
         assert!(
             hit(r#"{"v":{"$regex":"^Dy","x":1}}"#, r#"{"v":{"$in":[{"$regex":"^Dy","x":1}]}}"#)

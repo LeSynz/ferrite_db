@@ -42,8 +42,7 @@ impl Role {
     }
 }
 
-// What the server keeps of a user: never the password, only what SCRAM needs to
-// check a proof that the client knows it.
+// never the password, only what SCRAM needs
 #[derive(Clone, PartialEq, Debug)]
 pub struct User {
     pub role: Role,
@@ -61,7 +60,7 @@ fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@')
 }
 
-// Names can't hold what SCRAM has to escape, a comma or an equals sign.
+// SCRAM has to escape a comma and an equals sign
 pub fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.len() > MAX_NAME || !name.chars().all(name_char) {
         return Err(
@@ -81,8 +80,7 @@ fn check_password(password: &str) -> Result<(), Error> {
 }
 
 impl User {
-    // Slow on purpose, so a stolen log can't be guessed against quickly. Call it before
-    // taking the database lock.
+    // slow on purpose, call it before taking the database lock
     pub fn new(password: &str, role: Role) -> Result<User, Error> {
         check_password(password)?;
         let salt = scram::new_salt()?;

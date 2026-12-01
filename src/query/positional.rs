@@ -12,12 +12,11 @@ use crate::document::document::{ Document, array_index };
 use crate::document::value::Value;
 use crate::error::Error;
 
-// The positional parts of a path in an update, as in MongoDB:
+// positional parts of an update path, as in MongoDB:
 //   items.$.price        the first element of items that the filter matched
 //   items.$[].price      every element of items
 //   items.$[big].price   the elements that the array filter for `big` lets through
-// and the array filters, {"big.price": {"$gt": 5}}, which come in the update as
-// "$arrayFilters" (the request has them as "arrayFilters").
+// array filters travel in the update as "$arrayFilters", the request calls them "arrayFilters"
 
 pub const FILTERS: &str = "$arrayFilters";
 
@@ -32,8 +31,7 @@ pub fn is_positional(part: &str) -> bool {
     part.starts_with('$')
 }
 
-// What one part of a path is. A part that starts with a $ and is none of the three
-// is not a field name.
+// a part that starts with $ and is none of the three is not a field name
 pub fn step(part: &str) -> Result<Step<'_>, Error> {
     if part == "$" {
         return Ok(Step::First);
@@ -52,7 +50,6 @@ pub fn step(part: &str) -> Result<Step<'_>, Error> {
     Ok(Step::Name(part))
 }
 
-// as in MongoDB: starts with a lower case letter, then letters and digits
 fn identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
@@ -63,8 +60,7 @@ pub struct PathInfo<'a> {
     pub identifiers: Vec<&'a str>,
 }
 
-// Checks the parts of a path of an update. The first can't be positional (nothing is an
-// array yet), `$` is the only one in its path, and every part is a name or one of the three.
+// the first part can't be positional, `$` is the only one in its path
 pub fn check_path<'a>(name: &str, parts: &[&'a str]) -> Result<PathInfo<'a>, Error> {
     let mut info = PathInfo { positional: false, identifiers: Vec::new() };
     let mut first_matches = 0;
@@ -106,16 +102,14 @@ pub fn check_path<'a>(name: &str, parts: &[&'a str]) -> Result<PathInfo<'a>, Err
     Ok(info)
 }
 
-// What an array filter asks of an element: a condition on the element itself ("big":
-// {"$gt": 5}, nothing before the condition) or on a field of it ("big.price"), all of
-// them together, or any one of several for $or.
+// a condition on the element itself ("big": {"$gt": 5}) or on a field of it ("big.price"),
+// all together, or any one for $or
 enum Test<'a> {
     On(&'a str, &'a Value),
     All(Vec<Test<'a>>),
     Any(Vec<Test<'a>>),
 }
 
-// the filters by identifier
 pub struct ArrayFilters<'a> {
     by_id: HashMap<&'a str, Test<'a>>,
 }
@@ -158,10 +152,9 @@ impl<'a> ArrayFilters<'a> {
     }
 }
 
-// $and and $or can't nest for ever, the test is run by recursion
+// $and and $or can't nest for ever, the test is recursive
 const MAX_NESTING: usize = 32;
 
-// One document of the array filters, all of it about the same identifier.
 fn build<'a>(
     filter: &'a Document,
     id: &mut Option<&'a str>,
@@ -252,10 +245,8 @@ pub struct Context<'a> {
     pub array_filters: &'a ArrayFilters<'a>,
 }
 
-// The paths with a number for each position that a path with a positional part is
-// about, in the document as it is now. Several for `$[]` and `$[id]`, one for `$`, and
-// none if the array is empty. A part that comes after something that isn't there is a
-// plain name, so that $set can make it, but not a positional one.
+// the paths with a number for each position a positional path is about: several for `$[]` and
+// `$[id]`, one for `$`, none for an empty array. After something that isn't there a part is a plain name
 pub fn expand(doc: &Document, path: &str, ctx: &Context) -> Result<Vec<String>, Error> {
     let parts: Vec<&str> = path.split('.').collect();
     let mut out = Vec::new();
@@ -271,7 +262,6 @@ fn not_there(path: &str) -> Error {
     Error::invalid(format!("cannot update {}, the array it goes through is not there", path))
 }
 
-// `parts` starts with a field of `doc`, which is at `prefix`
 fn walk_document(
     doc: &Document,
     parts: &[&str],
@@ -300,7 +290,6 @@ fn walk_document(
     }
 }
 
-// `parts` is what is left of the path below `value`, which is at `prefix`
 fn walk_value(
     value: &Value,
     parts: &[&str],
@@ -375,7 +364,6 @@ fn walk_value(
     }
 }
 
-// The element that the filter matched, for the array at `array_path`: through a
 // condition on the array, on a field of its elements, or inside an $and.
 fn first_match(
     filter: &Document,

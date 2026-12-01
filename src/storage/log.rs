@@ -37,7 +37,6 @@ pub enum Entry {
         collection: String,
         ids: Vec<ObjectId>,
     },
-    // sets a user, new or changed
     PutUser {
         name: String,
         user: User,
@@ -164,9 +163,7 @@ pub enum SyncPolicy {
 
 type Syncer = (Sender<()>, JoinHandle<()>);
 
-// A thread that panics while it holds the lock poisons it, and `unwrap` would then
-// panic in every thread that comes after. What is behind the lock is a few counters
-// that are never left half changed, so it is safe to go on with them.
+// a panic while the lock is held poisons it, but what is behind it is a few counters that are never left half changed, so go on
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -180,14 +177,11 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
-    // wakes the sync thread
     work: Condvar,
-    // wakes the writers waiting on it
     synced: Condvar,
 }
 
-// Lets a connection wait until its write is on disk, after letting go of the
-// database lock so that other writers can add to the same sync.
+// lets a connection wait until its write is on disk after it lets go of the database lock, so others can add to the same sync
 #[derive(Clone)]
 pub struct Durable(Arc<Shared>);
 
@@ -215,11 +209,9 @@ impl Durable {
     }
 }
 
-// The file starts with MAGIC and goes on with records. A record is the length of the
-// entry, the checksum of that length, the entry, and the checksum of the entry, all
-// numbers as u32 little endian. The length has a checksum of its own so that a
-// flipped bit in it is told apart from an entry that a crash cut short: only a
-// length that checks out can say that the rest of the file is missing.
+// MAGIC and then records: the length of the entry, a checksum of that length, the entry, a checksum of the entry,
+// all u32 little endian. The length has its own checksum so a flipped bit in it is told apart from a crash that
+// cut the entry short
 const MAGIC: &[u8; 8] = b"FERRITE1";
 
 fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
@@ -236,23 +228,19 @@ fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-// a record around bytes that are not necessarily an entry
 #[cfg(test)]
 pub fn raw_record(payload: &[u8]) -> Vec<u8> {
     let len = (payload.len() as u32).to_le_bytes();
     [&len[..], &crc32(&len).to_le_bytes(), payload, &crc32(payload).to_le_bytes()].concat()
 }
 
-// how many entries a log file has right now
 #[cfg(test)]
 pub fn count_records(path: &Path) -> usize {
     read_all(&fs::read(path).unwrap()).map_or(0, |(entries, _)| entries.len())
 }
 
-// Reads the records after the magic one at a time and gives each entry to `apply`, so
-// the log is never all in memory at once. Says how many entries there were and how
-// much of the file was whole records, which is less than all of it when a crash cut
-// the last one off.
+// reads records one at a time and gives each entry to `apply`, so the log is never all in memory. Says how many
+// entries there were and how much of the file was whole records
 fn read_records<R: Read>(
     mut input: R,
     total: u64,
@@ -315,7 +303,6 @@ fn read_records<R: Read>(
     Ok((count, pos))
 }
 
-// the same, for bytes that are already in memory
 #[cfg(test)]
 pub fn read_all(bytes: &[u8]) -> Result<(Vec<Entry>, usize), Error> {
     let mut entries = Vec::new();
@@ -357,23 +344,19 @@ pub struct Log {
     file: File,
     policy: SyncPolicy,
     dirty: Arc<AtomicBool>,
-    // set by the sync thread of `Every` when a sync fails
     sync_failed: Arc<AtomicBool>,
     syncer: Option<Syncer>,
     shared: Option<Arc<Shared>>,
     group_thread: Option<JoinHandle<()>>,
     entries: usize,
-    // how long the file is, as far as complete entries go
     bytes: u64,
     // once something has gone wrong with the file, nothing more is written to it
     broken: Option<String>,
-    // makes the next write stop after this many bytes, like a disk that fills up
     #[cfg(test)]
     fail_after: Option<usize>,
 }
 
 impl Log {
-    // Gives every entry in the file to `apply`, in order, and then returns the log.
     pub fn open(
         path: &Path,
         policy: SyncPolicy,
@@ -460,7 +443,6 @@ impl Log {
         Ok(log)
     }
 
-    // `open` for tests, which want the entries in a list
     #[cfg(test)]
     pub fn open_all(path: &Path, policy: SyncPolicy) -> Result<(Log, Vec<Entry>), Error> {
         let mut entries = Vec::new();
@@ -471,7 +453,6 @@ impl Log {
         Ok((log, entries))
     }
 
-    // the next write puts down this many bytes and then fails, like a full disk
     #[cfg(test)]
     pub fn fail_next_write_after(&mut self, bytes: usize) {
         self.fail_after = Some(bytes);
@@ -486,9 +467,8 @@ impl Log {
         self.shared.clone().map(Durable)
     }
 
-    // After a write or a sync has failed, the data on disk may be missing something
-    // that memory has, so the log takes no more writes until a restart reads what is
-    // really there. (The change that was being logged is in memory already.)
+    // after a failed write or sync the disk may be missing what memory has, so there are no more writes
+    // until a restart reads what is really there
     pub fn healthy(&self) -> Result<(), Error> {
         let wrong = if let Some(message) = &self.broken {
             Some(message.clone())
@@ -556,9 +536,7 @@ impl Log {
         Error::storage(message)
     }
 
-    // Replaces the log with `entries`. The new file is written and synced on
-    // the side, then renamed over the old one, so a crash leaves either the
-    // old log or the new one, never half of each.
+    // writes the new file and syncs it on the side, then renames it over the old one, so a crash leaves one or the other
     pub fn compact(&mut self, entries: impl Iterator<Item = Entry>) -> Result<(), Error> {
         // a log that has lost writes must not be rewritten from a memory that has them
         self.healthy()?;
@@ -594,7 +572,6 @@ impl Log {
         self.dirty.store(false, Ordering::Release);
         self.syncer = start_syncer(&self.file, self.policy, &self.dirty, &self.sync_failed)?;
 
-        // everything is in the new file, which is already synced
         if let Some(shared) = &self.shared {
             let mut state = locked(&shared.state);
             if state.failed.is_none() {
@@ -627,7 +604,6 @@ impl Log {
             let _ = handle.join();
         }
 
-        // the same for the group sync thread, after it syncs what is left
         if let Some(shared) = &self.shared {
             locked(&shared.state).stop = true;
             shared.work.notify_one();
@@ -644,9 +620,8 @@ impl Drop for Log {
     }
 }
 
-// Writes a whole new log, syncs it, and returns a handle to append to it, how many
-// entries it has and how long it is. It gets the permissions of the log it replaces
-// before anything is written to it, so nothing is ever readable that was not before.
+// writes a whole new log, syncs it and returns a handle to append to it. It takes the permissions of the
+// old log before anything is written, so nothing becomes readable that wasn't
 fn write_new(
     path: &Path,
     entries: impl Iterator<Item = Entry>,
@@ -859,7 +834,6 @@ mod tests {
 
         let (back, whole) = read_all(&file).unwrap();
         assert_eq!(whole, file.len());
-        // fields may come back in another order, but not changed
         for (a, b) in back.iter().zip(&entries) {
             assert_eq!(record(a).unwrap().len(), record(b).unwrap().len());
         }
@@ -951,7 +925,6 @@ mod tests {
         fs::remove_file(&path).unwrap();
     }
 
-    // a log with text that is more than one byte a character, as bytes
     fn sample_log(path: &Path) -> Vec<u8> {
         let (mut log, _) = open(path).unwrap();
         for (n, text) in ["plain", "é", "日本語", "😀 emoji", "tab\tand \"quotes\"", "last é日😀"]
@@ -970,7 +943,6 @@ mod tests {
         assert!(entries.is_empty());
         drop(log);
         assert_eq!(fs::read(&path).unwrap(), MAGIC);
-        // and opening it again changes nothing
         drop(open(&path).unwrap());
         assert_eq!(fs::read(&path).unwrap(), MAGIC);
         fs::remove_file(&path).unwrap();
@@ -1043,7 +1015,6 @@ mod tests {
         let path = temp("refused_untouched");
         let whole = sample_log(&path);
 
-        // a bad record in the middle, and then a torn end
         let mut damaged = whole.clone();
         damaged[20] ^= 0x01;
         damaged.extend_from_slice(&[9, 0, 0, 0, 1]);
@@ -1058,7 +1029,6 @@ mod tests {
     fn a_bad_length_in_the_middle_is_not_taken_for_a_torn_end() {
         let path = temp("bad_length");
         let whole = sample_log(&path);
-        // the length of the first record, made to reach past the end of the file
         let mut damaged = whole.clone();
         damaged[MAGIC.len() + 3] = 0x7f;
         fs::write(&path, &damaged).unwrap();
@@ -1078,7 +1048,6 @@ mod tests {
         let error = log.append(&insert(2, "two")).unwrap_err();
         assert!(matches!(error, Error::Storage(_)));
         assert!(error.message().contains("cannot write log"), "{}", error);
-        // the part that was written is gone again
         assert_eq!(fs::metadata(&path).unwrap().len(), good_length);
 
         // the disk has room again, but memory has parted from the log, so it stays shut
@@ -1117,7 +1086,6 @@ mod tests {
         log.append(&insert(1, "one")).unwrap();
         assert!(log.healthy().is_ok());
 
-        // what the sync thread does when fsync fails
         log.sync_failed.store(true, Ordering::Release);
         assert!(log.healthy().is_err());
         assert!(log.append(&insert(2, "two")).is_err());
@@ -1158,7 +1126,6 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         log.compact(vec![insert(1, "one")].into_iter()).unwrap();
         assert_eq!(mode(&path), 0o600);
-        // and what is appended after goes to the new file
         log.append(&insert(2, "two")).unwrap();
         drop(log);
         assert_eq!(numbers(&open(&path).unwrap().1), vec![1, 2]);

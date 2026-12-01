@@ -138,7 +138,17 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
 openssl s_client -connect localhost:7878 -CAfile cert.pem -quiet
 ```
 
-The server prints a warning when a token is set, the address isn't a loopback one and there is no TLS, since the token then travels as plain text. Clients are not asked for certificates of their own.
+To require a certificate from clients too, give a PEM file of the authorities that sign them:
+
+```
+export FERRITE_TLS_CLIENT_CA=ca.pem
+```
+
+A client without a certificate from one of them is refused in the handshake. The token or the login is still needed after it.
+
+The certificate and key files are looked at every 10 seconds, and when one changes the new certificate is used for new connections, so a renewal needs no restart. One that doesn't load is reported and the old one stays.
+
+The server prints a warning when a token is set, the address isn't a loopback one and there is no TLS, since the token then travels as plain text. 
 
 ## Binary wire
 

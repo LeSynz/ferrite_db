@@ -52,24 +52,29 @@ fn main() {
         }
     };
 
-    // the paths are not secret, so they can be in the environment like the token
+    let client_ca = std::env::var_os("FERRITE_TLS_CLIENT_CA");
     let tls = match (std::env::var_os("FERRITE_TLS_CERT"), std::env::var_os("FERRITE_TLS_KEY")) {
         (Some(cert), Some(key)) => {
-            let config = tls::load(Path::new(&cert), Path::new(&key)).unwrap_or_else(|e| {
-                eprintln!("{}", e);
-                process::exit(1);
-            });
+            let config = tls
+                ::load(Path::new(&cert), Path::new(&key), client_ca.as_deref().map(Path::new))
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e);
+                    process::exit(1);
+                });
             Some(config)
         }
-        (None, None) => None,
+        (None, None) if client_ca.is_none() => None,
+        (None, None) => {
+            eprintln!("FERRITE_TLS_CLIENT_CA needs FERRITE_TLS_CERT and FERRITE_TLS_KEY");
+            process::exit(1);
+        }
         _ => {
             eprintln!("FERRITE_TLS_CERT and FERRITE_TLS_KEY have to be set together");
             process::exit(1);
         }
     };
 
-    // All of that before the log is opened or the port is, so that a start that is
-    // refused leaves nothing behind and is never listening, not even for a moment.
+    // checked before the log is opened or the port bound, so a refused start leaves nothing behind
     let local = match is_loopback(&addr) {
         Ok(local) => local,
         Err(e) => {
@@ -85,7 +90,7 @@ fn main() {
         eprintln!("warning: listening on {} without TLS, so the token goes over the network as plain text", addr);
     }
 
-    // in megabytes, the size of the whole process counts
+    // megabytes, for the whole process
     let max_memory = match std::env::var("FERRITE_MAX_MEMORY") {
         Ok(text) =>
             match text.parse::<usize>() {
@@ -124,10 +129,10 @@ fn main() {
     println!(
         "ferrite listening on {}{}{}",
         addr,
-        if tls.is_some() {
-            " (tls)"
-        } else {
-            ""
+        match (tls.is_some(), client_ca.is_some()) {
+            (true, true) => " (tls, client certificates required)",
+            (true, false) => " (tls)",
+            _ => "",
         },
         if token.is_some() {
             " (token required)"
@@ -140,8 +145,7 @@ fn main() {
     server::serve_with(listener, db, server::Limits::default(), token, tls);
 }
 
-// Whether every address the name can mean is a loopback one. Works on the name as it was
-// given, since it is what is bound, and has to be known before anything is.
+// checks the name as given, since that is what gets bound
 fn is_loopback(addr: &str) -> std::io::Result<bool> {
     let addrs: Vec<_> = addr.to_socket_addrs()?.collect();
     Ok(!addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback()))

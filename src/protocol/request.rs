@@ -203,7 +203,6 @@ impl Request {
         )
     }
 
-    // the least a user has to be to run it
     pub fn needs(&self) -> Role {
         match self {
             Request::Find { .. } | Request::Get { .. } | Request::Count { .. } => Role::Read,
@@ -359,12 +358,10 @@ pub fn read(db: &Database, request: &Request) -> Document {
 // no one reply is bigger than this, which a few big documents can come to
 pub const MAX_REPLY: usize = 64 << 20;
 
-// what is sent in place of a reply that is bigger than that
 pub fn too_big() -> Document {
     error(&Error::limit("the reply would be too large, ask for fewer documents with limit"))
 }
 
-// A request that has to have the whole database to itself: it changes the users or the
 // whole log, and not one collection.
 impl Request {
     pub fn exclusive(&self) -> bool {
@@ -377,8 +374,7 @@ impl Request {
         )
     }
 
-    // The collection that has to be there before it can be run, since only a caller with the
-    // whole database makes one.
+    // the collection that has to exist before it runs, since only a caller with the whole database makes one
     pub fn creates(&self) -> Option<&str> {
         match self {
             Request::Insert { collection, .. } | Request::CreateIndex { collection, .. } => {
@@ -390,7 +386,6 @@ impl Request {
     }
 }
 
-// Runs a write with the whole database to itself, and compacts the log if it wants it.
 #[cfg(test)]
 pub fn write(db: &mut Database, request: Request) -> Document {
     if let Some(collection) = request.creates() {
@@ -432,8 +427,7 @@ pub fn write_exclusive(db: &mut Database, request: Request) -> Document {
     }
 }
 
-// The writes to one collection, which can run while others do. The collection has to be
-// there already if the request is one that `creates` it.
+// the writes to one collection, which can run while others do. The collection has to exist if the request `creates` it
 pub fn write_shared(db: &Database, request: Request) -> Document {
     let result = match request {
         Request::Insert { collection, doc } => {
@@ -489,7 +483,6 @@ pub fn authenticated() -> Document {
     ok("authenticated", Value::Bool(true))
 }
 
-// a message of the login with a name and a password
 pub fn scram_reply(payload: &str) -> Document {
     ok("payload", Value::String(payload.to_string()))
 }
@@ -1016,7 +1009,6 @@ mod tests {
         );
 
         let cases: Vec<(&str, String)> = vec![
-            // the request itself is wrong
             ("bad_request", String::from("not json")),
             ("bad_request", String::from("[]")),
             ("bad_request", String::from(r#"{"collection":"users"}"#)),
@@ -1026,7 +1018,6 @@ mod tests {
             ("bad_request", String::from(r#"{"cmd":"find","collection":"users","sort":{"a":2}}"#)),
             ("bad_request", String::from(r#"{"cmd":"delete","collection":"users"}"#)),
             ("bad_request", String::from(r#"{"cmd":"get","collection":"users","id":"nope"}"#)),
-            // it is well formed but can't be done
             (
                 "invalid",
                 String::from(r#"{"cmd":"find","collection":"users","filter":{"$nope":1}}"#),
@@ -1057,9 +1048,7 @@ mod tests {
             ),
             ("invalid", String::from(r#"{"cmd":"createIndex","collection":"users","field":"$x"}"#)),
             ("invalid", String::from(r#"{"cmd":"compact"}"#)),
-            // taken
             ("duplicate", taken),
-            // too much
             ("limit", deep)
         ];
         for (code, line) in cases {
@@ -1199,7 +1188,6 @@ mod tests {
             let reply = run(&mut db, line);
             assert!(!succeeded(&reply), "{}", line);
         }
-        // and nothing was changed by the refused ones
         let found = run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"g":[1,7,0]}}"#);
         assert!(matches!(found.fields.get("count"), Some(Value::Int(1))));
     }
@@ -1338,7 +1326,6 @@ mod tests {
             docs[0].contains(r#""n":1"#) && docs[0].contains("$oid") && !docs[0].contains("secret")
         );
 
-        // none is the whole document, and so is an empty one
         for extra in ["", r#","projection":{}"#] {
             let line = format!(r#"{{"cmd":"find","collection":"c","filter":{{"n":1}}{}}}"#, extra);
             let docs = found_docs(&run(&mut db, &line));

@@ -7,9 +7,7 @@ use std::time::{ SystemTime, UNIX_EPOCH };
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-// Where the counter starts. The same process id can come back after a restart,
-// in the same second, so it can't start at 0 every time. The standard library
-// seeds `RandomState` from the operating system.
+// a restarted process can get the same pid in the same second, so the counter starts at random
 fn counter_start() -> u32 {
     static START: OnceLock<u32> = OnceLock::new();
     *START.get_or_init(|| RandomState::new().build_hasher().finish() as u32)

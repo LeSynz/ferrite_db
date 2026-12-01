@@ -93,17 +93,15 @@ fn write_document(out: &mut String, doc: &Document) {
     out.push('}');
 }
 
-// Deeper than this and the parser's recursion could overflow the stack.
+// deeper than this could overflow the parser's stack
 pub const MAX_DEPTH: usize = 100;
 
-// Every value takes memory, a 16 MiB line of [1,1,1,...] is eight million of them and
-// grew to over a gigabyte once parsed, copied for the log and written out. So the
-// count is limited as well as the length.
+// a 16 MiB line of [1,1,1,...] is eight million values and grew past a gigabyte once
+// parsed, so the count is limited as well as the length
 pub const MAX_VALUES: usize = 1_000_000;
 
-// A stored document sits inside a log entry ({"doc": ...}), so it can be one level less
-// than the parser allows. A document that is deeper than this could be written to the
-// log and then not be read back.
+// a stored document sits in a log entry, so it can be one level less, or it could be
+// written to the log and not read back
 pub const MAX_DOC_DEPTH: usize = MAX_DEPTH - 1;
 
 pub fn from_json(text: &str) -> Result<Value, Error> {
@@ -375,7 +373,7 @@ impl Parser<'_> {
     }
 }
 
-// {"$oid": "..."} is an id and {"$date": milliseconds} a date, as written by to_json
+// {"$oid": "..."} is an id and {"$date": milliseconds} a date, as to_json writes them
 fn object_id_or_document(doc: Document) -> Value {
     if doc.fields.len() == 1 {
         match (doc.fields.get("$oid"), doc.fields.get("$date")) {
@@ -522,7 +520,6 @@ mod tests {
         assert!(from_json(&docs(MAX_DEPTH)).is_ok());
         assert!(from_json(&docs(MAX_DEPTH + 1)).is_err());
 
-        // would overflow the stack without a limit
         assert!(from_json(&"[".repeat(1_000_000)).is_err());
         assert!(from_json(&"{\"a\":".repeat(1_000_000)).is_err());
     }
@@ -598,7 +595,6 @@ mod tests {
         assert!(matches!(from_json("-9223372036854775808"), Ok(Value::Int(i64::MIN))));
         // 1e-400 is zero, which is a number
         assert!(matches!(from_json("1e-400"), Ok(Value::Float(n)) if n == 0.0));
-        // and inside a document, an array
         assert!(from_json(r#"{"x":1e400}"#).is_err());
         assert!(from_json("[1, 2, 1e400]").is_err());
     }
@@ -614,16 +610,13 @@ mod tests {
     #[test]
     fn a_request_can_only_hold_so_many_values() {
         let many = |n: usize| format!("[{}]", vec!["1"; n].join(","));
-        // the array is a value too
         assert!(from_json(&many(MAX_VALUES - 1)).is_ok());
         let error = from_json(&many(MAX_VALUES)).err().unwrap();
         assert!(matches!(error, Error::Limit(_)));
         assert!(from_json(&many(MAX_VALUES + 1000)).is_err());
 
-        // documents count their values, and the keys come with them
         let fields: Vec<String> = (0..MAX_VALUES).map(|i| format!("\"k{}\":1", i)).collect();
         assert!(from_json(&format!("{{{}}}", fields.join(","))).is_err());
-        // nested ones count together
         let half = vec!["1"; MAX_VALUES / 2].join(",");
         assert!(from_json(&format!("[[{}],[{}],[{}]]", half, half, half)).is_err());
     }

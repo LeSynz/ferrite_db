@@ -34,7 +34,6 @@ impl Value {
         }
     }
 
-    // see Document::check_names
     pub fn check_names(&self) -> Result<(), Error> {
         match self {
             Value::Document(doc) => doc.check_names(),
@@ -43,9 +42,8 @@ impl Value {
         }
     }
 
-    // Where a value goes when sorting. Unlike `compare` every pair has an answer:
-    // null, numbers, strings, documents, arrays, ids, bools, dates, in that order, and
-    // NaN before every other number.
+    // every pair has an answer, unlike `compare`: null, numbers, strings, documents, arrays, ids,
+    // bools, dates, with NaN before every other number
     pub fn sort_cmp(&self, other: &Value) -> Ordering {
         let (a, b) = (self.sort_rank(), other.sort_rank());
         if a != b {
@@ -67,7 +65,6 @@ impl Value {
                 a.len().cmp(&b.len())
             }
             (Value::Document(a), Value::Document(b)) => {
-                // fields have no order of their own, so go through them by name
                 let (mut a, mut b): (Vec<_>, Vec<_>) = (
                     a.fields.iter().collect(),
                     b.fields.iter().collect(),
@@ -92,9 +89,8 @@ impl Value {
         }
     }
 
-    // What a sort on a field looks at, as MongoDB does it: an array stands for its smallest
-    // element going up and its largest going down, and an empty one for nothing, which
-    // comes before null. Anything else is itself. A nested array is an element like any other.
+    // as MongoDB does it: an array stands for its smallest element going up and its largest
+    // going down, an empty one for nothing, which is before null
     pub fn sort_key(&self, descending: bool) -> Option<&Value> {
         let Value::Array(items) = self else {
             return Some(self);
@@ -123,8 +119,7 @@ impl Value {
         matches!(self, Value::Float(n) if n.is_nan())
     }
 
-    // unlike ==, Int(1) equals Float(1.0)
-    // Goes into arrays and documents, so [1] equals [1.0] and {"a": 1} equals {"a": 1.0}.
+    // Int(1) equals Float(1.0), unlike ==, also inside arrays and documents
     pub fn equals(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Array(a), Value::Array(b)) => {
@@ -146,8 +141,7 @@ impl Value {
         }
     }
 
-    // How many arrays and documents are inside each other here: 0 for a plain value,
-    // 1 for an empty array, 2 for an array that has an array in it.
+    // how deep arrays and documents sit in each other: 0 for a plain value, 1 for an empty array
     pub fn depth(&self) -> usize {
         match self {
             Value::Array(items) => 1 + items.iter().map(Value::depth).max().unwrap_or(0),
@@ -157,8 +151,7 @@ impl Value {
     }
 }
 
-// The exact answer, not the one from turning the integer into an f64, which
-// rounds above 2^53 and would make Int(2^53 + 1) equal Float(2^53).
+// exact, since turning the integer into an f64 rounds above 2^53
 fn int_float(i: i64, f: f64) -> Option<Ordering> {
     if f.is_nan() {
         return None;
@@ -188,7 +181,6 @@ mod tests {
         Value::String(text.to_string())
     }
 
-    // every kind of value, a few of each, in the order sort_cmp should give
     fn in_order() -> Vec<Value> {
         let doc = |pairs: Vec<(&str, Value)>| Value::Document(Document::from_pairs(pairs));
         vec![
@@ -240,7 +232,7 @@ mod tests {
 
     #[test]
     fn sort_cmp_is_a_total_order() {
-        // sorting with a comparison that is not one can panic
+        // sorting with a comparison that is not a total order can panic
         let mut values = in_order();
         values.push(Value::Float(TWO_53 as f64));
         values.push(Value::Int(1));
@@ -338,11 +330,9 @@ mod tests {
                 &doc(vec![("a", Value::Int(1)), ("b", Value::Null)])
             )
         );
-        // as deep as it goes
         let deep = |n: Value| doc(vec![("x", list(vec![doc(vec![("y", n)])]))]);
         assert!(deep(Value::Int(2)).equals(&deep(Value::Float(2.0))));
         assert!(!deep(Value::Int(2)).equals(&deep(Value::Float(2.5))));
-        // and the same two values are the same for sorting
         assert_eq!(deep(Value::Int(2)).sort_cmp(&deep(Value::Float(2.0))), Ordering::Equal);
         // not a number, so not equal to itself, as before
         assert!(!list(vec![Value::Float(f64::NAN)]).equals(&list(vec![Value::Float(f64::NAN)])));

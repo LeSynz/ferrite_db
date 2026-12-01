@@ -6,23 +6,18 @@ use regex::{ Regex, RegexBuilder };
 
 use crate::error::Error;
 
-// A pattern is user input run against every document, so it is bounded: how long it
-// is, and how big the matcher built from it gets. The regex crate matches in time
-// proportional to the text, however the pattern is written, so there is no pattern
-// that makes a match run for ever.
+// a pattern is user input run on every document, so its length and compiled size are bounded
 const MAX_PATTERN: usize = 4096;
 const MAX_SIZE: usize = 1 << 20;
 const CACHE_MAX: usize = 64;
 
-// options, then pattern. A scan asks for the same one for every document, and building
-// a matcher takes far longer than using one. Per thread, which is per connection.
+// per thread, since a scan asks for the same pattern for every document
 type Cache = HashMap<String, HashMap<String, Arc<Regex>>>;
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
 }
 
-// Only these, as in MongoDB: i, m, s, x
 pub fn check_options(options: &str) -> Result<(), Error> {
     if options.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
         return Ok(());
@@ -118,7 +113,6 @@ mod tests {
     fn a_pattern_has_a_size_and_a_length_limit() {
         assert!(compile(&"a".repeat(MAX_PATTERN), "").is_ok());
         assert!(matches!(compile(&"a".repeat(MAX_PATTERN + 1), ""), Err(Error::Limit(_))));
-        // small to write and huge to build
         assert!(compile("(\\w{100}){100}", "").is_err());
         assert!(compile("\\p{L}{1000}", "").is_err());
     }

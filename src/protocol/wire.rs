@@ -2,17 +2,14 @@ use crate::document::document::Document;
 use crate::error::Error;
 use crate::storage::binary::{ Reader, put_document };
 
-// A connection that starts with these bytes speaks binary, anything else is JSON lines.
-// 0xFE is never in UTF-8 text, so it can't be the start of a JSON request, and a browser
-// can't be made to send it first.
+// 0xFE is never in UTF-8, so it can't start a JSON request
 pub const MAGIC: [u8; 4] = [0xfe, b'f', b'r', b'1'];
 
-// After the magic, each message in either direction is the length of the document as a
-// u32 and then the document, in the encoding of the log (`storage::binary`).
+// each message is a u32 length and then a document, in the encoding of the log
 pub fn decode(bytes: &[u8]) -> Result<Document, Error> {
     let mut reader = Reader::for_wire(bytes);
     let doc = reader.document().and_then(|doc| reader.finish().map(|_| doc));
-    // the reader says "storage" for bytes that are wrong, here they are the client's
+    // the reader says storage for bad bytes, here they are the client's
     doc.map_err(|e| {
         match e {
             Error::Storage(message) => Error::bad_request(message),
@@ -21,7 +18,6 @@ pub fn decode(bytes: &[u8]) -> Result<Document, Error> {
     })
 }
 
-// the message as it goes on the wire, length first
 pub fn encode(doc: &Document) -> Vec<u8> {
     let mut out = vec![0u8; 4];
     put_document(&mut out, doc);
@@ -67,7 +63,6 @@ mod tests {
         let good = encode(&doc("a", Value::Int(1)));
         let body = &good[4..];
 
-        // cut short, empty, extra bytes after the end, a type that doesn't exist
         let mut extra = body.to_vec();
         extra.push(0);
         let mut unknown = body.to_vec();
@@ -89,7 +84,6 @@ mod tests {
 
     #[test]
     fn a_request_can_only_hold_so_many_values() {
-        // one byte each, and 32 in memory
         let many = Value::Array(vec![Value::Null; crate::document::json::MAX_VALUES + 1]);
         let bytes = encode(&doc("a", many));
         assert_eq!(code(decode(&bytes[4..])), "limit");

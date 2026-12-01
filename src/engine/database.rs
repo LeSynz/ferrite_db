@@ -24,9 +24,8 @@ use crate::users::{ check_name, Role, User };
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
 
-// A thread that panics with one of these held poisons it. What is behind them is not
-// left half changed by that in any way that matters more than the panic did, so the
-// others go on, as with the lock around the whole database.
+// a panic with one of these held poisons it, but what is behind them isn't left half changed in a way that
+// matters, so the others go on, as with the lock around the whole database
 fn reading<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -39,15 +38,11 @@ fn logging(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
     log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-// Everything a change to one collection needs is behind that collection's own lock, so a
-// scan of one collection doesn't hold up another. A `&self` method (`insert_in` and the
-// others ending in `_in`, `find_with`, `count`) takes the lock of the collection it is
-// about, and many threads can be in them at once. What changes the set of collections,
-// the users or the whole log (`ensure_collection`, the user methods, `compact`) takes
-// `&mut self`, which for the server is the lock around the whole database. The log has
-// one lock of its own, and is the last one taken, so there is no order that deadlocks.
-// The methods without `_in` that take `&mut self` do both, for a caller with the whole
-// database to itself, and are what the tests use.
+// a change to one collection is behind that collection's own lock, so a scan of one doesn't hold up another. The
+// `&self` methods (`_in`, `find_with`, `count`) take the lock of their collection. What changes the set of collections,
+// the users or the whole log takes `&mut self`, which for the server is the lock around the whole database. The log
+// has a lock of its own, taken last, so no order deadlocks. The `&mut self` methods without `_in` do both, for a
+// caller with the whole database to itself, which is the tests
 pub struct Database {
     collections: HashMap<String, RwLock<Collection>>,
     users: HashMap<String, User>,
@@ -127,8 +122,7 @@ impl Database {
         self.log.as_ref().and_then(|log| logging(log).durable())
     }
 
-    // A log that has stopped taking writes means no more changes, not changes that live
-    // in memory only. What is in memory is still there to read until a restart.
+    // a log that has stopped taking writes means no more changes. What is in memory can still be read until a restart
     fn writable(&self) -> Result<(), Error> {
         match &self.log {
             Some(log) => logging(log).healthy(),
@@ -148,9 +142,8 @@ impl Database {
         Ok(())
     }
 
-    // apply first, log after, so failed changes never reach the log. Called with the lock
-    // of the collection held, so the entries of one collection are in the order it was
-    // changed in, which is all that a replay needs.
+    // apply first, log after, so failed changes never reach the log. Called with the collection's lock held, so its
+    // entries are in the order it was changed in, which is all a replay needs
     fn log(&self, entry: Entry) -> Result<(), Error> {
         match &self.log {
             Some(log) => logging(log).append(&entry),
@@ -158,8 +151,7 @@ impl Database {
         }
     }
 
-    // Whether the log is long enough, and mostly entries that a later one made pointless,
-    // to be rewritten. Most calls end at the first check.
+    // whether the log is long enough, and mostly entries a later one made pointless, to be rewritten
     pub fn wants_compaction(&self) -> bool {
         let Some(log) = &self.log else {
             return false;
@@ -196,8 +188,7 @@ impl Database {
         }
     }
 
-    // Rewrites the log as one entry per document and index. Holds up everything
-    // while it runs, for as long as it takes to write every document.
+    // rewrites the log as one entry per document and index, holding up everything while it runs
     pub fn compact(&mut self) -> Result<(), Error> {
         let Some(log) = &mut self.log else {
             return Err(Error::invalid("database has no log"));
@@ -230,7 +221,6 @@ impl Database {
         self.users.get(name)
     }
 
-    // by name
     pub fn users(&self) -> Vec<(&str, Role)> {
         let mut users: Vec<_> = self.users
             .iter()
@@ -250,8 +240,7 @@ impl Database {
         self.log(Entry::PutUser { name: name.to_string(), user })
     }
 
-    // `keys` has the new password in it, as a user that has some role. Only its keys are
-    // taken, the role is what `role` says, or what the user had.
+    // `keys` has the new password in a user with some role, only its keys are taken. The role is `role`, or what the user had
     pub fn update_user(
         &mut self,
         name: &str,
@@ -280,8 +269,7 @@ impl Database {
         self.collections.contains_key(name)
     }
 
-    // Collections are made on first use, and only here, so the others can look one up without
-    // anything else being able to change the map under them.
+    // collections are made on first use, and only here, so the others can look one up without the map changing under them
     pub fn ensure_collection(&mut self, name: &str) {
         self.collection(name);
     }
@@ -304,7 +292,6 @@ impl Database {
         Ok(id)
     }
 
-    // Changes every match, or the first `limit` of them. Returns how many.
     pub fn update_in(
         &self,
         collection: &str,
@@ -341,9 +328,8 @@ impl Database {
         Ok(ids.len())
     }
 
-    // The document an update makes when nothing matched, from the equalities in the filter
-    // and then the update, with $setOnInsert. It is inserted, and that is what is logged,
-    // so a replay needs neither the filter nor the update.
+    // the document an update makes when nothing matched, from the equalities of the filter and the update with
+    // $setOnInsert. It is inserted and that is what is logged, so a replay needs neither
     pub fn upsert_in(
         &self,
         collection: &str,
@@ -372,7 +358,6 @@ impl Database {
         Ok(true)
     }
 
-    // Removes every match, or the first `limit` of them. Returns how many.
     pub fn delete_many_in(
         &self,
         collection: &str,
@@ -417,8 +402,8 @@ impl Database {
         }
     }
 
-    // `f` is given the document while the collection is locked, and what it gives back is
-    // what is kept, so a reply is built without copying the whole document first.
+    // `f` gets the document while the collection is locked and gives back what is kept, so a reply is built without
+    // copying the whole document first
     pub fn get_with<R>(
         &self,
         collection: &str,
@@ -475,8 +460,8 @@ impl Database {
         self.compact_retry_at.load(Ordering::Relaxed)
     }
 
-    // What follows is for a caller that has the whole database to itself, which is the
-    // tests. It makes the collection if it needs one, and compacts if the log wants it.
+    // what follows is for a caller with the whole database to itself, which is the tests. It makes the collection if
+    // it needs one and compacts if the log wants it
 
     #[cfg(test)]
     pub fn insert(&mut self, collection: &str, doc: Document) -> Result<ObjectId, Error> {
@@ -540,9 +525,8 @@ impl Database {
     }
 }
 
-// What is logged for an update with a limit: the ids, since which documents a limit picks
-// is not repeatable. With the positional $ the filter is needed as well, for it says which
-// element is meant, so it is kept next to the ids.
+// what is logged for an update with a limit: the ids, since which documents a limit picks isn't repeatable. With the
+// positional $ the filter is kept too, since it says which element is meant
 fn logged_filter(ids: &[ObjectId], filter: &Document, with_filter: bool) -> Document {
     let mut logged = ids_filter(ids);
     if !with_filter {

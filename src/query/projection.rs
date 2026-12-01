@@ -4,27 +4,20 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// Which fields of a document a find gives back, as in MongoDB. {"name": 1, "address.city": 1}
-// gives only those (and _id), {"password": 0} gives all but those. The two can't be mixed,
-// except that _id can be left out of the first with "_id": 0. A path goes into documents,
-// and into the documents in arrays, which are projected one by one.
-//
-// {"tags": {"$slice": 3}} gives the first 3 elements of an array, -3 the last 3, and
-// [skip, n] gives n of them after the first skip (counted from the end if it is negative).
-// It goes with either kind, and alone it gives the whole document with that array cut down.
+// which fields a find gives back, as in MongoDB: {"name": 1, "address.city": 1} gives only those (and _id),
+// {"password": 0} all but those. They can't be mixed, except _id: 0 in the first. A path goes into documents and
+// the documents of arrays. {"tags": {"$slice": 3}} is the first 3 elements, -3 the last 3, [skip, n] n after the
+// first skip. It goes with either kind, and alone it gives the whole document with that array cut down
 
 #[derive(Default)]
 struct Node {
-    // the whole value at this name, not only some of what is in it
     leaf: bool,
-    // a $slice here, which is also the end of the path
     slice: Option<Slice>,
     children: HashMap<String, Node>,
 }
 
 #[derive(Clone, Copy)]
 struct Slice {
-    // from the start, or from the end if it is negative
     skip: i64,
     count: usize,
 }
@@ -208,9 +201,8 @@ fn include_document(doc: &Document, node: &Node) -> Document {
     out
 }
 
-// What is left of a value when only some of what is in it is wanted: a document is
-// cut down, an array is cut down element by element, and anything else has nothing in
-// it to want, so it is left out.
+// what is left of a value when only some of it is wanted: a document or array is cut down,
+// anything else has nothing to want and is left out
 fn include_value(value: &Value, node: &Node) -> Option<Value> {
     match value {
         Value::Document(doc) => Some(Value::Document(include_document(doc, node))),
@@ -251,7 +243,6 @@ fn exclude_document(doc: &Document, node: &Node) -> Document {
     out
 }
 
-// an array cut down, and anything else as it is
 fn sliced(value: &Value, slice: &Slice) -> Value {
     match value {
         Value::Array(items) => Value::Array(slice.apply(items)),
@@ -298,7 +289,6 @@ mod tests {
         assert_eq!(project(r#"{"name":1,"age":true}"#, DOC), r#"{"_id":1,"age":30,"name":"Sam"}"#);
         assert_eq!(project(r#"{"name":1,"_id":0}"#, DOC), r#"{"name":"Sam"}"#);
         assert_eq!(project(r#"{"name":5,"age":0.5}"#, DOC), r#"{"_id":1,"age":30,"name":"Sam"}"#);
-        // one that is not there is not made up
         assert_eq!(project(r#"{"nothing":1}"#, DOC), r#"{"_id":1}"#);
         assert_eq!(project(r#"{"_id":1}"#, DOC), r#"{"_id":1}"#);
         assert_eq!(project(r#"{"tags":1}"#, DOC), r#"{"_id":1,"tags":["a","b"]}"#);
@@ -343,7 +333,6 @@ mod tests {
             project(r#"{"name.first":0,"address":0,"items":0,"tags":0}"#, DOC),
             r#"{"_id":1,"age":30,"name":"Sam"}"#
         );
-        // and one that goes into a document that doesn't have it leaves an empty one
         assert_eq!(project(r#"{"address.nothing":1}"#, DOC), r#"{"_id":1,"address":{}}"#);
         assert_eq!(project(r#"{"_id.x":1}"#, r#"{"_id":{"x":1,"y":2}}"#), r#"{"_id":{"x":1}}"#);
     }
@@ -358,7 +347,6 @@ mod tests {
             project(r#"{"items.v":0,"address":0,"tags":0,"name":0,"age":0,"_id":0}"#, DOC),
             r#"{"items":[{"k":1},{"k":2},5,[{"k":3}]]}"#
         );
-        // the scalars of an array have nothing to take a field from
         assert_eq!(project(r#"{"tags.x":1,"_id":0}"#, DOC), r#"{"tags":[]}"#);
         assert_eq!(
             project(r#"{"tags.x":0,"_id":0,"address":0,"items":0,"name":0,"age":0}"#, DOC),
@@ -409,7 +397,6 @@ mod tests {
         ] {
             assert!(Projection::parse(&json(spec)).is_err(), "{}", spec);
         }
-        // _id may be left out of what is left in, and may be asked for either way
         for spec in [
             r#"{"a":1,"_id":0}"#,
             r#"{"a":1,"_id":1}"#,
@@ -426,7 +413,6 @@ mod tests {
     fn slice_cuts_an_array_down() {
         let doc = r#"{"_id":1,"name":"Sam","t":[1,2,3,4,5],"o":{"t":[1,2,3]},"s":"text"}"#;
         let cut = |spec: &str| project(spec, doc);
-        // first n, last n
         assert_eq!(
             cut(r#"{"t":{"$slice":2}}"#),
             r#"{"_id":1,"name":"Sam","o":{"t":[1,2,3]},"s":"text","t":[1,2]}"#
@@ -447,19 +433,15 @@ mod tests {
             cut(r#"{"t":{"$slice":-99}}"#),
             r#"{"_id":1,"name":"Sam","o":{"t":[1,2,3]},"s":"text","t":[1,2,3,4,5]}"#
         );
-        // skip and count
         assert_eq!(cut(r#"{"t":{"$slice":[1,2]}}"#).contains(r#""t":[2,3]"#), true);
         assert_eq!(cut(r#"{"t":{"$slice":[-2,5]}}"#).contains(r#""t":[4,5]"#), true);
         assert_eq!(cut(r#"{"t":{"$slice":[-99,2]}}"#).contains(r#""t":[1,2]"#), true);
         assert_eq!(cut(r#"{"t":{"$slice":[99,2]}}"#).contains(r#""t":[]"#), true);
         assert_eq!(cut(r#"{"t":{"$slice":[3,99]}}"#).contains(r#""t":[4,5]"#), true);
-        // inside a document, and next to a field that is not an array
         assert_eq!(cut(r#"{"o.t":{"$slice":1}}"#).contains(r#""o":{"t":[1]}"#), true);
         assert_eq!(cut(r#"{"s":{"$slice":1}}"#).contains(r#""s":"text""#), true);
         assert_eq!(cut(r#"{"nothing":{"$slice":1}}"#).contains("nothing"), false);
-        // with fields to leave out, the others are all kept
         assert_eq!(cut(r#"{"name":0,"o":0,"t":{"$slice":1}}"#), r#"{"_id":1,"s":"text","t":[1]}"#);
-        // with fields to leave in, the sliced one is one of them
         assert_eq!(cut(r#"{"name":1,"t":{"$slice":2}}"#), r#"{"_id":1,"name":"Sam","t":[1,2]}"#);
         assert_eq!(
             cut(r#"{"t":{"$slice":2},"_id":0,"name":1,"o.t":{"$slice":-1}}"#),
@@ -467,7 +449,6 @@ mod tests {
         );
         // _id for itself, and a slice, is both
         assert_eq!(cut(r#"{"_id":0,"t":{"$slice":1}}"#).contains("_id"), false);
-        // in the documents of an array
         let items = r#"{"_id":1,"items":[{"k":1,"t":[1,2,3]},{"k":2,"t":[4,5]}]}"#;
         assert_eq!(
             project(r#"{"items.t":{"$slice":1},"_id":0}"#, items),

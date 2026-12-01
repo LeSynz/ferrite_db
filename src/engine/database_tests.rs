@@ -222,7 +222,6 @@ fn compact_shrinks_the_log_and_keeps_the_data() {
         let before = file_len(&path);
         db.compact().unwrap();
         assert!(file_len(&path) < before);
-        // one insert and one index
         assert_eq!(db.log_len(), 2);
     }
 
@@ -311,7 +310,6 @@ fn a_log_that_grew_too_big_is_compacted_on_open() {
         churn(&mut db, 30);
     }
 
-    // the first open sees 31 entries for one document
     let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(db.log_len(), 31);
     db.compact_min = 10;
@@ -632,7 +630,6 @@ fn a_document_as_deep_as_is_allowed_survives_compaction_and_reopening() {
             db.update("c", &Document::new(), &set(&deepest, Value::Int(1)), None).unwrap(),
             1
         );
-        // the log has to be able to hold it as an insert
         db.compact().unwrap();
     }
 
@@ -676,7 +673,6 @@ fn an_update_on_a_collection_that_is_not_there_makes_nothing_and_still_checks() 
     assert!(db.find("ghost", &bad_filter, &FindOptions::default()).is_err());
     assert!(db.collections.is_empty());
 
-    // and on one that is there, with nothing that matches
     db.insert("real", Document::new()).unwrap();
     let none = Document::from_pairs(vec![("a", Value::Int(99))]);
     assert!(db.update("real", &none, &bad_update, None).is_err());
@@ -721,7 +717,6 @@ fn updates_with_several_operators_replay_to_the_same_documents() {
     }
 }
 
-// the whole collection as sorted JSON, without the generated ids
 fn ages_json(db: &Database) -> Vec<String> {
     let mut all: Vec<String> = db
         .find("c", &Document::new(), &FindOptions::default())
@@ -764,10 +759,8 @@ fn after_a_write_to_the_log_fails_no_more_changes_are_taken() {
         db.log_mut().fail_next_write_after(9);
         let error = db.insert("users", person(2)).unwrap_err();
         assert!(matches!(error, Error::Storage(_)));
-        // that one is in memory, and not in the log
         assert_eq!(count(&db, "users"), 2);
 
-        // from here on nothing is applied, whichever way it is asked
         let before = count(&db, "users");
         let any = Document::new();
         for result in [
@@ -784,11 +777,9 @@ fn after_a_write_to_the_log_fails_no_more_changes_are_taken() {
         }
         assert_eq!(count(&db, "users"), before);
         assert_eq!(ages(&db), vec![1, 2]);
-        // reading goes on
         assert_eq!(db.find("users", &age_over(1), &FindOptions::default()).unwrap().len(), 1);
     }
 
-    // and what a restart reads is what was really written
     let db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(ages(&db), vec![1]);
 
@@ -813,10 +804,8 @@ fn a_compaction_that_fails_waits_before_it_tries_again() {
         let first = db.retry_at();
         assert!(first >= 6, "no try was made");
 
-        // these writes are short of where the next try is, and would each have tried again
         churn(&mut db, 2);
         assert_eq!(db.retry_at(), first);
-        // and past it there is one more try, which fails and moves the next one on
         churn(&mut db, 4);
         assert!(db.retry_at() > first);
         assert_eq!(ages(&db), vec![15]);
@@ -869,7 +858,6 @@ fn users_are_made_changed_and_dropped() {
         assert!(db.create_user(bad, user(Role::Read)).is_err(), "{:?}", bad);
     }
 
-    // a role alone keeps the keys, a password alone keeps the role
     let before = db.user("bob").unwrap().clone();
     db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
     let after = db.user("bob").unwrap();
@@ -1035,7 +1023,6 @@ fn a_time_from_current_date_is_the_same_after_a_restart() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     let db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(seen(&db), first);
-    // and it can be looked up and sorted, by the index
     let by_date = json(&format!(r#"{{"seen":{{"$date":{}}}}}"#, first));
     assert_eq!(db.count("c", &by_date).unwrap(), 1);
     let mut options = FindOptions::default();
@@ -1166,7 +1153,6 @@ fn a_collection_that_is_busy_does_not_hold_up_another() {
     db.insert("free", json(r#"{"a":1}"#)).unwrap();
     let db = std::sync::Arc::new(db);
 
-    // somebody is in the middle of changing `busy`
     let held = writing(db.cell("busy").unwrap());
 
     let other = std::sync::Arc::clone(&db);
@@ -1180,7 +1166,6 @@ fn a_collection_that_is_busy_does_not_hold_up_another() {
         assert!(matches!(found[0].get_path("a"), Some(Value::Int(11))));
     });
 
-    // and `busy` itself has to wait, for reading as well as writing, until it is let go
     let waiting = std::sync::Arc::clone(&db);
     let (started, running) = std::sync::mpsc::channel();
     let (done, finished) = std::sync::mpsc::channel();
@@ -1279,7 +1264,6 @@ fn many_threads_changing_collections_at_once_lose_nothing_and_the_log_replays_th
             .map(|name| count(&db, name))
             .sum();
         assert_eq!(kept, threads * per_thread - (threads * per_thread) / 3);
-        // the rewriting really happened
         assert!(db.log_len() < threads * per_thread * 2);
     }
 

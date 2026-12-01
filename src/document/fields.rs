@@ -5,13 +5,11 @@ use std::{ slice, vec };
 
 use super::value::Value;
 
-// Field names are shared between documents, since nearly every document in a
-// collection has the same few.
+// shared between documents, since nearly all of them have the same few
 pub type Name = Arc<str>;
 
-// Up to this many fields a plain list is smaller and quicker than a hash map. A
-// document with more switches to a map, so that a big one doesn't make every
-// lookup a walk down the whole list.
+// a plain list is smaller and quicker up to this many fields, then a map, so a big
+// document doesn't make every lookup a walk
 const LIST_MAX: usize = 24;
 
 #[derive(Clone)]
@@ -70,7 +68,6 @@ impl Fields {
         self.get(name).is_some()
     }
 
-    // Sets a field and gives back the value it had, if any.
     pub fn insert(&mut self, name: impl Into<Name>, value: Value) -> Option<Value> {
         let name = name.into();
         match self {
@@ -129,9 +126,8 @@ impl Fields {
         }
     }
 
-    // Makes names that read the same into one allocation, through `known`, which has
-    // the names seen so far. It stops taking new names at `limit`, so documents with
-    // endless different names can't make it grow for good.
+    // makes equal names one allocation through `known`, and stops adding at `limit` so endless
+    // new names can't make it grow for good
     pub fn share_names(&mut self, known: &mut HashSet<Name>, limit: usize) {
         match self {
             Fields::List(list) => {
@@ -156,7 +152,6 @@ impl Fields {
         }
     }
 
-    // gives back the room that growing left unused
     pub fn shrink_to_fit(&mut self) {
         if let Fields::List(list) = self {
             list.shrink_to_fit();
@@ -182,7 +177,6 @@ impl Default for Fields {
     }
 }
 
-// the same fields in any order are equal
 impl PartialEq for Fields {
     fn eq(&self, other: &Fields) -> bool {
         self.len() == other.len() && self.iter().all(|(name, value)| other.get(name) == Some(value))
@@ -207,8 +201,7 @@ impl<N: Into<Name>> FromIterator<(N, Value)> for Fields {
     }
 }
 
-// names come out as plain text, so the code that reads fields doesn't need to
-// know they are shared
+// names come out as plain text, so readers don't need to know they are shared
 pub enum Iter<'a> {
     List(slice::Iter<'a, (Name, Value)>),
     Map(hash_map::Iter<'a, Name, Value>),
@@ -300,7 +293,6 @@ mod tests {
             f.insert(format!("f{}", i), n(i as i64));
         }
         assert!(!is_map(&f));
-        // replacing a field of a full list does not move it
         f.insert("f0", n(100));
         assert!(!is_map(&f));
 

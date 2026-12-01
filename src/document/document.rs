@@ -21,8 +21,7 @@ impl Document {
         }
     }
 
-    // "address.city" is the city field of the address document, and "scores.0"
-    // the first of the scores. One value, or none.
+    // "address.city" is the city of the address document, "scores.0" the first score. One value or none
     pub fn get_path(&self, path: &str) -> Option<&Value> {
         let mut parts = path.split('.');
         let mut current = self.fields.get(parts.next()?)?;
@@ -38,7 +37,6 @@ impl Document {
         Some(current)
     }
 
-    // like get_path, to change what it finds
     pub fn get_path_mut(&mut self, path: &str) -> Option<&mut Value> {
         let mut parts = path.split('.');
         let mut current = self.fields.get_mut(parts.next()?)?;
@@ -54,8 +52,7 @@ impl Document {
         Some(current)
     }
 
-    // Takes a field away, if it is there. A position in an array becomes null instead,
-    // as in MongoDB, so that the others stay where they are.
+    // a position in an array becomes null, as in MongoDB, so the others stay where they are
     pub fn remove_path(&mut self, path: &str) {
         let Some((parent, last)) = path.rsplit_once('.') else {
             self.fields.remove(path);
@@ -74,9 +71,8 @@ impl Document {
         }
     }
 
-    // Every value a path leads to, for filters. Where the path goes into an
-    // array it follows the position, if the part is a number, and also every
-    // element that is a document: "items.price" is the price of every item.
+    // every value a path leads to. Through an array it follows a number as a position and also every
+    // element that is a document: "items.price" is the price of every item
     pub fn resolve(&self, path: &str) -> Vec<&Value> {
         let parts: Vec<&str> = path.split('.').collect();
         let mut found = Vec::new();
@@ -88,8 +84,7 @@ impl Document {
         found
     }
 
-    // The same values as `resolve`, handed to `f`. Without an array on the way,
-    // which is nearly always, there is one value or none and nothing is allocated.
+    // the same values as `resolve`, without allocating when there is no array on the way
     pub fn with_values<R>(&self, path: &str, f: impl FnOnce(&[&Value]) -> R) -> R {
         let mut parts = path.split('.');
         let Some(mut current) = parts.next().and_then(|first| self.fields.get(first)) else {
@@ -115,16 +110,14 @@ impl Document {
         f(&[current])
     }
 
-    // Makes the documents on the way if they are not there. Fails if one of
-    // them is something else, a number for instance. A number goes to that
-    // position in an array, or adds to its end.
+    // makes the documents on the way and fails if one is something else. A number goes to that
+    // position in an array, or adds to its end
     pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), Error> {
         if path.split('.').any(bad_field_name) {
             return Err(Error::invalid(format!("{:?} is not a field name", path)));
         }
 
-        // the value ends up inside as many arrays and documents as the path has parts,
-        // so this is also what keeps the recursion below small
+        // the depth is the number of parts, which keeps the recursion below small
         let parts: Vec<&str> = path.split('.').collect();
         if parts.len() + value.depth() > MAX_DOC_DEPTH {
             return Err(Error::limit(format!("{:?} would nest the document too deeply", path)));
@@ -132,8 +125,7 @@ impl Document {
         set_in_document(self, &parts, value, path)
     }
 
-    // Field names can't be empty, hold a dot or start with a $, at any depth.
-    // A dot would clash with paths, and a $ with operators.
+    // names can't be empty, hold a dot or start with $: a dot clashes with paths, a $ with operators
     pub fn check_names(&self) -> Result<(), Error> {
         for (name, value) in &self.fields {
             if name.is_empty() || name.contains('.') || name.starts_with('$') {
@@ -166,7 +158,6 @@ impl Document {
     }
 }
 
-// a part of a path that can't be a field name: empty, or an operator
 pub fn bad_field_name(part: &str) -> bool {
     part.is_empty() || part.starts_with('$')
 }
@@ -376,7 +367,6 @@ mod tests {
         assert!(doc.set_path("tags.01", Value::Int(1)).is_err());
         assert!(doc.set_path("tags.0.x", Value::Int(1)).is_err());
         assert!(doc.set_path("address.line.x", Value::Int(1)).is_err());
-        // and left it alone
         assert!(matches!(doc.get_path("name"), Some(Value::String(_))));
         assert!(matches!(doc.get_path("tags"), Some(Value::Array(_))));
     }
@@ -468,11 +458,9 @@ mod tests {
         assert_eq!(ints("nope"), Vec::<i64>::new());
         assert_eq!(ints("scores.x"), Vec::<i64>::new());
         assert_eq!(ints("grid.0.0"), vec![1]);
-        // the array itself is one value
         assert_eq!(doc.resolve("scores").len(), 1);
         assert!(matches!(doc.resolve("scores")[0], Value::Array(items) if items.len() == 3));
         assert_eq!(doc.resolve("items").len(), 1);
-        // a path with no array in it leads to one value
         assert_eq!(nested().resolve("address.city.zip").len(), 1);
         assert_eq!(nested().resolve("address.nope").len(), 0);
     }
@@ -483,7 +471,6 @@ mod tests {
         doc.set_path("scores.1", Value::Int(99)).unwrap();
         assert!(matches!(doc.get_path("scores.1"), Some(Value::Int(99))));
 
-        // one past the end adds to it
         doc.set_path("scores.3", Value::Int(40)).unwrap();
         assert!(matches!(doc.get_path("scores.3"), Some(Value::Int(40))));
         assert!(matches!(doc.get_path("scores"), Some(Value::Array(items)) if items.len() == 4));
@@ -499,12 +486,10 @@ mod tests {
     #[test]
     fn set_path_into_an_array_refuses_what_would_not_make_sense() {
         let mut doc = with_arrays();
-        // past the end by more than one would have to make up what is between
         assert!(doc.set_path("scores.9", Value::Int(1)).is_err());
         assert!(doc.set_path("scores.1000000000", Value::Int(1)).is_err());
         assert!(doc.set_path("scores.name", Value::Int(1)).is_err());
         assert!(doc.set_path("scores.-1", Value::Int(1)).is_err());
-        // through a number in the array
         assert!(doc.set_path("items.2.price", Value::Int(1)).is_err());
         assert!(matches!(doc.get_path("scores"), Some(Value::Array(items)) if items.len() == 3));
     }
@@ -592,7 +577,6 @@ mod tests {
     fn an_array_position_counts_as_a_level_as_well() {
         let mut doc = Document::from_pairs(vec![("a", Value::Array(vec![]))]);
         let deep = vec!["a"; MAX_DOC_DEPTH - 1].join(".");
-        // a.0.a.a.a ...: the array, then documents
         assert!(doc.set_path(&format!("a.0.{}", deep), Value::Int(1)).is_err());
         assert!(doc.set_path("a.0.b", Value::Int(1)).is_ok());
         assert_eq!(Value::Document(doc).depth(), 3);

@@ -7,8 +7,7 @@ use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 
-// Values that are equal get the same key, so Int(1) and Float(1.0) share one.
-// Arrays and documents have no key and are never indexed.
+// equal values share a key, Int(1) and Float(1.0) too. Arrays and documents have none and are never indexed
 #[derive(PartialEq, Eq, Hash)]
 enum Key {
     Null,
@@ -37,7 +36,6 @@ fn number(n: f64) -> Key {
     Key::Number(if n == 0.0 { 0 } else { n.to_bits() })
 }
 
-// Numbers sorted so that comparing the u64s compares the numbers
 fn order(n: f64) -> u64 {
     let n = if n == 0.0 { 0.0 } else { n };
     let bits = n.to_bits();
@@ -51,7 +49,6 @@ fn order(n: f64) -> u64 {
 // Past this a number can share its key with a different one, 2^53 + 1 and 2^53
 const EXACT_ABOVE: f64 = 9007199254740992.0;
 
-// the other way from `order`
 fn unorder(key: u64) -> f64 {
     if (key >> 63) == 1 { f64::from_bits(key ^ (1 << 63)) } else { f64::from_bits(!key) }
 }
@@ -97,8 +94,7 @@ fn emit(
     Ok(true)
 }
 
-// The ids that have one value. Most values belong to one document, and then there is
-// no table at all, which is most of what an index of unique values costs.
+// the ids that have one value. Most values belong to one document, and then there is no table at all
 enum Ids {
     One(ObjectId),
     Many(Box<HashSet<ObjectId>>),
@@ -120,7 +116,6 @@ impl Ids {
         }
     }
 
-    // true when there are none left, and the value can be dropped
     fn remove(&mut self, id: &ObjectId) -> bool {
         match self {
             Ids::One(only) => only == id,
@@ -170,8 +165,7 @@ impl<'a> IntoIterator for &'a Ids {
     }
 }
 
-// Which ids have which value. Used twice by an index, once for the values
-// themselves and once for the elements of arrays.
+// which ids have which value, used for the values themselves and for the elements of arrays
 #[derive(Default)]
 struct Postings {
     entries: HashMap<Key, Ids>,
@@ -225,11 +219,9 @@ impl Postings {
     }
 }
 
-// Every document is in the index exactly once under `whole`, under the part of the
-// sort order its value belongs to, so the index can hand out all of them in order.
-// A document whose value is an array is also under `elements` once per element,
-// and so is one that has the field inside the documents of an array, so that a
-// lookup for 3 finds [1, 2, 3].
+// every document is in the index once under `whole`, in the part of the sort order its value belongs to, so all of
+// them can be handed out in order. A document with an array value is also under `elements` once per element, and so is one
+// that has the field inside the documents of an array, so a lookup for 3 finds [1, 2, 3]
 pub struct Index {
     field: String,
     whole: Postings,
@@ -241,7 +233,6 @@ pub struct Index {
     documents: HashSet<ObjectId>,
     arrays: HashSet<ObjectId>,
     object_ids: HashSet<ObjectId>,
-    // sorted by looking at the documents, like ids
     dates: HashSet<ObjectId>,
 }
 
@@ -326,8 +317,7 @@ impl Index {
         }
     }
 
-    // The elements of arrays on the path, and the values reached by going through
-    // an array. Not the value the path leads to directly, that is in `whole`.
+    // the elements of arrays on the path, and the values reached through an array, not the value the path leads to directly
     fn element_values<'a>(&self, doc: &'a Document) -> Vec<&'a Value> {
         let direct = doc.get_path(&self.field);
         let mut values = Vec::new();
@@ -353,16 +343,14 @@ impl Index {
             self.dates.is_empty()
     }
 
-    // A sort puts an array where its smallest or largest element goes, among the other
-    // types, and the groups of `in_order` have each array in one place. So with an array in
-    // the index the caller has to sort the documents itself.
+    // an array goes where its smallest or largest element goes, among the other types, which the groups of
+    // `in_order` can't do, so with an array in the index the caller sorts the documents itself
     pub fn can_walk_in_order(&self) -> bool {
         self.arrays.is_empty()
     }
 
-    // Hands the ids of every document to `visit` in the order a sort on this
-    // field gives, the same as `arrange` does, and stops when it says false.
-    // `docs` is only read for values that are not alike inside one slot.
+    // hands the ids of every document to `visit` in the order a sort on this field gives, until it says false.
+    // `docs` is only read for values that are not alike inside one slot
     pub fn in_order(
         &self,
         docs: &HashMap<ObjectId, Document>,
@@ -455,7 +443,6 @@ impl Index {
         Ok(())
     }
 
-    // for a slot whose values are not all equal: by value, then by id
     fn by_value<'a>(
         &self,
         ids: impl Iterator<Item = &'a ObjectId>,
@@ -486,12 +473,9 @@ impl Index {
         Some(merge(ids, in_arrays))
     }
 
-    // Takes the operators of a filter like {"$gt": 5, "$lte": 10}. None if
-    // there is no range operator in it.
-    //
-    // The bounds are inclusive even for $gt and $lt, which can return a few
-    // too many ids but never too few: Int(2^53 + 1) and Int(2^53) are the same
-    // f64, so they have the same key. The caller checks every document again.
+    // takes the operators of a filter like {"$gt": 5, "$lte": 10}, None if there is no range operator. The bounds are
+    // inclusive even for $gt and $lt, which can return a few too many ids but never too few: Int(2^53 + 1) and Int(2^53)
+    // have the same key. The caller checks every document again
     pub fn range(&self, ops: &Document) -> Option<Vec<ObjectId>> {
         let (mut lower, mut upper) = (None, None);
         for (op, arg) in &ops.fields {
@@ -506,18 +490,15 @@ impl Index {
             }
         }
 
-        // only the type of the first bound is used, a number can't be above a string
         match lower.or(upper)? {
             Value::Int(_) | Value::Float(_) => {
-                // NaN is not above or below anything
                 if lower.or(upper).and_then(number_order).is_none() {
                     return Some(Vec::new());
                 }
                 let (lo, hi) = (lower.and_then(number_order), upper.and_then(number_order));
                 let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
-                // With no array anywhere on the path a document has one value, and it has to
-                // meet both bounds. Otherwise one document can have two (a number at a
-                // position, and the ones reached through the array), one for each bound.
+                // with no array on the path a document has one value and it has to meet both bounds, otherwise it can have two,
+                // one for each bound
                 let (whole_lo, whole_hi) = if self.elements.is_empty() {
                     (lo, hi)
                 } else {
@@ -545,17 +526,14 @@ impl Index {
                     )
                 )
             }
-            // booleans, ids, null, documents and arrays have no sorted map here, so a
-            // range over them can't be answered, and "nothing" would be wrong: $gte
-            // true finds true
+            // no sorted map for these, so a range can't be answered, and "nothing" would be wrong: $gte true finds true
             _ => None,
         }
     }
 }
 
-// One value has to meet both bounds, but the elements of an array can meet one
-// each: [1, 9] is above 2 and below 5 though no element is between. So for
-// elements any one bound is all that can be required.
+// one value has to meet both bounds, but the elements of an array can meet one each: [1, 9] is above 2 and below
+// 5 though no element is between
 fn one_bound<T>(has_lower: bool, lo: Option<T>, hi: Option<T>) -> (Option<T>, Option<T>) {
     if has_lower { (lo, None) } else { (None, hi) }
 }
@@ -625,7 +603,6 @@ mod tests {
         assert!(!ids.remove(&b));
         assert!(!ids.remove(&a));
         assert!(matches!(ids, Ids::One(only) if only == c));
-        // an id that is not there leaves the last one alone
         assert!(!ids.remove(&a));
         assert_eq!(ids.iter().count(), 1);
         assert!(ids.remove(&c));
@@ -729,7 +706,6 @@ mod tests {
         let index = numbers_index();
         assert_eq!(range_of(&index, vec![("$gt", Value::Int(4)), ("$lt", Value::Int(2))]), 0);
         assert_eq!(range_of(&index, vec![("$gt", Value::Float(f64::NAN))]), 0);
-        // no sorted map for these, so the index can't answer and the caller has to scan:
         // "nothing" would be wrong, since {"$gte": true} finds true
         for bound in [
             Value::Bool(false),
@@ -927,7 +903,6 @@ mod tests {
         assert_eq!(index.lookup(&Value::Int(3)).unwrap(), vec![id]);
         assert_eq!(range_of(&index, vec![("$gte", Value::Int(2))]), 2);
 
-        // in the order it is once, as an array
         let mut docs = HashMap::new();
         docs.insert(id, list(vec![1, 2, 3]));
         docs.insert(scalar, doc(Value::Int(2)));
@@ -947,7 +922,6 @@ mod tests {
 
     #[test]
     fn a_document_found_two_ways_is_found_once() {
-        // a number at a position, also reached by the documents in the array
         let a = Document::from_pairs(
             vec![(
                 "list",

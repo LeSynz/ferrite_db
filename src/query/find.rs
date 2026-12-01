@@ -18,7 +18,7 @@ pub struct FindOptions {
 }
 
 impl FindOptions {
-    // How many matches the search has to find. With a sort every match is needed.
+    // with a sort every match is needed
     pub fn needed(&self) -> Option<usize> {
         if self.sort.is_empty() {
             self.limit.map(|limit| self.skip.saturating_add(limit))
@@ -32,13 +32,12 @@ static NULL: Value = Value::Null;
 
 type Found<'a> = (&'a ObjectId, &'a Document);
 
-// Sorts, then skips and limits. Equal documents go by id, so the same query
-// gives the same order, and pages of a sorted result don't overlap.
+// equal documents go by id, so pages of a sorted result don't overlap
 pub fn arrange<'a>(mut found: Vec<Found<'a>>, options: &FindOptions) -> Vec<&'a Document> {
     if !options.sort.is_empty() {
         let order = |a: &Found, b: &Found| compare(a, b, &options.sort);
 
-        // Only the first skip + limit are needed, so find those before sorting them.
+        // only the first skip + limit are needed, so pick those before sorting
         if let Some(keep) = options.limit.map(|limit| options.skip.saturating_add(limit)) {
             if keep < found.len() {
                 found.select_nth_unstable_by(keep, order);
@@ -145,7 +144,6 @@ mod tests {
     fn sorts_ascending_and_descending() {
         let p = people();
         let asc = run(&p, vec![("age", Direction::Ascending)], 0, None);
-        // x has no age, so it counts as null and comes first, and equal ages go by id
         assert_eq!(asc[..3], ["x", "a", "b"]);
         assert_eq!(asc[3], "b2");
         assert_eq!(asc[4], "c");
@@ -309,7 +307,6 @@ mod tests {
             .map(|(_, d)| d.text_field("name").unwrap())
             .collect();
         assert_eq!(run(&p, vec![("tags", Direction::Ascending)], 0, None), by_id);
-        // going down the keys are 9, 2, 1
         assert_eq!(run(&p, vec![("tags", Direction::Descending)], 0, None), ["x", "y", "z"]);
     }
 

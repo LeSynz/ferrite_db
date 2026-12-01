@@ -64,7 +64,6 @@ fn bench() {
     }
     report("find by field, indexed", finds, start);
 
-    // ten documents per range
     let range = |i: usize| {
         let bounds = Document::from_pairs(
             vec![("$gte", Value::Int(i as i64)), ("$lt", Value::Int((i as i64) + 10))]
@@ -186,7 +185,6 @@ fn bench() {
     Database::open(&path, SyncPolicy::Always).unwrap();
     report("replay log, per entry", count, start);
 
-    // 100k documents plus 50k updates
     let mut db = Database::open(&path, SyncPolicy::Every(Duration::from_millis(100))).unwrap();
     db.create_index("bench", "n").unwrap();
     let bump = Document::from_pairs(

@@ -10,7 +10,6 @@ use crate::query::filter::{ is_operator_doc, matches, validate };
 use crate::query::find::{ Direction, FindOptions, arrange };
 use crate::query::update::{ apply_validated, validate_update };
 
-// how many different field names a collection remembers to share
 const NAMES_MAX: usize = 10_000;
 
 pub struct Collection {
@@ -98,10 +97,8 @@ impl Collection {
         Ok(arrange(found, options))
     }
 
-    // A sort on one indexed field with a limit can read the documents off the
-    // index in order and stop after skip + limit matches, instead of finding every
-    // match and sorting them. Not worth it when another index can already pick
-    // out the candidates, those are usually few.
+    // reads documents off the index in order and stops after skip + limit matches, but not when
+    // another index can already pick the candidates, those are usually few
     fn find_in_index_order(
         &self,
         filter: &Document,
@@ -151,8 +148,7 @@ impl Collection {
         Ok(self.matching(filter, None)?.len())
     }
 
-    // Changes up to `limit` of the matches, or all of them, and returns their ids.
-    // All or nothing: no document changes if any one fails.
+    // all or nothing, no document changes if one fails
     pub fn update(
         &mut self,
         filter: &Document,
@@ -181,7 +177,6 @@ impl Collection {
         Ok(ids)
     }
 
-    // Removes up to `limit` of the matches, or all of them, and returns their ids.
     pub fn delete_many(
         &mut self,
         filter: &Document,
@@ -198,7 +193,6 @@ impl Collection {
         Ok(ids)
     }
 
-    // Stops looking once `limit` documents match.
     fn matching(
         &self,
         filter: &Document,
@@ -235,9 +229,7 @@ impl Collection {
         Ok(found)
     }
 
-    // Top-level entries of a filter all have to match, so any one of them that
-    // an index can answer gives a list that holds every match. `matches` still
-    // checks the whole filter on those documents.
+    // an index answer for any top-level entry holds every match, `matches` still checks the whole filter
     fn candidates(&self, filter: &Document) -> Option<Vec<ObjectId>> {
         for (name, condition) in &filter.fields {
             if !name.starts_with('$') {
@@ -984,8 +976,7 @@ mod tests {
             .collect()
     }
 
-    // the same documents with the same ids, one with an index and one without, of every
-    // kind but arrays, which the index can't hand out in order
+    // the same documents with and without an index, arrays left out since the index can't hand them out in order
     fn pair() -> (Collection, Collection) {
         pair_of(
             values_of_every_kind()
@@ -1004,7 +995,6 @@ mod tests {
             .enumerate()
             .map(|(i, v)| Document::from_pairs(vec![("v", v), ("g", Value::Int((i as i64) % 3))]))
             .collect();
-        // two copies of some, and some without the field
         docs.push(Document::from_pairs(vec![("v", Value::Int(1)), ("g", Value::Int(0))]));
         docs.push(Document::from_pairs(vec![("v", s("a")), ("g", Value::Int(1))]));
         docs.push(Document::from_pairs(vec![("g", Value::Int(2))]));
@@ -1102,7 +1092,6 @@ mod tests {
         );
         // no limits here, which documents a limit picks differs between the two
         for collection in [&mut plain, &mut indexed] {
-            // documents without a v get one, the rest change kind
             collection.update(&group(2), &set_v(s("changed")), None).unwrap();
             collection.update(&numbers_in_group_0, &set_v(Value::Float(f64::NAN)), None).unwrap();
             collection.delete_many(&eq("v", s("a")), None).unwrap();
@@ -1320,7 +1309,6 @@ mod tests {
         let (plain, indexed) = collections_with_arrays();
         arrays_answer_the_same(&plain, &indexed);
 
-        // and these really used the index
         for filter in [
             eq("tags", s("red")),
             eq("scores", op("$gt", Value::Int(8))),
@@ -1329,7 +1317,6 @@ mod tests {
         ] {
             assert!(indexed.candidates(&filter).is_some());
         }
-        // and these can't
         for filter in [
             eq("tags", list(vec![s("red")])),
             eq("tags", op("$all", list(vec![s("red")]))),
@@ -1420,11 +1407,9 @@ mod tests {
             limit: Some(10),
             ..FindOptions::default()
         };
-        // arrays are in it, so the documents are sorted without the index
         assert!(c.find_in_index_order(&Document::new(), &options).unwrap().is_none());
         let found = c.find(&Document::new(), &options).unwrap();
         assert_eq!(found.len(), 4);
-        // missing, then the three that are "a" going up, whichever way they are held
         assert!(found[0].fields.get("tags").is_none());
         assert!(found[1..].iter().all(|d| d.fields.get("tags").is_some()));
     }
@@ -1504,7 +1489,6 @@ mod tests {
         assert!(next[0].id_field("_id").unwrap() == made[7]);
     }
 
-    // the same documents in a plain and an indexed collection, and every filter asked of both
     fn indexed_equals_scan(fields: &[&str], docs: Vec<Document>, filters: Vec<Document>) {
         let (mut plain, mut indexed) = (Collection::new(), Collection::new());
         for field in fields {
@@ -1538,7 +1522,6 @@ mod tests {
         c.insert(doc).unwrap();
         c.insert(scalar).unwrap();
         assert_eq!(c.find(&filter, &FindOptions::default()).unwrap().len(), 1);
-        // the same for numbers, which never had the problem
         let numbers = eq(
             "arr",
             Value::Document(
@@ -1704,13 +1687,11 @@ mod tests {
             ),
             (r#"{"tags":"S"}"#, r#"{"$set":{"tags.$":"T"}}"#),
             (r#"{"tags":{"$exists":true}}"#, r#"{"$currentDate":{"stamp":true}}"#),
-            // one document it can't be done to, so no document changes
             (r#"{}"#, r#"{"$push":{"tags":"nope"}}"#),
         ]
             .iter()
             .enumerate() {
             let (filter, update) = (json_doc(filter), json_doc(update));
-            // a document where the field is not an array makes the whole update fail, in both
             let a = plain.update(&filter, &update, None);
             let b = indexed.update(&filter, &update, None);
             assert_eq!(a.is_ok(), b.is_ok(), "update number {}", i);
@@ -1724,7 +1705,6 @@ mod tests {
                 assert_eq!(ids(x.unwrap()), ids(y.unwrap()), "update {} filter {}", i, j);
             }
         }
-        // not every update is refused
         assert!(worked >= 17, "{}", worked);
     }
 

@@ -15,9 +15,7 @@ pub fn check_strength(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Does the same work for a guess that matches the first characters as for one that
-// matches none, and for a short guess as for a long one, so that the time doesn't give
-// the token away, or how long it is. Both are padded to the longest a token can be.
+// pads both to the longest token and compares all of it, so the time gives away neither the token nor its length
 pub fn same(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..MAX_TOKEN_LEN.max(a.len()).max(b.len()) {
@@ -42,7 +40,6 @@ mod tests {
         assert!(!same(b"abcde", b"abcdef"));
         assert!(!same(b"abcdef", b""));
         assert!(!same(b"", b"a"));
-        // the extra bytes are zeros when padded, so a zero must not match a missing byte
         assert!(!same(b"abc\0", b"abc"));
         assert!(!same(b"abc", b"abc\0"));
     }
@@ -70,7 +67,6 @@ mod tests {
         assert!(same(long.as_bytes(), long.as_bytes()));
         assert!(!same(long.as_bytes(), &long.as_bytes()[1..]));
         assert!(!same(b"x", long.as_bytes()));
-        // longer than any token, as a line with room can't be, still compares right
         let huge = "x".repeat(MAX_TOKEN_LEN * 3);
         assert!(same(huge.as_bytes(), huge.as_bytes()));
         assert!(!same(huge.as_bytes(), long.as_bytes()));

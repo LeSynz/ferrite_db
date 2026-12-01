@@ -9,9 +9,7 @@ use ring::rand::{ SecureRandom, SystemRandom };
 use super::{ Role, User };
 use crate::error::Error;
 
-// SCRAM-SHA-256 as in RFC 5802 and RFC 7677, the server side. The client and the
-// server never send the password or the keys, only a proof that the client has the
-// password, and the server's proof that it has the stored keys.
+// SCRAM-SHA-256 as in RFC 5802 and RFC 7677, the server side
 
 pub const ITERATIONS: u32 = 15_000;
 const SALT_LEN: usize = 16;
@@ -43,7 +41,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-// the stored key and the server key
 pub fn derive(password: &str, salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 32]) {
     let mut salted = [0u8; 32];
     let rounds = NonZeroU32::new(iterations).unwrap_or(NonZeroU32::MIN);
@@ -51,8 +48,7 @@ pub fn derive(password: &str, salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 3
     (sha256(&sign(&salted, b"Client Key")), sign(&salted, b"Server Key"))
 }
 
-// Compares by comparing the MACs of both under a key that was only just made up,
-// which nobody can learn anything from the time of.
+// compares the MACs of both under a key that was just made up, so the time tells nothing
 fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut key = [0u8; 32];
     if random(&mut key).is_err() {
@@ -62,8 +58,8 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     hmac::verify(&key, b, hmac::sign(&key, a).as_ref()).is_ok()
 }
 
-// A name that is not a user gets a salt that is the same every time it is asked, as a
-// user's is, so the answer to the first message doesn't tell the two apart.
+// a name that is not a user gets a salt that is the same every time, as a user's is, so the
+// first answer doesn't tell the two apart
 fn pretend_salt(name: &str) -> Vec<u8> {
     static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
     let secret = SECRET.get_or_init(|| {
@@ -84,8 +80,7 @@ pub struct Exchange {
     role: Option<Role>,
 }
 
-// The first message of the client, "n,,n=<name>,r=<nonce>". Gives the exchange to keep
-// and the first message of the server to send. `find` looks the user up.
+// the client's first message, "n,,n=<name>,r=<nonce>". `find` looks the user up
 pub fn start(
     client_first: &str,
     find: impl FnOnce(&str) -> Option<User>
@@ -139,8 +134,7 @@ fn start_with(
 }
 
 impl Exchange {
-    // The last message of the client, "c=biws,r=<nonce>,p=<proof>". Gives the role
-    // of the user and the last message of the server, "v=<signature>".
+    // the client's last message, "c=biws,r=<nonce>,p=<proof>". Gives the role and the server's "v=<signature>"
     pub fn finish(self, client_final: &str) -> Result<(Role, String), Error> {
         let failed = || Error::unauthorized("authentication failed");
         let (without_proof, proof) = client_final.rsplit_once(",p=").ok_or_else(failed)?;
@@ -190,7 +184,6 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-// None for anything that base64() could not have made
 fn unbase64(text: &str) -> Option<Vec<u8>> {
     let text = text.as_bytes();
     if text.len() % 4 != 0 {
@@ -304,7 +297,6 @@ mod tests {
         }
     }
 
-    // the example in RFC 7677, with the password pencil
     #[test]
     fn the_example_of_rfc_7677_comes_out_the_same() {
         let salt = unbase64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
@@ -353,11 +345,9 @@ mod tests {
         let (exchange, last) = attempt("wrong horse");
         assert!(exchange.finish(&last).is_err());
 
-        // a proof for another nonce
         let (exchange, last) = attempt("correct horse");
         assert!(exchange.finish(&last.replace("r=abc123", "r=abc124")).is_err());
 
-        // one bit of the proof
         let (exchange, last) = attempt("correct horse");
         let at = last.find("p=").unwrap() + 2;
         let mut bytes = last.into_bytes();
