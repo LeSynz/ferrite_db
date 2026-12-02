@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::engine::databases;
 use crate::error::Error;
 
 pub mod scram;
@@ -45,10 +46,94 @@ impl Role {
     }
 }
 
+// in a grant, the database that stands for all of them
+pub const ALL: &str = "*";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Grant {
+    pub db: String,
+    pub role: Role,
+}
+
+impl Grant {
+    pub fn all(role: Role) -> Grant {
+        Grant { db: ALL.to_string(), role }
+    }
+}
+
+// at least one grant, each database once, and every name one a database can have
+pub fn check_grants(grants: &[Grant]) -> Result<(), Error> {
+    if grants.is_empty() {
+        return Err(Error::invalid("a user needs at least one grant"));
+    }
+    for (i, grant) in grants.iter().enumerate() {
+        if grant.db != ALL {
+            databases::check_name(&grant.db)?;
+        }
+        if grants[..i].iter().any(|before| before.db == grant.db) {
+            return Err(Error::invalid(format!("{} is in the grants twice", grant.db)));
+        }
+    }
+    Ok(())
+}
+
+// what a connection may do, worked out once at login so that a request costs a comparison or two
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Access {
+    all: Option<Role>,
+    some: Vec<(String, Role)>,
+}
+
+impl Access {
+    pub fn root() -> Access {
+        Access { all: Some(Role::Admin), some: Vec::new() }
+    }
+
+    pub fn new(grants: &[Grant]) -> Access {
+        let mut access = Access { all: None, some: Vec::new() };
+        for grant in grants {
+            if grant.db == ALL {
+                access.all = access.all.max(Some(grant.role));
+                continue;
+            }
+            match access.some.iter_mut().find(|(db, _)| *db == grant.db) {
+                Some(found) => {
+                    found.1 = found.1.max(grant.role);
+                }
+                None => access.some.push((grant.db.clone(), grant.role)),
+            }
+        }
+        access.some.sort();
+        access
+    }
+
+    pub fn allows(&self, db: &str, needs: Role) -> bool {
+        self.all >= Some(needs) || self.some.iter().any(|(name, role)| name == db && *role >= needs)
+    }
+
+    // the strongest role on a database, from a grant on it or on all of them
+    pub fn role_on(&self, db: &str) -> Option<Role> {
+        let own = self.some
+            .iter()
+            .find(|(name, _)| name == db)
+            .map(|(_, role)| *role);
+        self.all.max(own)
+    }
+
+    pub fn sees_all(&self) -> bool {
+        self.all.is_some()
+    }
+
+    // what the commands at the level of the server take
+    pub fn is_server_admin(&self) -> bool {
+        self.all == Some(Role::Admin)
+    }
+}
+
 // never the password, only what SCRAM needs
 #[derive(Clone, PartialEq)]
 pub struct User {
-    pub role: Role,
+    pub grants: Vec<Grant>,
     pub salt: Vec<u8>,
     pub iterations: u32,
     pub stored_key: [u8; 32],
@@ -57,7 +142,7 @@ pub struct User {
 
 impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("User").field("role", &self.role).finish_non_exhaustive()
+        f.debug_struct("User").field("grants", &self.grants).finish_non_exhaustive()
     }
 }
 
@@ -99,12 +184,23 @@ fn check_password(password: &str) -> Result<(), Error> {
 }
 
 impl User {
-    // slow on purpose, call it before taking the database lock
+    // a role for all databases, which is one grant on *
+    #[cfg(test)]
     pub fn new(password: &str, role: Role) -> Result<User, Error> {
+        User::with_grants(password, vec![Grant::all(role)])
+    }
+
+    // slow on purpose, call it before taking the lock of the users
+    pub fn with_grants(password: &str, grants: Vec<Grant>) -> Result<User, Error> {
         check_password(password)?;
         let salt = scram::new_salt()?;
         let (stored_key, server_key) = scram::derive(password, &salt, scram::ITERATIONS);
-        Ok(User { role, salt, iterations: scram::ITERATIONS, stored_key, server_key })
+        Ok(User { grants, salt, iterations: scram::ITERATIONS, stored_key, server_key })
+    }
+
+    // an admin on every database, which is who may make users
+    pub fn is_server_admin(&self) -> bool {
+        self.grants.iter().any(|grant| grant.db == ALL && grant.role == Role::Admin)
     }
 }
 
@@ -136,5 +232,64 @@ mod tests {
             assert_eq!(error.code(), "invalid", "{:?}", bad);
             assert!(error.message().contains("ASCII"), "{:?}", bad);
         }
+    }
+
+    fn grant(db: &str, role: Role) -> Grant {
+        Grant { db: db.to_string(), role }
+    }
+
+    #[test]
+    fn access_is_the_strongest_grant_that_matches_the_database() {
+        let access = Access::new(
+            &[
+                grant("shop", Role::ReadWrite),
+                grant("*", Role::Read),
+                grant("logs", Role::Admin),
+                grant("shop", Role::Admin),
+            ]
+        );
+        assert_eq!(access.role_on("shop"), Some(Role::Admin));
+        assert_eq!(access.role_on("logs"), Some(Role::Admin));
+        assert_eq!(access.role_on("other"), Some(Role::Read));
+        assert!(access.allows("other", Role::Read) && !access.allows("other", Role::ReadWrite));
+        assert!(access.allows("shop", Role::Admin));
+        assert!(access.sees_all());
+        assert!(!access.is_server_admin());
+
+        let one = Access::new(&[grant("shop", Role::ReadWrite)]);
+        assert_eq!(one.role_on("shop"), Some(Role::ReadWrite));
+        assert_eq!(one.role_on("shops"), None);
+        assert_eq!(one.role_on("*"), None);
+        assert!(!one.allows("other", Role::Read));
+        assert!(one.allows("shop", Role::Read) && !one.allows("shop", Role::Admin));
+        assert!(!one.sees_all());
+
+        assert!(Access::root().allows("anything", Role::Admin));
+        assert!(Access::root().is_server_admin() && Access::root().sees_all());
+        assert!(Access::new(&[Grant::all(Role::Admin)]).is_server_admin());
+        assert!(!Access::new(&[grant("shop", Role::Admin)]).is_server_admin());
+    }
+
+    #[test]
+    fn the_same_grants_in_any_order_are_the_same_access() {
+        let one = Access::new(&[grant("a", Role::Read), grant("b", Role::Admin)]);
+        let two = Access::new(
+            &[grant("b", Role::Admin), grant("a", Role::Read), grant("a", Role::Read)]
+        );
+        assert_eq!(one, two);
+        assert_ne!(one, Access::new(&[grant("a", Role::Read), grant("b", Role::ReadWrite)]));
+    }
+
+    #[test]
+    fn grants_need_a_database_name_or_a_star_each_once_and_at_least_one() {
+        assert!(check_grants(&[grant("*", Role::Read), grant("shop", Role::Admin)]).is_ok());
+        assert_eq!(check_grants(&[]).unwrap_err().code(), "invalid");
+        for bad in ["", "a b", "a.b", "admin", "local", "_users", "**"] {
+            let error = check_grants(&[grant(bad, Role::Read)]).unwrap_err();
+            assert_eq!(error.code(), "invalid", "{:?}", bad);
+        }
+        let twice = check_grants(&[grant("shop", Role::Read), grant("shop", Role::Admin)]);
+        assert_eq!(twice.unwrap_err().code(), "invalid");
+        assert!(check_grants(&[grant("*", Role::Read), grant("*", Role::Read)]).is_err());
     }
 }

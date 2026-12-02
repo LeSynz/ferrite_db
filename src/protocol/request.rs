@@ -8,7 +8,7 @@ use crate::query::aggregate::{ self, Pipeline };
 use crate::query::find::{ Direction, FindOptions };
 use crate::query::projection::Projection;
 use crate::users::store::UserStore;
-use crate::users::{ Role, User };
+use crate::users::{ check_grants, Grant, Role, User, ALL };
 
 pub enum Request {
     Insert {
@@ -77,12 +77,12 @@ pub enum Request {
     CreateUser {
         name: String,
         password: String,
-        role: Role,
+        grants: Vec<Grant>,
     },
     UpdateUser {
         name: String,
         password: Option<String>,
-        role: Option<Role>,
+        grants: Option<Vec<Grant>>,
     },
     DropUser {
         name: String,
@@ -193,24 +193,25 @@ impl Request {
                 return Ok(Request::Use);
             }
             "createUser" => {
+                let grants = take_grants(&mut msg)?.ok_or_else(|| {
+                    Error::bad_request("createUser needs grants, or a role for all databases")
+                })?;
                 return Ok(Request::CreateUser {
                     name: take_text(&mut msg, "user")?,
                     password: take_text(&mut msg, "password")?,
-                    role: Role::parse(&take_text(&mut msg, "role")?)?,
+                    grants,
                 });
             }
             "updateUser" => {
                 let password = optional_text(&mut msg, "password")?;
-                let role = optional_text(&mut msg, "role")?
-                    .map(|role| Role::parse(&role))
-                    .transpose()?;
-                if password.is_none() && role.is_none() {
-                    return Err(Error::bad_request("updateUser needs a password or a role"));
+                let grants = take_grants(&mut msg)?;
+                if password.is_none() && grants.is_none() {
+                    return Err(Error::bad_request("updateUser needs a password or grants"));
                 }
                 return Ok(Request::UpdateUser {
                     name: take_text(&mut msg, "user")?,
                     password,
-                    role,
+                    grants,
                 });
             }
             "dropUser" => {
@@ -357,6 +358,17 @@ impl Request {
         )
     }
 
+    // the commands about the server and not about one database, which take an admin on all of them
+    pub fn at_server_level(&self) -> bool {
+        matches!(
+            self,
+            Request::CreateUser { .. } |
+                Request::UpdateUser { .. } |
+                Request::DropUser { .. } |
+                Request::Users
+        )
+    }
+
     pub fn needs(&self) -> Role {
         match self {
             | Request::Find { .. }
@@ -380,6 +392,39 @@ impl Request {
             _ => Role::Admin,
         }
     }
+}
+
+// `grants` is a list of {"db", "role"}. A `role` alone is the shorthand for one grant on all databases
+fn take_grants(msg: &mut Document) -> Result<Option<Vec<Grant>>, Error> {
+    let list = msg.fields.remove("grants");
+    let role = optional_text(msg, "role")?;
+    let grants = match (list, role) {
+        (None, None) => {
+            return Ok(None);
+        }
+        (Some(_), Some(_)) => {
+            return Err(Error::bad_request("give grants or a role, not both"));
+        }
+        (None, Some(role)) => vec![Grant::all(Role::parse(&role)?)],
+        (Some(Value::Array(items)), None) => {
+            items.into_iter().map(grant).collect::<Result<Vec<Grant>, Error>>()?
+        }
+        (Some(_), None) => {
+            return Err(Error::bad_request("grants must be a list of {\"db\", \"role\"}"));
+        }
+    };
+    check_grants(&grants)?;
+    Ok(Some(grants))
+}
+
+fn grant(item: Value) -> Result<Grant, Error> {
+    let Value::Document(mut item) = item else {
+        return Err(Error::bad_request("grants must be a list of {\"db\", \"role\"}"));
+    };
+    Ok(Grant {
+        db: take_text(&mut item, "db")?,
+        role: Role::parse(&take_text(&mut item, "role")?)?,
+    })
 }
 
 fn index_fields(msg: &mut Document) -> Result<Vec<String>, Error> {
@@ -648,14 +693,29 @@ pub fn read_users(users: &UserStore) -> Document {
     let users = users
         .users()
         .into_iter()
-        .map(|(name, role)| {
-            let user = Document::from_pairs(
-                vec![
-                    ("name", Value::String(name.to_string())),
-                    ("role", Value::String(role.name().to_string()))
-                ]
-            );
-            Value::Document(user)
+        .map(|(name, grants)| {
+            let mut pairs = vec![("name", Value::String(name.to_string()))];
+            // what a client from before grants reads
+            if let [Grant { db, role }] = grants {
+                if db == ALL {
+                    pairs.push(("role", Value::String(role.name().to_string())));
+                }
+            }
+            let list = grants
+                .iter()
+                .map(|grant| {
+                    Value::Document(
+                        Document::from_pairs(
+                            vec![
+                                ("db", Value::String(grant.db.clone())),
+                                ("role", Value::String(grant.role.name().to_string()))
+                            ]
+                        )
+                    )
+                })
+                .collect();
+            pairs.push(("grants", Value::Array(list)));
+            Value::Document(Document::from_pairs(pairs))
         })
         .collect();
     ok("users", Value::Array(users))
@@ -705,9 +765,11 @@ impl Request {
 
     pub fn keys(&self) -> Result<Option<User>, Error> {
         match self {
-            Request::CreateUser { password, role, .. } => User::new(password, *role).map(Some),
+            Request::CreateUser { password, grants, .. } => {
+                User::with_grants(password, grants.clone()).map(Some)
+            }
             Request::UpdateUser { password: Some(password), .. } => {
-                User::new(password, Role::Read).map(Some)
+                User::with_grants(password, Vec::new()).map(Some)
             }
             _ => Ok(None),
         }
@@ -770,8 +832,8 @@ pub fn write_users(
                 Err(e) => Err(e),
             }
         }
-        Request::UpdateUser { name, role, .. } => {
-            keys.and_then(|keys| users.update_user(&name, keys, role)).map(|_| (
+        Request::UpdateUser { name, grants, .. } => {
+            keys.and_then(|keys| users.update_user(&name, keys, grants)).map(|_| (
                 "updated",
                 Value::Bool(true),
             ))
@@ -1652,7 +1714,7 @@ mod tests {
         let text = to_json(&Value::Document(listing));
         assert_eq!(
             text,
-            r#"{"ok":true,"users":[{"name":"alice","role":"readWrite"},{"name":"boss","role":"admin"}]}"#
+            r#"{"ok":true,"users":[{"grants":[{"db":"*","role":"readWrite"}],"name":"alice","role":"readWrite"},{"grants":[{"db":"*","role":"admin"}],"name":"boss","role":"admin"}]}"#
         );
 
         let changed = run_users(
@@ -1665,7 +1727,8 @@ mod tests {
             r#"{"cmd":"updateUser","user":"alice","password":"another password"}"#
         );
         assert!(succeeded(&changed));
-        assert_eq!(users.users(), vec![("alice", Role::Admin), ("boss", Role::Admin)]);
+        let all_admin = [Grant::all(Role::Admin)];
+        assert_eq!(users.users(), vec![("alice", &all_admin[..]), ("boss", &all_admin[..])]);
         let nobody = run_users(&mut users, r#"{"cmd":"updateUser","user":"zed","role":"read"}"#);
         assert_eq!(code(&nobody), "invalid");
 
@@ -2118,12 +2181,63 @@ mod tests {
     }
 
     #[test]
+    fn every_command_is_for_the_server_or_for_one_database_and_takes_a_role_on_it() {
+        let id = "000000000000000000000000";
+        let make = r#""user":"a","password":"correct horse","role":"read""#;
+        let c = r#""collection":"c""#;
+        let server = [
+            format!(r#"{{"cmd":"createUser",{}}}"#, make),
+            r#"{"cmd":"updateUser","user":"a","grants":[{"db":"x","role":"read"}]}"#.to_string(),
+            r#"{"cmd":"dropUser","user":"a"}"#.to_string(),
+            r#"{"cmd":"users"}"#.to_string(),
+        ];
+        for line in server {
+            let request = Request::parse(&line).ok().unwrap();
+            assert!(request.at_server_level(), "{}", line);
+            assert_eq!(request.needs(), Role::Admin, "{}", line);
+        }
+
+        let database = [
+            (format!(r#"{{"cmd":"find",{}}}"#, c), Role::Read),
+            (format!(r#"{{"cmd":"get",{},"id":{{"$oid":"{}"}}}}"#, c, id), Role::Read),
+            (format!(r#"{{"cmd":"count",{}}}"#, c), Role::Read),
+            (format!(r#"{{"cmd":"distinct",{},"field":"a"}}"#, c), Role::Read),
+            (format!(r#"{{"cmd":"aggregate",{},"pipeline":[]}}"#, c), Role::Read),
+            (format!(r#"{{"cmd":"listIndexes",{}}}"#, c), Role::Read),
+            (r#"{"cmd":"listCollections"}"#.to_string(), Role::Read),
+            (r#"{"cmd":"use","db":"x"}"#.to_string(), Role::Read),
+            (r#"{"cmd":"listDatabases"}"#.to_string(), Role::Read),
+            (format!(r#"{{"cmd":"insert",{},"doc":{{}}}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"insert",{},"docs":[{{}}]}}"#, c), Role::ReadWrite),
+            (
+                format!(r#"{{"cmd":"update",{},"filter":{{}},"update":{{"$set":{{"a":1}}}}}}"#, c),
+                Role::ReadWrite,
+            ),
+            (format!(r#"{{"cmd":"delete",{},"filter":{{}}}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"replace",{},"filter":{{}},"doc":{{}}}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"findOneAndDelete",{},"filter":{{}}}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"createIndex",{},"field":"a"}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"dropIndex",{},"field":"a"}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"drop",{}}}"#, c), Role::ReadWrite),
+            (r#"{"cmd":"compact"}"#.to_string(), Role::Admin),
+            (r#"{"cmd":"dropDatabase"}"#.to_string(), Role::Admin),
+        ];
+        for (line, needs) in database {
+            let request = Request::parse(&line)
+                .ok()
+                .unwrap_or_else(|| panic!("{}", line));
+            assert!(!request.at_server_level(), "{}", line);
+            assert_eq!(request.needs(), needs, "{}", line);
+        }
+    }
+
+    #[test]
     fn user_keys_are_made_for_the_requests_that_need_them() {
         let parse = |line: &str| Request::parse(line).ok().unwrap();
         let create = parse(
             r#"{"cmd":"createUser","user":"a","password":"correct horse","role":"read"}"#
         );
-        assert!(matches!(create.keys(), Ok(Some(user)) if user.role == Role::Read));
+        assert!(matches!(create.keys(), Ok(Some(user)) if user.grants == [Grant::all(Role::Read)]));
         let weak = parse(r#"{"cmd":"createUser","user":"a","password":"short","role":"read"}"#);
         assert_eq!(weak.keys().err().unwrap().code(), "invalid");
         let role_only = parse(r#"{"cmd":"updateUser","user":"a","role":"admin"}"#);

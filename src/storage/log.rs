@@ -12,7 +12,8 @@ use std::time::{ Duration, Instant };
 use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
-use crate::users::{ Role, User };
+use crate::engine::databases;
+use crate::users::{ Grant, Role, User, ALL };
 use super::binary::{ put_document, put_id, put_string, put_u32, Reader };
 
 pub enum Entry {
@@ -64,6 +65,7 @@ const UPDATE: u8 = 2;
 const DELETE: u8 = 3;
 const DELETE_MANY: u8 = 4;
 const CREATE_INDEX: u8 = 5;
+// the first form of a user, one role for everything. Only read now, a user is written as PUT_USER_GRANTS
 const PUT_USER: u8 = 6;
 const DROP_USER: u8 = 7;
 const REPLACE: u8 = 8;
@@ -71,6 +73,7 @@ const DROP: u8 = 9;
 const DROP_DATABASE: u8 = 10;
 const CREATE_INDEX_WITH: u8 = 20;
 const DROP_INDEX: u8 = 21;
+const PUT_USER_GRANTS: u8 = 22;
 
 impl Entry {
     #[cfg(test)]
@@ -125,9 +128,13 @@ impl Entry {
                 put_fields(out, fields);
             }
             Entry::PutUser { name, user } => {
-                out.push(PUT_USER);
+                out.push(PUT_USER_GRANTS);
                 put_string(out, name);
-                out.push(user.role.byte());
+                put_u32(out, user.grants.len() as u32);
+                for grant in &user.grants {
+                    put_string(out, &grant.db);
+                    out.push(grant.role.byte());
+                }
                 put_u32(out, user.iterations);
                 put_u32(out, user.salt.len() as u32);
                 out.extend_from_slice(&user.salt);
@@ -189,7 +196,25 @@ impl Entry {
             }
             DROP_INDEX => Entry::DropIndex { collection, fields: read_fields(&mut reader)? },
             // the first name in an entry is a user's here, not a collection's
-            PUT_USER => Entry::PutUser { name: collection, user: read_user(&mut reader)? },
+            PUT_USER => {
+                let grants = vec![Grant::all(read_role(&mut reader)?)];
+                Entry::PutUser { name: collection, user: read_user(&mut reader, grants)? }
+            }
+            PUT_USER_GRANTS => {
+                let count = reader.count(5)?;
+                if count == 0 {
+                    return Err(Error::storage("a user has no grants"));
+                }
+                let mut grants = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let db = reader.string()?;
+                    if db != ALL && databases::check_name(&db).is_err() {
+                        return Err(Error::storage("a grant is on a name that is not a database"));
+                    }
+                    grants.push(Grant { db, role: read_role(&mut reader)? });
+                }
+                Entry::PutUser { name: collection, user: read_user(&mut reader, grants)? }
+            }
             DROP_USER => Entry::DropUser { name: collection },
             REPLACE => Entry::Replace { collection, doc: reader.document()? },
             DROP => Entry::Drop { collection },
@@ -215,8 +240,11 @@ fn read_fields(reader: &mut Reader) -> Result<Vec<String>, Error> {
     (0..count).map(|_| reader.string()).collect()
 }
 
-fn read_user(reader: &mut Reader) -> Result<User, Error> {
-    let role = Role::from_byte(reader.byte()?).ok_or_else(|| Error::storage("unknown role"))?;
+fn read_role(reader: &mut Reader) -> Result<Role, Error> {
+    Role::from_byte(reader.byte()?).ok_or_else(|| Error::storage("unknown role"))
+}
+
+fn read_user(reader: &mut Reader, grants: Vec<Grant>) -> Result<User, Error> {
     let iterations = reader.u32()?;
     if iterations == 0 {
         return Err(Error::storage("a user has no iterations"));
@@ -227,7 +255,7 @@ fn read_user(reader: &mut Reader) -> Result<User, Error> {
     stored_key.copy_from_slice(reader.bytes(32)?);
     let mut server_key = [0u8; 32];
     server_key.copy_from_slice(reader.bytes(32)?);
-    Ok(User { role, salt, iterations, stored_key, server_key })
+    Ok(User { grants, salt, iterations, stored_key, server_key })
 }
 
 #[derive(Clone, Copy)]
@@ -1122,7 +1150,7 @@ mod tests {
             (Entry::Delete { collection: c(), id }, 3),
             (Entry::DeleteMany { collection: c(), ids: vec![id] }, 4),
             (Entry::CreateIndex { collection: c(), fields: vec![c()], unique: false }, 5),
-            (Entry::PutUser { name: c(), user: a_user(Role::Read) }, 6),
+            (Entry::PutUser { name: c(), user: a_user(Role::Read) }, 22),
             (Entry::DropUser { name: c() }, 7),
             (Entry::Replace { collection: c(), doc }, 8),
             (Entry::Drop { collection: c() }, 9),
@@ -1213,7 +1241,7 @@ mod tests {
 
     fn a_user(role: Role) -> User {
         User {
-            role,
+            grants: vec![Grant::all(role)],
             salt: vec![1, 2, 3, 4, 5, 6, 7, 8],
             iterations: 15000,
             stored_key: [9; 32],
@@ -1227,9 +1255,9 @@ mod tests {
             name: String::from("a"),
             user: a_user(Role::Read),
         }).encode();
-        // the op, the name (4 + 1), then the role
-        assert_eq!(bytes[6], 0);
-        bytes[6] = 3;
+        // the op, the name (4 + 1), the count (4), the database (4 + 1), then the role
+        assert_eq!(bytes[15], 0);
+        bytes[15] = 3;
         assert!(Entry::decode(&bytes).is_err());
 
         // no iterations
@@ -1237,8 +1265,62 @@ mod tests {
             name: String::from("a"),
             user: a_user(Role::Read),
         }).encode();
-        bytes[7..11].copy_from_slice(&[0, 0, 0, 0]);
+        bytes[16..20].copy_from_slice(&[0, 0, 0, 0]);
         assert!(Entry::decode(&bytes).is_err());
+    }
+
+    // what the binary of 0.3.0 wrote for a user: the name, one role, then the keys
+    fn old_user_entry(role: u8) -> Vec<u8> {
+        let mut bytes = vec![6];
+        put_string(&mut bytes, "alice");
+        bytes.push(role);
+        put_u32(&mut bytes, 15000);
+        put_u32(&mut bytes, 8);
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        bytes.extend_from_slice(&[9; 32]);
+        bytes.extend_from_slice(&[10; 32]);
+        bytes
+    }
+
+    #[test]
+    fn a_user_with_one_role_from_before_grants_reads_as_a_grant_on_every_database() {
+        for role in [Role::Read, Role::ReadWrite, Role::Admin] {
+            let entry = Entry::decode(&old_user_entry(role.byte())).unwrap();
+            let Entry::PutUser { name, user } = entry else { panic!("not a user") };
+            assert_eq!(name, "alice");
+            assert_eq!(user, a_user(role));
+            assert_eq!(user.grants, vec![Grant::all(role)]);
+        }
+        assert!(Entry::decode(&old_user_entry(3)).is_err());
+    }
+
+    #[test]
+    fn a_user_is_written_with_its_grants_and_reads_back_with_them() {
+        let mut user = a_user(Role::Read);
+        user.grants = vec![
+            Grant { db: String::from("shop"), role: Role::ReadWrite },
+            Grant { db: String::from("logs"), role: Role::Read },
+            Grant::all(Role::Read)
+        ];
+        let bytes = (Entry::PutUser { name: String::from("alice"), user: user.clone() }).encode();
+        assert_eq!(bytes[0], 22);
+        let Entry::PutUser { user: back, .. } = Entry::decode(&bytes).unwrap() else {
+            panic!("not a user")
+        };
+        assert_eq!(back, user);
+    }
+
+    #[test]
+    fn a_user_with_no_grants_or_a_grant_on_a_name_that_is_not_a_database_is_refused() {
+        let mut user = a_user(Role::Read);
+        user.grants = Vec::new();
+        let bytes = (Entry::PutUser { name: String::from("a"), user: user.clone() }).encode();
+        assert!(Entry::decode(&bytes).is_err());
+        for bad in ["", "a b", "admin"] {
+            user.grants = vec![Grant { db: bad.to_string(), role: Role::Read }];
+            let bytes = (Entry::PutUser { name: String::from("a"), user: user.clone() }).encode();
+            assert!(Entry::decode(&bytes).is_err(), "{:?}", bad);
+        }
     }
 
     #[test]

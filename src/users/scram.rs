@@ -6,7 +6,7 @@ use ring::hmac;
 use ring::pbkdf2;
 use ring::rand::{ SecureRandom, SystemRandom };
 
-use super::{ Role, User };
+use super::{ Grant, User };
 use crate::error::Error;
 
 // SCRAM-SHA-256 as in RFC 5802 and RFC 7677, the server side
@@ -78,7 +78,7 @@ pub struct Exchange {
     stored_key: [u8; 32],
     server_key: [u8; 32],
     // None when the name is not a user, and the exchange can only fail
-    role: Option<Role>,
+    grants: Option<Vec<Grant>>,
 }
 
 // the client's first message, "n,,n=<name>,r=<nonce>". `find` looks the user up
@@ -110,9 +110,9 @@ fn start_with(
         return Err(bad());
     }
 
-    let (salt, iterations, stored_key, server_key, role) = match find(name) {
+    let (salt, iterations, stored_key, server_key, grants) = match find(name) {
         Some(user) =>
-            (user.salt, user.iterations, user.stored_key, user.server_key, Some(user.role)),
+            (user.salt, user.iterations, user.stored_key, user.server_key, Some(user.grants)),
         None => {
             // keys nobody has, so no proof will ever match
             let mut nothing = [0u8; 32];
@@ -130,7 +130,7 @@ fn start_with(
         nonce,
         stored_key,
         server_key,
-        role,
+        grants,
     };
     Ok((exchange, server_first))
 }
@@ -140,8 +140,8 @@ impl Exchange {
         &self.name
     }
 
-    // the client's last message, "c=biws,r=<nonce>,p=<proof>". Gives the role and the server's "v=<signature>"
-    pub fn finish(self, client_final: &str) -> Result<(Role, String), Error> {
+    // the client's last message, "c=biws,r=<nonce>,p=<proof>". Gives the grants and the server's "v=<signature>"
+    pub fn finish(self, client_final: &str) -> Result<(Vec<Grant>, String), Error> {
         let failed = || Error::unauthorized("authentication failed");
         let (without_proof, proof) = client_final.rsplit_once(",p=").ok_or_else(failed)?;
         // biws is "n,,", no channel binding
@@ -160,10 +160,10 @@ impl Exchange {
         }
 
         let proven = same(&sha256(&client_key), &self.stored_key);
-        match self.role {
-            Some(role) if proven => {
+        match self.grants {
+            Some(grants) if proven => {
                 let server_signature = sign(&self.server_key, message.as_bytes());
-                Ok((role, format!("v={}", base64(&server_signature))))
+                Ok((grants, format!("v={}", base64(&server_signature))))
             }
             _ => Err(failed()),
         }
@@ -260,11 +260,12 @@ pub fn client_final(password: &str, client_first: &str, server_first: &str) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::Role;
 
     fn user(password: &str, role: Role) -> User {
         let salt = vec![7u8; SALT_LEN];
         let (stored_key, server_key) = derive(password, &salt, 4096);
-        User { role, salt, iterations: 4096, stored_key, server_key }
+        User { grants: vec![Grant::all(role)], salt, iterations: 4096, stored_key, server_key }
     }
 
     #[test]
@@ -307,7 +308,13 @@ mod tests {
     fn the_example_of_rfc_7677_comes_out_the_same() {
         let salt = unbase64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let (stored_key, server_key) = derive("pencil", &salt, 4096);
-        let stored = User { role: Role::Read, salt, iterations: 4096, stored_key, server_key };
+        let stored = User {
+            grants: vec![Grant::all(Role::Read)],
+            salt,
+            iterations: 4096,
+            stored_key,
+            server_key,
+        };
 
         let (exchange, first) = start_with(
             "n,,n=user,r=rOprNGfwEbeRWgbNEkqO",
@@ -321,8 +328,8 @@ mod tests {
 
         let last =
             "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
-        let (role, signature) = exchange.finish(last).unwrap();
-        assert_eq!(role, Role::Read);
+        let (grants, signature) = exchange.finish(last).unwrap();
+        assert_eq!(grants, vec![Grant::all(Role::Read)]);
         assert_eq!(signature, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
     }
 
@@ -333,8 +340,8 @@ mod tests {
         let (exchange, server_first) = start(first, |_| Some(stored.clone())).unwrap();
         let (last, expected) = client_final("correct horse", first, &server_first);
 
-        let (role, signature) = exchange.finish(&last).unwrap();
-        assert_eq!(role, Role::ReadWrite);
+        let (grants, signature) = exchange.finish(&last).unwrap();
+        assert_eq!(grants, vec![Grant::all(Role::ReadWrite)]);
         assert_eq!(signature, expected);
     }
 

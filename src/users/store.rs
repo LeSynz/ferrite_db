@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{ AtomicU64, Ordering };
 
-use super::{ check_name, Role, User };
+use super::{ check_name, Grant, User };
 use crate::error::Error;
 use crate::storage::log::{ Entry, Log, SyncPolicy };
 
@@ -75,19 +75,19 @@ impl UserStore {
         self.users.get(name)
     }
 
-    pub fn users(&self) -> Vec<(&str, Role)> {
+    pub fn users(&self) -> Vec<(&str, &[Grant])> {
         let mut users: Vec<_> = self.users
             .iter()
-            .map(|(name, user)| (name.as_str(), user.role))
+            .map(|(name, user)| (name.as_str(), user.grants.as_slice()))
             .collect();
-        users.sort();
+        users.sort_by_key(|(name, _)| *name);
         users
     }
 
     fn admins(&self) -> usize {
         self.users
             .values()
-            .filter(|user| user.role == Role::Admin)
+            .filter(|user| user.is_server_admin())
             .count()
     }
 
@@ -131,10 +131,10 @@ impl UserStore {
         if self.users.contains_key(name) {
             return Err(Error::duplicate(format!("user {} exists already", name)));
         }
-        if self.users.is_empty() && user.role != Role::Admin {
+        if self.users.is_empty() && !user.is_server_admin() {
             return Err(
                 Error::invalid(
-                    "the first user has to be an admin, or there is nobody to make the others"
+                    "the first user has to be an admin on *, or there is nobody to make the others"
                 )
             );
         }
@@ -143,23 +143,22 @@ impl UserStore {
         self.changed(Entry::PutUser { name: name.to_string(), user })
     }
 
-    // `keys` has the new password in a user with some role, only its keys are taken. The role is `role`, or what the user had
+    // `keys` has the new password in a user with some grants, only its keys are taken. The grants are `grants`, or what the user had
     pub fn update_user(
         &mut self,
         name: &str,
         keys: Option<User>,
-        role: Option<Role>
+        grants: Option<Vec<Grant>>
     ) -> Result<(), Error> {
         self.healthy()?;
         let Some(current) = self.users.get(name) else {
             return Err(Error::invalid(format!("there is no user {}", name)));
         };
-        let role = role.unwrap_or(current.role);
-        if current.role == Role::Admin && role != Role::Admin && self.admins() == 1 {
-            return Err(Error::invalid("the last admin can't be given another role"));
-        }
         let mut user = keys.unwrap_or_else(|| current.clone());
-        user.role = role;
+        user.grants = grants.unwrap_or_else(|| current.grants.clone());
+        if current.is_server_admin() && !user.is_server_admin() && self.admins() == 1 {
+            return Err(Error::invalid("the last admin can't lose its admin grant on *"));
+        }
         self.users.insert(name.to_string(), user.clone());
         self.changed(Entry::PutUser { name: name.to_string(), user })
     }
@@ -169,7 +168,7 @@ impl UserStore {
         let Some(current) = self.users.get(name) else {
             return Err(Error::invalid(format!("there is no user {}", name)));
         };
-        if self.users.len() == 1 || (current.role == Role::Admin && self.admins() == 1) {
+        if self.users.len() == 1 || (current.is_server_admin() && self.admins() == 1) {
             return Err(Error::invalid("the last admin can't be dropped"));
         }
         self.users.remove(name);
@@ -184,6 +183,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::users::{ scram, Role };
 
     fn temp_log(name: &str) -> PathBuf {
         let path = PathBuf::from(
@@ -197,6 +197,19 @@ mod tests {
         User::new("a long enough password", role).unwrap()
     }
 
+    fn star(role: Role) -> Option<Vec<Grant>> {
+        Some(vec![Grant::all(role)])
+    }
+
+    // for the users that have one role for everything
+    fn roles(users: &UserStore) -> Vec<(&str, Role)> {
+        users
+            .users()
+            .into_iter()
+            .map(|(name, grants)| (name, grants[0].role))
+            .collect()
+    }
+
     #[test]
     fn users_are_made_changed_and_dropped() {
         let mut users = UserStore::new();
@@ -204,7 +217,7 @@ mod tests {
         users.create_user("alice", user(Role::Admin)).unwrap();
         users.create_user("bob", user(Role::Read)).unwrap();
         assert!(users.auth_required());
-        assert_eq!(users.users(), vec![("alice", Role::Admin), ("bob", Role::Read)]);
+        assert_eq!(roles(&users), vec![("alice", Role::Admin), ("bob", Role::Read)]);
 
         let error = users.create_user("bob", user(Role::Read)).unwrap_err();
         assert!(matches!(error, Error::Duplicate(_)));
@@ -213,16 +226,16 @@ mod tests {
         }
 
         let before = users.user("bob").unwrap().clone();
-        users.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+        users.update_user("bob", None, star(Role::ReadWrite)).unwrap();
         let after = users.user("bob").unwrap();
-        assert_eq!(after.role, Role::ReadWrite);
+        assert_eq!(after.grants, vec![Grant::all(Role::ReadWrite)]);
         assert_eq!((&after.salt, after.stored_key), (&before.salt, before.stored_key));
 
         users.update_user("bob", Some(user(Role::Read)), None).unwrap();
         let after = users.user("bob").unwrap();
-        assert_eq!(after.role, Role::ReadWrite);
+        assert_eq!(after.grants, vec![Grant::all(Role::ReadWrite)]);
         assert_ne!(after.stored_key, before.stored_key);
-        assert!(users.update_user("nobody", None, Some(Role::Read)).is_err());
+        assert!(users.update_user("nobody", None, star(Role::Read)).is_err());
 
         users.drop_user("bob").unwrap();
         assert!(users.user("bob").is_none());
@@ -237,18 +250,18 @@ mod tests {
             users.create_user("alice", user(Role::Admin)).unwrap();
             users.create_user("bob", user(Role::Read)).unwrap();
             users.create_user("carol", user(Role::Read)).unwrap();
-            users.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+            users.update_user("bob", None, star(Role::ReadWrite)).unwrap();
             users.drop_user("carol").unwrap();
         }
 
         let mut users = UserStore::open(&path).unwrap();
-        assert_eq!(users.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
+        assert_eq!(roles(&users), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
         let keys = users.user("alice").unwrap().clone();
 
         users.compact();
         drop(users);
         let users = UserStore::open(&path).unwrap();
-        assert_eq!(users.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
+        assert_eq!(roles(&users), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
         assert_eq!(users.user("alice").unwrap(), &keys);
         fs::remove_file(&path).unwrap();
     }
@@ -260,11 +273,11 @@ mod tests {
         users.compact_min = 20;
         users.create_user("alice", user(Role::Admin)).unwrap();
         for _ in 0..50 {
-            users.update_user("alice", None, Some(Role::Admin)).unwrap();
+            users.update_user("alice", None, star(Role::Admin)).unwrap();
         }
         assert!(users.log.as_ref().unwrap().len() < 20);
         drop(users);
-        assert_eq!(UserStore::open(&path).unwrap().users(), vec![("alice", Role::Admin)]);
+        assert_eq!(roles(&UserStore::open(&path).unwrap()), vec![("alice", Role::Admin)]);
         fs::remove_file(&path).unwrap();
     }
 
@@ -302,14 +315,14 @@ mod tests {
         users.create_user("alice", user(Role::Admin)).unwrap();
         users.create_user("bob", user(Role::Read)).unwrap();
         assert!(users.drop_user("alice").is_err());
-        assert!(users.update_user("alice", None, Some(Role::ReadWrite)).is_err());
+        assert!(users.update_user("alice", None, star(Role::ReadWrite)).is_err());
         users.update_user("alice", Some(user(Role::Admin)), None).unwrap();
 
-        users.update_user("bob", None, Some(Role::Admin)).unwrap();
-        users.update_user("alice", None, Some(Role::Read)).unwrap();
+        users.update_user("bob", None, star(Role::Admin)).unwrap();
+        users.update_user("alice", None, star(Role::Read)).unwrap();
         assert!(users.drop_user("bob").is_err());
         users.drop_user("alice").unwrap();
-        assert_eq!(users.users(), vec![("bob", Role::Admin)]);
+        assert_eq!(roles(&users), vec![("bob", Role::Admin)]);
     }
 
     #[test]
@@ -338,11 +351,173 @@ mod tests {
         users.create_user("alice", user(Role::Admin)).unwrap();
         users.create_user("bob", user(Role::Read)).unwrap();
         assert_eq!(seen(), 2);
-        users.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
+        users.update_user("bob", None, star(Role::ReadWrite)).unwrap();
         assert_eq!(seen(), 3);
         users.drop_user("bob").unwrap();
         assert_eq!(seen(), 4);
         assert!(users.drop_user("bob").is_err());
         assert_eq!(seen(), 4);
+    }
+
+    // written by the binary before grants: boss (admin), writer (made read, changed to readWrite), reader (read) and
+    // gone (readWrite, dropped), each with the password "<name> password"
+    const OLD: &[u8] = include_bytes!("fixtures/old_users.bin");
+
+    // the op of every entry in a users log
+    fn ops(path: &PathBuf) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        let mut ops = Vec::new();
+        let mut at = 8;
+        while at < bytes.len() {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            ops.push(bytes[at + 8]);
+            at += len + 12;
+        }
+        ops
+    }
+
+    fn login(users: &UserStore, name: &str, password: &str) -> Option<Vec<Grant>> {
+        let first = format!("n,,n={},r=clientnonce0123", name);
+        let (exchange, server_first) = scram::start(&first, |n| users.user(n).cloned()).unwrap();
+        let (last, _) = scram::client_final(password, &first, &server_first);
+        exchange
+            .finish(&last)
+            .ok()
+            .map(|(grants, _)| grants)
+    }
+
+    #[test]
+    fn a_users_log_from_before_grants_is_read_as_grants_on_every_database_and_still_logs_in() {
+        let path = temp_log("old_format");
+        fs::write(&path, OLD).unwrap();
+        assert_eq!(ops(&path), vec![6, 6, 6, 6, 6, 7]);
+
+        let users = UserStore::open(&path).unwrap();
+        assert_eq!(
+            roles(&users),
+            vec![("boss", Role::Admin), ("reader", Role::Read), ("writer", Role::ReadWrite)]
+        );
+        for (_, grants) in users.users() {
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].db, "*");
+        }
+        assert!(users.auth_required());
+        for (name, role) in [
+            ("boss", Role::Admin),
+            ("reader", Role::Read),
+            ("writer", Role::ReadWrite),
+        ] {
+            let grants = login(&users, name, &format!("{} password", name));
+            assert_eq!(grants, Some(vec![Grant::all(role)]), "{}", name);
+            assert_eq!(login(&users, name, "not the password"), None, "{}", name);
+        }
+        assert_eq!(login(&users, "gone", "gone password"), None);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn compaction_writes_a_user_from_the_old_form_only_in_the_new_one() {
+        let path = temp_log("old_then_compacted");
+        fs::write(&path, OLD).unwrap();
+        let mut users = UserStore::open(&path).unwrap();
+        users.compact();
+        drop(users);
+        assert_eq!(ops(&path), vec![22, 22, 22]);
+
+        let users = UserStore::open(&path).unwrap();
+        assert_eq!(
+            roles(&users),
+            vec![("boss", Role::Admin), ("reader", Role::Read), ("writer", Role::ReadWrite)]
+        );
+        assert_eq!(
+            login(&users, "writer", "writer password"),
+            Some(vec![Grant::all(Role::ReadWrite)])
+        );
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_change_to_an_old_user_is_written_in_the_new_form_next_to_the_old_entries() {
+        let path = temp_log("old_then_changed");
+        fs::write(&path, OLD).unwrap();
+        {
+            let mut users = UserStore::open(&path).unwrap();
+            let grants = vec![Grant { db: String::from("shop"), role: Role::Read }];
+            users.update_user("reader", None, Some(grants)).unwrap();
+        }
+        assert_eq!(ops(&path), vec![6, 6, 6, 6, 6, 7, 22]);
+        let users = UserStore::open(&path).unwrap();
+        let reader = login(&users, "reader", "reader password").unwrap();
+        assert_eq!(reader, vec![Grant { db: String::from("shop"), role: Role::Read }]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn grants_are_made_changed_and_kept_through_a_restart_and_a_compaction() {
+        let path = temp_log("grants");
+        let shop = |role| Grant { db: String::from("shop"), role };
+        let logs = |role| Grant { db: String::from("logs"), role };
+        {
+            let mut users = UserStore::open(&path).unwrap();
+            users.create_user("boss", user(Role::Admin)).unwrap();
+            let one = User::with_grants("a long enough password", vec![shop(Role::ReadWrite)]);
+            users.create_user("amy", one.unwrap()).unwrap();
+            let two = User::with_grants(
+                "a long enough password",
+                vec![shop(Role::Read), logs(Role::Admin)]
+            );
+            users.create_user("bea", two.unwrap()).unwrap();
+            users
+                .update_user("amy", None, Some(vec![logs(Role::Read), Grant::all(Role::Read)]))
+                .unwrap();
+            users.update_user("bea", None, Some(vec![shop(Role::Admin)])).unwrap();
+        }
+        let check = |users: &UserStore| {
+            let listed: Vec<_> = users
+                .users()
+                .into_iter()
+                .map(|(n, g)| (n, g.to_vec()))
+                .collect();
+            assert_eq!(
+                listed,
+                vec![
+                    ("amy", vec![logs(Role::Read), Grant::all(Role::Read)]),
+                    ("bea", vec![shop(Role::Admin)]),
+                    ("boss", vec![Grant::all(Role::Admin)])
+                ]
+            );
+        };
+        let mut users = UserStore::open(&path).unwrap();
+        check(&users);
+        users.compact();
+        drop(users);
+        assert_eq!(ops(&path), vec![22, 22, 22]);
+        check(&UserStore::open(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_an_admin_on_every_database_counts_as_the_first_or_the_last_admin() {
+        let mut users = UserStore::new();
+        let on_shop = User::with_grants(
+            "a long enough password",
+            vec![Grant { db: String::from("shop"), role: Role::Admin }]
+        ).unwrap();
+        assert!(users.create_user("shopkeeper", on_shop).is_err());
+        users.create_user("boss", user(Role::Admin)).unwrap();
+        let on_shop = User::with_grants(
+            "a long enough password",
+            vec![Grant { db: String::from("shop"), role: Role::Admin }]
+        ).unwrap();
+        users.create_user("shopkeeper", on_shop).unwrap();
+
+        // boss is the only one who can make users, so it stays one, and the shop admin doesn't count
+        assert!(users.drop_user("boss").is_err());
+        let only_shop = vec![Grant { db: String::from("shop"), role: Role::Admin }];
+        assert!(users.update_user("boss", None, Some(only_shop)).is_err());
+        users.update_user("shopkeeper", None, star(Role::Admin)).unwrap();
+        let only_read = vec![Grant { db: String::from("shop"), role: Role::Read }];
+        users.update_user("boss", None, Some(only_read)).unwrap();
+        assert!(users.drop_user("shopkeeper").is_err());
     }
 }

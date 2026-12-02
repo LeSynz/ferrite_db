@@ -89,7 +89,7 @@ mod tests {
     use crate::document::value::Value;
     use crate::engine::databases::Databases;
     use crate::query::find::FindOptions;
-    use crate::users::Role;
+    use crate::users::{ Grant, Role };
     use crate::users::scram;
     use crate::users::store::UserStore;
 
@@ -124,7 +124,9 @@ mod tests {
         assert!(!data.join("_users.log.migrating").exists());
 
         let users = UserStore::open(&data.join(USERS_LOG)).unwrap();
-        assert_eq!(users.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
+        let all_admin = [Grant::all(Role::Admin)];
+        let all_write = [Grant::all(Role::ReadWrite)];
+        assert_eq!(users.users(), vec![("alice", &all_admin[..]), ("bob", &all_write[..])]);
         assert!(users.auth_required());
         let alice = users.user("alice").unwrap();
         assert_eq!(

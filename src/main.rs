@@ -68,7 +68,19 @@ fn sync_logs_on_signal(_databases: Arc<Databases>, _users_log: PathBuf) {}
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let addr = args.next().unwrap_or_else(|| String::from("127.0.0.1:7878"));
+    // the argument wins over FERRITE_ADDR
+    let addr = match args.next() {
+        Some(addr) => addr,
+        None =>
+            match std::env::var("FERRITE_ADDR") {
+                Ok(addr) => addr,
+                Err(std::env::VarError::NotPresent) => String::from("127.0.0.1:7878"),
+                Err(_) => {
+                    eprintln!("FERRITE_ADDR is not valid text");
+                    process::exit(1);
+                }
+            }
+    };
 
     // "group", or milliseconds between fsyncs, where 0 syncs on every write
     let policy = match args.next().as_deref() {

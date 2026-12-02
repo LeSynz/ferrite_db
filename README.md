@@ -22,7 +22,7 @@ It runs as a TCP server. Each request and each response is one line of JSON, or 
 - MongoDB-style filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$exists`, `$not`, `$mod`, `$type`, `$regex` (with `$options` of `i`, `m`, `s`, `x`, also as an item of `$in` and `$nin`), `$and`, `$or`, and for arrays `$all`, `$size`, `$elemMatch`
 - Update operators: `$set`, `$inc`, `$mul`, `$min`, `$max`, `$unset`, `$rename`, `$push` (with `$each`, `$position`, `$sort` and `$slice`), `$addToSet`, `$pop`, `$pull`, `$pullAll`, `$bit` and `$currentDate`. `$setOnInsert`, and `"upsert": true` on an update, which inserts a document built from the equalities of the filter when nothing matches. Paths can use the positional `$`, `$[]` and `$[name]` with `arrayFilters` (which can have `$and` and `$or`), as in MongoDB
 - `aggregate` pipelines: `$match`, `$project`, `$addFields`, `$set`, `$unset`, `$sort`, `$skip`, `$limit`, `$count`, `$group`, `$unwind`, `$lookup`, `$replaceRoot`, `$replaceWith` and `$sortByCount`, with the usual expression operators
-- Users with roles, logging in with SCRAM-SHA-256, and a token for an admin
+- Users with roles for each database, logging in with SCRAM-SHA-256, and a token for an admin
 - Indexes on a field, which make equality, `$in` and range (`$gt`, `$gte`, `$lt`, `$lte`) lookups fast
 - An append-only log, in a compact binary format with a checksum on every record, that is replayed on startup, so data survives a restart. It rewrites itself once it is mostly out-of-date entries, so it doesn't grow forever
 
@@ -69,7 +69,7 @@ Then name the database to work in (it is made by the first write to it), and typ
 - **`listCollections`** replies with the sorted `collections` that hold a document or an index. **`drop`** (`collection`) replies `dropped` true or false and removes the collection and its indexes. **`dropDatabase`** closes the selected database, deletes its log file and replies with how many collections it had.
 - **Databases.** Every request takes a `db`, or the connection has one from `use` (`{"cmd":"use","db":"shop"}`), which a `db` in a request overrides. With neither the request is a `bad_request`. A name is 1 to 64 letters, digits, `_` or `-`, and `admin`, `local` and `_users` can't be used. A database is made by the first write to it, a read of one that isn't there finds it empty, and **`listDatabases`** replies with the `databases` there are. Users are not in a database, they are for the whole server.
 
-Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`. Data is in the directory named by `FERRITE_DATA` (default `ferrite_data` in the directory the server runs in): one log, `<name>.log`, for each database and `_users.log` for the users. A `ferrite.log` (or the file `FERRITE_LOG` names) from before there were databases is moved there on the first start as the database `default`, with its users, and kept as `ferrite.log.old`.
+Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. The server listens on `127.0.0.1:7878`. Set `FERRITE_ADDR` or pass an address as the first argument to change that (`cargo run -- 0.0.0.0:9000`), and the argument wins if both are given. Data is in the directory named by `FERRITE_DATA` (default `ferrite_data` in the directory the server runs in): one log, `<name>.log`, for each database and `_users.log` for the users. A `ferrite.log` (or the file `FERRITE_LOG` names) from before there were databases is moved there on the first start as the database `default`, with its users, and kept as `ferrite.log.old`.
 
 The second argument sets how the log reaches the disk:
 
@@ -113,18 +113,18 @@ A wrong token gets an error and the connection is closed. A client that doesn't 
 
 ## Users
 
-Users have a name, a password and one role, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. Roles: `read` (find, get, count, aggregate, distinct, listCollections), `readWrite` (also insert, update, delete, createIndex, findOneAndUpdate, findOneAndDelete, replace, drop) and `admin` (also dropDatabase, compact and the user commands). A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
+Users have a name, a password and a list of grants, and log in with SCRAM-SHA-256, so the password never goes over the connection and the server only keeps what it needs to check a proof of it. A grant is a database and a role, `{"db":"shop","role":"readWrite"}`, and `"db":"*"` is every database. Roles: `read` (find, get, count, aggregate, distinct, listCollections), `readWrite` (also insert, update, delete, createIndex, findOneAndUpdate, findOneAndDelete, replace, drop) and `admin` (also dropDatabase and compact). A request is checked against the database it is for: the strongest grant on that database, or on `*`, has to be at least what the request takes. `use` on a database with no grant is `unauthorized`, and `listDatabases` only lists the ones with a grant. The commands for the users (`createUser`, `updateUser`, `dropUser`, `users`) are for the whole server and take an `admin` grant on `*`, so an admin of one database can't make users. A user name is 1 to 64 letters, digits or `_ . - @`, a password 8 to 256 characters of ASCII (letters, digits, punctuation and spaces).
 
-An admin, the token for the first one, manages them:
+An admin on `*`, the token for the first one, manages them:
 
 ```
-{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}
-{"cmd":"updateUser","user":"alice","password":"another one","role":"read"}
+{"cmd":"createUser","user":"alice","password":"correct horse","grants":[{"db":"shop","role":"readWrite"},{"db":"logs","role":"read"}]}
+{"cmd":"updateUser","user":"alice","password":"another one","grants":[{"db":"shop","role":"read"}]}
 {"cmd":"dropUser","user":"alice"}
 {"cmd":"users"}
 ```
 
-`updateUser` takes a password, a role or both. The password of `createUser` and `updateUser` does cross the connection, so use TLS. The first user has to be an admin. Once there has been a user, every new connection has to log in, with the token or as a user, even if all the users are dropped again. A connection that was open before the first user was made has to log in at its next request. A connection of a user who is dropped, or given another role, is closed at its next request, and the user logs in again to get the new role. The token is not tied to a user, so it is not affected.
+A database in a grant follows the rules for database names, each can be there once, and the list can't be empty. `"role":"admin"` instead of `grants` is the shorthand for one grant on `*`, which is what a user was before grants, so older clients keep working. `users` lists the `grants` of each user, and also the `role` for a user whose only grant is on `*`. `updateUser` takes a password, grants (or a role) or both, and the grants it is given replace the old ones. The password of `createUser` and `updateUser` does cross the connection, so use TLS. The first user has to be an admin on `*`, and the last one can't lose that. Once there has been a user, every new connection has to log in, with the token or as a user, even if all the users are dropped again. A connection that was open before the first user was made has to log in at its next request. A connection of a user who is dropped, or given other grants, is closed at its next request, and the user logs in again to get the new ones. The token is not tied to a user, so it is not affected. A users log from before grants is read as one grant on `*` for each user, and is written in the new form when it is next rewritten.
 
 A login is the two messages of SCRAM, in the `payload` of a command, the same strings as in RFC 5802 and RFC 7677 (no channel binding):
 
