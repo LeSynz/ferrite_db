@@ -39,4 +39,6 @@ CONTROL
 
 mkdir -p target/deb
 dpkg-deb --root-owner-group --build "$pkg" "target/deb/$name.deb"
+# the installer downloads this name from the latest release
+cp "target/deb/$name.deb" "target/deb/ferrite-db_${arch}.deb"
 echo "target/deb/$name.deb"
