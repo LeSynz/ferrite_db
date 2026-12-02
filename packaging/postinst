@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+	configure)
+		if ! getent group ferrite >/dev/null; then
+			addgroup --system ferrite
+		fi
+		if ! getent passwd ferrite >/dev/null; then
+			adduser --system --ingroup ferrite --no-create-home --home /nonexistent --shell /usr/sbin/nologin --gecos "ferrite_db" ferrite
+		fi
+
+		install -d -o ferrite -g ferrite -m 0750 /var/lib/ferrite
+		install -d -o root -g ferrite -m 0750 /etc/ferrite
+		chown root:ferrite /etc/ferrite/ferrite.conf
+		chmod 0640 /etc/ferrite/ferrite.conf
+
+		if [ -d /run/systemd/system ]; then
+			systemctl daemon-reload
+			if [ -z "$2" ]; then
+				# safe: the default config listens on loopback, so no token is needed
+				systemctl enable ferrite.service
+				systemctl start ferrite.service
+			else
+				systemctl restart ferrite.service
+			fi
+		fi
+		;;
+esac
+
+exit 0

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi
+
+# purge removes the config but never /var/lib/ferrite or the ferrite user: the package must not delete data
+exit 0

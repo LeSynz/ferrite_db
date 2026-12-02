@@ -1,0 +1,29 @@
+[Unit]
+Description=ferrite_db document database
+After=network.target
+
+[Service]
+Type=simple
+User=ferrite
+Group=ferrite
+Environment=FERRITE_DATA=/var/lib/ferrite
+EnvironmentFile=-/etc/ferrite/ferrite.conf
+ExecStart=/usr/bin/ferrite_db
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+LimitNOFILE=65536
+StateDirectory=ferrite
+StateDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ferrite
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ferrite
+# MemoryMax=  set above FERRITE_MAX_MEMORY plus headroom, e.g. 1536M for FERRITE_MAX_MEMORY=1024
+
+[Install]
+WantedBy=multi-user.target
