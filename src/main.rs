@@ -1,16 +1,18 @@
 use std::net::{ TcpListener, ToSocketAddrs };
 use std::path::{ Path, PathBuf };
 use std::process;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{ AtomicI32, Ordering };
 #[cfg(unix)]
 use std::thread;
 use std::time::Duration;
 
-use crate::engine::database::Database;
-use crate::engine::memory;
+use crate::engine::databases::{ Databases, USERS_LOG };
+use crate::engine::{ memory, migrate };
 use crate::server::{ auth, tls };
 use crate::storage::log::{ self, SyncPolicy };
+use crate::users::store::UserStore;
 
 mod document;
 mod engine;
@@ -20,6 +22,9 @@ mod query;
 mod server;
 mod storage;
 mod users;
+
+// the service will use /var/lib/ferrite, until then the current directory
+const DEFAULT_DATA: &str = "ferrite_data";
 
 #[cfg(unix)]
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -36,7 +41,7 @@ extern "C" fn on_signal(signum: i32) {
 }
 
 #[cfg(unix)]
-fn sync_log_on_signal(log_path: PathBuf) {
+fn sync_logs_on_signal(databases: Arc<Databases>, users_log: PathBuf) {
     unsafe {
         signal(2, on_signal);
         signal(15, on_signal);
@@ -45,8 +50,11 @@ fn sync_log_on_signal(log_path: PathBuf) {
         loop {
             let signum = SIGNAL.load(Ordering::Relaxed);
             if signum != 0 {
-                if let Err(e) = log::sync_path(&log_path) {
-                    eprintln!("cannot sync the log: {}", e);
+                for (path, e) in databases.sync_all() {
+                    eprintln!("cannot sync {}: {}", path.display(), e);
+                }
+                if let Err(e) = log::sync_path(&users_log) {
+                    eprintln!("cannot sync the users log: {}", e);
                 }
                 process::exit(128 + signum);
             }
@@ -56,7 +64,7 @@ fn sync_log_on_signal(log_path: PathBuf) {
 }
 
 #[cfg(not(unix))]
-fn sync_log_on_signal(_log_path: PathBuf) {}
+fn sync_logs_on_signal(_databases: Arc<Databases>, _users_log: PathBuf) {}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -162,25 +170,45 @@ fn main() {
         }
     };
 
-    let log_path = std::env
+    let data = std::env
+        ::var_os("FERRITE_DATA")
+        .map_or_else(|| PathBuf::from(DEFAULT_DATA), PathBuf::from);
+    let data = std::path::absolute(&data).unwrap_or(data);
+
+    // the log of a server from before there were databases, moved into the data directory if there is one
+    let old_log = std::env
         ::var_os("FERRITE_LOG")
         .map_or_else(|| PathBuf::from("ferrite.log"), PathBuf::from);
-    let log_path = std::path::absolute(&log_path).unwrap_or(log_path);
+    let old_log = std::path::absolute(&old_log).unwrap_or(old_log);
 
     // before the port, so clients don't sit in the backlog during a long replay
-    println!("opening {}", log_path.display());
-    let db = Database::open(&log_path, policy).unwrap_or_else(|e| {
+    println!("opening {}", data.display());
+    match migrate::from_single_log(&old_log, &data) {
+        Ok(true) => println!("moved {} into the database default", old_log.display()),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
+    }
+    let databases = Databases::open(&data, policy).unwrap_or_else(|e| {
         eprintln!("{}", e);
         process::exit(1);
     });
+    let users_log = data.join(USERS_LOG);
+    let users = UserStore::open(&users_log).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        process::exit(1);
+    });
+    let databases = Arc::new(databases);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("cannot listen on {}: {}", addr, e);
         process::exit(1);
     });
-    sync_log_on_signal(log_path);
+    sync_logs_on_signal(databases.clone(), users_log);
 
     if let Some(max) = max_memory {
-        memory::watch(max, db.full_flag());
+        memory::watch(max, databases.full_flag());
     }
 
     println!(
@@ -193,13 +221,13 @@ fn main() {
         },
         if token.is_some() {
             " (token required)"
-        } else if db.auth_required() {
+        } else if users.auth_required() {
             " (login required)"
         } else {
             ""
         }
     );
-    server::serve_with(listener, db, server::Limits::default(), token, tls);
+    server::serve_with(listener, databases, users, server::Limits::default(), token, tls);
 }
 
 // checks the name as given, since that is what gets bound

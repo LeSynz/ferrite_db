@@ -9,25 +9,32 @@ use std::time::{ Duration, Instant };
 use rustls::{ ServerConnection, StreamOwned };
 
 use crate::engine::database::Database;
+use crate::engine::databases::{ self, Databases, Handle };
 use crate::error::{ Error, Throttle };
 use crate::document::document::Document;
 use crate::document::json::document_to_json;
 use crate::protocol::request::{
+    Call,
     MAX_REPLY,
     Request,
     authenticated,
+    database_list,
+    dropped_database,
     error,
     read,
+    read_users,
     scram_reply,
+    selected_database,
     too_big,
     unconfirmed,
     write_exclusive,
     write_shared,
+    write_users,
 };
 use crate::protocol::wire::{ self, MAGIC };
-use crate::storage::log::Durable;
 use crate::users::Role;
 use crate::users::scram::{ self, Exchange };
+use crate::users::store::UserStore;
 
 use tls::Tls;
 
@@ -168,13 +175,13 @@ fn address_key(ip: IpAddr) -> IpAddr {
 
 pub fn serve_with(
     listener: TcpListener,
-    db: Database,
+    databases: Arc<Databases>,
+    users: UserStore,
     limits: Limits,
     token: Option<String>,
     tls: Option<Arc<Tls>>
 ) {
-    let durable = db.durable();
-    let db = Arc::new(RwLock::new(db));
+    let users = Arc::new(RwLock::new(users));
     let token: Option<Arc<str>> = token.map(Arc::from);
     let active = Arc::new(AtomicUsize::new(0));
     let per_address: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -221,16 +228,16 @@ pub fn serve_with(
         }
 
         let slot = Slot { active: Arc::clone(&active), per_address: Arc::clone(&per_address), ip };
-        let db = Arc::clone(&db);
-        let durable = durable.clone();
+        let databases = Arc::clone(&databases);
+        let users = Arc::clone(&users);
         let token = token.clone();
         let tls = tls.clone();
         let failures = Arc::clone(&failures);
         let spawned = thread::Builder::new().spawn(move || {
             let _slot = slot;
             let context = Context {
-                db: &db,
-                durable: durable.as_ref(),
+                databases: &databases,
+                users: &users,
                 limits,
                 token: token.as_deref(),
                 failures: &failures,
@@ -329,8 +336,8 @@ impl Failures {
 }
 
 struct Context<'a> {
-    db: &'a RwLock<Database>,
-    durable: Option<&'a Durable>,
+    databases: &'a Databases,
+    users: &'a RwLock<UserStore>,
     limits: Limits,
     token: Option<&'a str>,
     failures: &'a Failures,
@@ -359,8 +366,8 @@ impl Watch {
 fn run(stream: TcpStream, tls: Option<Arc<Tls>>, context: &Context) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (required, watch) = {
-        let db = shared(context.db);
-        (context.token.is_some() || db.auth_required(), Watch::new(db.user_generation()))
+        let users = shared(context.users);
+        (context.token.is_some() || users.auth_required(), Watch::new(users.user_generation()))
     };
     // handle moves the deadline on, this is for the TLS handshake and the first request
     let first = if required { context.limits.login_timeout } else { context.limits.idle_timeout };
@@ -390,6 +397,7 @@ fn handle<S: Connection>(
     let limits = context.limits;
     let mut role = if required { None } else { Some(Role::Admin) };
     let mut user: Option<String> = None;
+    let mut selected: Option<String> = None;
     let mut pending: Option<(Exchange, u64)> = None;
     let mut login_by = Instant::now() + limits.login_timeout;
     // when the request being waited for has to be all there, moved only by one that was answered
@@ -454,7 +462,7 @@ fn handle<S: Connection>(
                 }
 
                 match text {
-                    Some(text) => Request::parse(text),
+                    Some(text) => Call::parse(text),
                     None => Err(Error::bad_request("the request is not text")),
                 }
             }
@@ -472,7 +480,7 @@ fn handle<S: Connection>(
                 if read != len {
                     return Err(io::Error::from(ErrorKind::UnexpectedEof));
                 }
-                wire::decode(&line).and_then(Request::from_document)
+                wire::decode(&line).and_then(Call::from_document)
             }
         };
 
@@ -481,7 +489,7 @@ fn handle<S: Connection>(
                 match &user {
                     Some(name) => {
                         if
-                            shared(context.db)
+                            shared(context.users)
                                 .user(name)
                                 .map(|user| user.role) != Some(current)
                         {
@@ -507,8 +515,8 @@ fn handle<S: Connection>(
         let response = match role {
             None => {
                 let trying = matches!(
-                    request,
-                    Ok(Request::Auth { .. } | Request::ScramStart { .. })
+                    &request,
+                    Ok(Call { request: Request::Auth { .. } | Request::ScramStart { .. }, .. })
                 );
                 if trying && context.failures.locked(context.ip) {
                     let refusal = error(
@@ -537,7 +545,7 @@ fn handle<S: Connection>(
                     Login::Required => error(&Error::unauthorized("authentication required")),
                 }
             }
-            Some(role) => respond(context.db, context.durable, required, role, request),
+            Some(role) => respond(context, &mut selected, required, role, request),
         };
         reply(&mut reader, format, &response, limits.idle_timeout)?;
 
@@ -588,13 +596,13 @@ enum Login {
 
 // anything that is not a login, even a line that is not JSON, gets the same answer, so nothing is learned before logging in
 fn login(
-    request: Result<Request, Error>,
+    request: Result<Call, Error>,
     context: &Context,
     watch: &Watch,
     pending: &mut Option<(Exchange, u64)>
 ) -> Login {
     match request {
-        Ok(Request::Auth { token: given }) => {
+        Ok(Call { request: Request::Auth { token: given }, .. }) => {
             match context.token {
                 Some(token) if auth::same(given.as_bytes(), token.as_bytes()) => {
                     Login::Accepted { role: Role::Admin, response: authenticated(), user: None }
@@ -602,10 +610,10 @@ fn login(
                 _ => Login::Wrong,
             }
         }
-        Ok(Request::ScramStart { payload }) => {
+        Ok(Call { request: Request::ScramStart { payload }, .. }) => {
             // before the lookup, so a change in between is still seen later
             let seen = watch.generation.load(Ordering::Relaxed);
-            let find = |name: &str| { shared(context.db).user(name).cloned() };
+            let find = |name: &str| { shared(context.users).user(name).cloned() };
             match scram::start(&payload, find) {
                 Ok((exchange, first)) => {
                     *pending = Some((exchange, seen));
@@ -614,7 +622,7 @@ fn login(
                 Err(_) => Login::Wrong,
             }
         }
-        Ok(Request::ScramFinish { payload }) => {
+        Ok(Call { request: Request::ScramFinish { payload }, .. }) => {
             match pending.take() {
                 Some((exchange, seen)) => {
                     let name = exchange.name().to_string();
@@ -652,22 +660,28 @@ fn send(stream: &mut impl Write, reply: &[u8]) -> io::Result<()> {
 }
 
 fn respond(
-    db: &RwLock<Database>,
-    durable: Option<&Durable>,
+    context: &Context,
+    selected: &mut Option<String>,
     auth_enabled: bool,
     role: Role,
-    request: Result<Request, Error>
+    call: Result<Call, Error>
 ) -> Document {
+    let call = match call {
+        Ok(call) => call,
+        Err(e) => {
+            return error(&e);
+        }
+    };
+    let Call { db, request } = call;
     match request {
-        Err(e) => error(&e),
-        Ok(Request::Auth { .. } | Request::ScramStart { .. } | Request::ScramFinish { .. }) => {
+        Request::Auth { .. } | Request::ScramStart { .. } | Request::ScramFinish { .. } => {
             if auth_enabled {
                 error(&Error::bad_request("already logged in"))
             } else {
                 error(&Error::bad_request("authentication is not enabled"))
             }
         }
-        Ok(request) if request.needs() > role => {
+        request if request.needs() > role => {
             error(
                 &Error::unauthorized(
                     format!(
@@ -678,36 +692,98 @@ fn respond(
                 )
             )
         }
-        Ok(request) if request.is_write() => {
-            let response = run_write(db, request);
-            // taken on this thread right after the write, so it is this write's place
-            let position = Database::take_position();
-            if let (Some(durable), Some(position)) = (durable, position) {
-                if let Err(e) = durable.wait(position) {
-                    return unconfirmed(&e);
+        Request::Use => {
+            let name = db.unwrap_or_default();
+            match databases::check_name(&name) {
+                Ok(()) => {
+                    let reply = selected_database(&name);
+                    *selected = Some(name);
+                    reply
                 }
+                Err(e) => error(&e),
             }
-            response
         }
-        Ok(request) => read(&shared(db), &request),
+        Request::ListDatabases => database_list(context.databases.names()),
+        Request::Users => read_users(&shared(context.users)),
+        Request::CreateUser { .. } | Request::UpdateUser { .. } | Request::DropUser { .. } => {
+            let keys = request.keys();
+            write_users(&mut exclusive(context.users), request, keys)
+        }
+        request => {
+            let Some(name) = db.as_deref().or(selected.as_deref()) else {
+                return error(
+                    &Error::bad_request("no database, send a db with the request or use one first")
+                );
+            };
+            in_database(context.databases, name, request)
+        }
     }
+}
+
+fn in_database(databases: &Databases, name: &str, request: Request) -> Document {
+    if let Err(e) = databases::check_name(name) {
+        return error(&e);
+    }
+    if matches!(request, Request::DropDatabase) {
+        return match databases.drop_database(name) {
+            Ok(count) => dropped_database(count),
+            Err(e) => error(&e),
+        };
+    }
+
+    // a database is made by what writes to it, anything else on one that is not there finds it empty
+    let found = if request.creates().is_some() {
+        match databases.get_or_create(name) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                return error(&e);
+            }
+        }
+    } else {
+        databases.get(name)
+    };
+    let empty;
+    let handle = match &found {
+        Some(handle) => handle,
+        None => {
+            empty = Handle::empty();
+            &empty
+        }
+    };
+
+    if !request.is_write() {
+        let db = shared(&handle.db);
+        if db.is_closed() {
+            return error(&Error::invalid("the database was dropped"));
+        }
+        return read(&db, &request);
+    }
+    let response = run_write(&handle.db, request);
+    // taken on this thread right after the write, so it is this write's place
+    if let Some(position) = Database::take_position() {
+        if let Some(durable) = &handle.durable {
+            if let Err(e) = durable.wait(position) {
+                return unconfirmed(&e);
+            }
+        }
+    }
+    response
 }
 
 // held for reading by everything that works on one collection, so those run together, and for writing only by
 // what needs it all: making a collection, the users, and the log being rewritten
-pub(crate) fn shared(db: &RwLock<Database>) -> RwLockReadGuard<'_, Database> {
-    db.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(crate) fn exclusive(db: &RwLock<Database>) -> RwLockWriteGuard<'_, Database> {
-    db.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn run_write(db: &RwLock<Database>, request: Request) -> Document {
     if request.exclusive() {
-        let keys = request.keys();
         let mut db = exclusive(db);
-        let response = write_exclusive(&mut db, request, keys);
+        let response = write_exclusive(&mut db, request);
         db.compact_if_wanted();
         return response;
     }
@@ -740,6 +816,16 @@ mod tests {
     use crate::storage::log::SyncPolicy;
     use crate::users::User;
 
+    // the database a test client works in, unless the test says otherwise
+    const DB: &str = "test";
+
+    fn with_db(line: &str) -> String {
+        match line.strip_prefix('{') {
+            Some(rest) if !rest.contains(r#""db""#) => format!(r#"{{"db":"{}",{}"#, DB, rest),
+            _ => line.to_string(),
+        }
+    }
+
     struct Client {
         reader: BufReader<TcpStream>,
         stream: TcpStream,
@@ -753,7 +839,7 @@ mod tests {
         }
 
         fn ask(&mut self, line: &str) -> String {
-            self.stream.write_all(format!("{}\n", line).as_bytes()).unwrap();
+            self.stream.write_all(format!("{}\n", with_db(line)).as_bytes()).unwrap();
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
             reply
@@ -761,20 +847,27 @@ mod tests {
     }
 
     fn start() -> std::net::SocketAddr {
-        start_with(Database::new())
+        start_with(Databases::memory())
     }
 
-    fn start_with(db: Database) -> std::net::SocketAddr {
+    fn start_with(databases: Databases) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || serve_with(listener, db, Limits::default(), None, None));
+        let databases = Arc::new(databases);
+        let users = UserStore::new();
+        thread::spawn(move || {
+            serve_with(listener, databases, users, Limits::default(), None, None)
+        });
         addr
     }
 
     fn start_limited(limits: Limits) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || serve_with(listener, Database::new(), limits, None, None));
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move ||
+            serve_with(listener, databases, UserStore::new(), limits, None, None)
+        );
         addr
     }
 
@@ -784,7 +877,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = Some(String::from(TOKEN));
-        thread::spawn(move || serve_with(listener, Database::new(), limits, token, None));
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move ||
+            serve_with(listener, databases, UserStore::new(), limits, token, None)
+        );
         addr
     }
 
@@ -796,12 +892,12 @@ mod tests {
         format!(r#"{{"cmd":"insert","collection":"n","doc":{{"c":{},"i":{}}}}}"#, client, i)
     }
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        let path = std::path::PathBuf::from(
-            format!("target/ferrite_{}_{}.log", name, std::process::id())
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(
+            format!("target/ferrite_{}_{}", name, std::process::id())
         );
-        let _ = std::fs::remove_file(&path);
-        path
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
@@ -859,8 +955,9 @@ mod tests {
     fn group_commit_replies_after_the_write_is_in_the_log() {
         use crate::storage::log::SyncPolicy;
 
-        let path = temp_path("group_server");
-        let addr = start_with(Database::open(&path, SyncPolicy::Group).unwrap());
+        let dir = temp_dir("group_server");
+        let path = dir.join("test.log");
+        let addr = start_with(Databases::open(&dir, SyncPolicy::Group).unwrap());
 
         let clients: Vec<_> = (0..4)
             .map(|c| {
@@ -879,7 +976,7 @@ mod tests {
         }
 
         assert_eq!(crate::storage::log::count_records(&path), 200);
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // cargo test --release clients_bench -- --ignored --nocapture
@@ -899,16 +996,20 @@ mod tests {
 
         for (name, policy) in policies {
             for clients in [1, 4, 16, 64] {
-                let path = temp_path("clients_bench");
-                let addr = start_with(Database::open(&path, policy).unwrap());
+                let dir = temp_dir("clients_bench");
+                let databases = Databases::open(&dir, policy).unwrap();
+                databases.get_or_create(DB).unwrap();
+                let addr = start_with(databases);
 
                 let start = Instant::now();
                 let threads: Vec<_> = (0..clients)
                     .map(|c| {
                         thread::spawn(move || {
                             let mut client = Client::connect(addr);
+                            raw(&mut client, r#"{"cmd":"use","db":"test"}"#);
                             for i in 0..total / clients {
-                                assert!(client.ask(&insert_line(c, i)).contains(r#""ok":true"#));
+                                let reply = raw(&mut client, &insert_line(c, i));
+                                assert!(reply.contains(r#""ok":true"#));
                             }
                         })
                     })
@@ -925,12 +1026,12 @@ mod tests {
                     clients,
                     (writes as f64) / secs
                 );
-                std::fs::remove_file(&path).unwrap();
+                std::fs::remove_dir_all(&dir).unwrap();
             }
         }
     }
 
-    const FIND: &str = r#"{"cmd":"find","collection":"u"}"#;
+    const FIND: &str = r#"{"cmd":"find","collection":"u","db":"test"}"#;
 
     #[test]
     fn a_line_over_the_limit_is_refused_and_the_connection_closed() {
@@ -1248,7 +1349,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = token.map(String::from);
-        thread::spawn(move || serve_with(listener, Database::new(), limits, token, Some(config)));
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move || {
+            serve_with(listener, databases, UserStore::new(), limits, token, Some(config))
+        });
         addr
     }
 
@@ -1270,7 +1374,7 @@ mod tests {
         fn ask(&mut self, line: &str) -> String {
             let stream = self.reader.get_mut();
             if
-                stream.write_all(format!("{}\n", line).as_bytes()).is_err() ||
+                stream.write_all(format!("{}\n", with_db(line)).as_bytes()).is_err() ||
                 stream.flush().is_err()
             {
                 return String::new();
@@ -1851,31 +1955,28 @@ mod tests {
         assert!(reply.contains("authentication required"), "{}", reply);
     }
 
+    fn ask_in(databases: &Databases, line: &str) -> String {
+        document_to_json(&in_database(databases, DB, Request::parse(line).unwrap()))
+    }
+
     #[test]
     fn a_panic_in_one_request_does_not_take_every_later_request_with_it() {
-        let db = Arc::new(RwLock::new(Database::new()));
+        let databases = Databases::memory();
+        let handle = databases.get_or_create(DB).unwrap();
 
-        let poisoner = Arc::clone(&db);
+        let poisoner = Arc::clone(&handle);
         let result = thread
             ::spawn(move || {
-                let _guard = poisoner.write().unwrap();
+                let _guard = poisoner.db.write().unwrap();
                 panic!("a bug somewhere");
             })
             .join();
         assert!(result.is_err());
-        assert!(db.is_poisoned());
+        assert!(handle.db.is_poisoned());
 
-        let reply = respond(
-            &db,
-            None,
-            false,
-            Role::Admin,
-            Request::parse(r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#)
-        );
-        let reply = document_to_json(&reply);
+        let reply = ask_in(&databases, r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#);
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
-        let count = Request::parse(r#"{"cmd":"count","collection":"c"}"#);
-        let reply = document_to_json(&respond(&db, None, false, Role::Admin, count));
+        let reply = ask_in(&databases, r#"{"cmd":"count","collection":"c"}"#);
         assert!(reply.contains(r#""count":1"#), "{}", reply);
     }
 
@@ -1883,36 +1984,31 @@ mod tests {
     fn the_durability_state_survives_a_thread_that_panicked_holding_it() {
         use crate::storage::log::SyncPolicy;
 
-        let path = temp_path("poisoned_state");
-        let db = Database::open(&path, SyncPolicy::Group).unwrap();
-        let durable = db.durable().unwrap();
-        let db = Arc::new(RwLock::new(db));
+        let dir = temp_dir("poisoned_state");
+        let databases = Databases::open(&dir, SyncPolicy::Group).unwrap();
+        let durable = databases.get_or_create(DB).unwrap().durable.clone().unwrap();
 
         let poisoner = durable.clone();
         let _ = thread::spawn(move || poisoner.poison_for_test()).join();
 
-        let reply = respond(
-            &db,
-            Some(&durable),
-            false,
-            Role::Admin,
-            Request::parse(r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#)
-        );
-        let reply = document_to_json(&reply);
+        let reply = ask_in(&databases, r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#);
         assert!(reply.contains(r#""ok":true"#), "{}", reply);
-        drop(db);
-        std::fs::remove_file(&path).unwrap();
+        drop(databases);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn start_with_users(token: Option<&str>, users: &[(&str, &str, Role)]) -> std::net::SocketAddr {
-        let mut db = Database::new();
+        let mut store = UserStore::new();
         for (name, password, role) in users {
-            db.create_user(name, User::new(password, *role).unwrap()).unwrap();
+            store.create_user(name, User::new(password, *role).unwrap()).unwrap();
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = token.map(String::from);
-        thread::spawn(move || serve_with(listener, db, Limits::default(), token, None));
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move || {
+            serve_with(listener, databases, store, Limits::default(), token, None)
+        });
         addr
     }
 
@@ -1934,7 +2030,7 @@ mod tests {
         true
     }
 
-    const INSERT: &str = r#"{"cmd":"insert","collection":"u","doc":{"a":1}}"#;
+    const INSERT: &str = r#"{"cmd":"insert","collection":"u","doc":{"a":1},"db":"test"}"#;
     const MAKE_USER: &str =
         r#"{"cmd":"createUser","user":"zed","password":"zed has a password","role":"read"}"#;
 
@@ -2157,17 +2253,24 @@ mod tests {
 
     #[test]
     fn users_survive_a_restart_of_the_server() {
-        let path = temp_path("users_restart");
+        let dir = temp_dir("users_restart");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(databases::USERS_LOG);
         {
-            let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-            db.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
+            let mut store = UserStore::open(&path).unwrap();
+            store.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
         }
-        let db = Database::open(&path, SyncPolicy::Always).unwrap();
-        let addr = start_with(db);
+        let store = UserStore::open(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move || {
+            serve_with(listener, databases, store, Limits::default(), None, None)
+        });
         let mut client = Client::connect(addr);
         assert!(client.ask(FIND).contains("authentication required"));
         assert!(login_as(&mut client, "boss", "boss password"));
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     struct Binary {
@@ -2183,6 +2286,14 @@ mod tests {
         }
 
         fn send(&mut self, request: &Document) {
+            let mut request = request.clone();
+            if !request.fields.contains_key("db") {
+                request.fields.insert("db", text(DB));
+            }
+            self.send_without_db(&request);
+        }
+
+        fn send_without_db(&mut self, request: &Document) {
             self.stream.write_all(&wire::encode(request)).unwrap();
         }
 
@@ -2516,9 +2627,10 @@ mod tests {
         let limits = Limits { max_failed_logins: 1, ..Limits::default() };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut db = Database::new();
-        db.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
-        thread::spawn(move || serve_with(listener, db, limits, None, None));
+        let mut store = UserStore::new();
+        store.create_user("boss", User::new("boss password", Role::Admin).unwrap()).unwrap();
+        let databases = Arc::new(Databases::memory());
+        thread::spawn(move || serve_with(listener, databases, store, limits, None, None));
 
         assert!(!login_as(&mut Client::connect(addr), "boss", "wrong password"));
         let mut client = Client::connect(addr);
@@ -2628,14 +2740,12 @@ mod tests {
 
     #[test]
     fn a_write_takes_its_own_place_in_the_log_and_nobody_elses() {
-        let path = temp_path("own_place");
-        let db = Database::open(&path, SyncPolicy::Group).unwrap();
-        let durable = db.durable().unwrap();
-        let db = RwLock::new(db);
+        let dir = temp_dir("own_place");
+        let path = dir.join("test.log");
+        let databases = Databases::open(&dir, SyncPolicy::Group).unwrap();
 
         let ask = |line: &str| {
-            let reply = respond(&db, Some(&durable), false, Role::Admin, Request::parse(line));
-            let reply = document_to_json(&reply);
+            let reply = ask_in(&databases, line);
             assert!(reply.contains(r#""ok":true"#), "{}", reply);
             Database::take_position()
         };
@@ -2643,9 +2753,9 @@ mod tests {
         let nothing =
             r#"{"cmd":"update","collection":"u","filter":{"a":2},"update":{"$set":{"a":3}}}"#;
         assert_eq!(ask(nothing), None);
-        drop(db);
+        drop(databases);
         assert_eq!(crate::storage::log::count_records(&path), 1);
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     struct Probe {
@@ -2946,5 +3056,261 @@ mod tests {
         assert!(boss.ask(writes[0]).contains(r#""ids":["#));
         assert!(boss.ask(writes[5]).contains(r#""dropped":1"#));
         assert!(boss.ask(r#"{"cmd":"listCollections"}"#).contains(r#""collections":[]"#));
+    }
+
+    fn raw(client: &mut Client, line: &str) -> String {
+        client.stream.write_all(format!("{}\n", line).as_bytes()).unwrap();
+        let mut reply = String::new();
+        client.reader.read_line(&mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn use_sets_the_default_database_of_a_connection_only() {
+        let addr = start();
+        let mut one = Client::connect(addr);
+        let mut other = Client::connect(addr);
+
+        let reply = raw(&mut one, r#"{"cmd":"use","db":"shop"}"#);
+        assert_eq!(reply.trim(), r#"{"db":"shop","ok":true}"#);
+        let reply = raw(&mut one, r#"{"cmd":"insert","collection":"c","doc":{"a":1}}"#);
+        assert!(reply.contains(r#""ok":true"#), "{}", reply);
+        let reply = raw(&mut one, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+
+        // the other connection has no default, but can name the database
+        let reply = raw(&mut other, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(reply.contains(r#""code":"bad_request""#), "{}", reply);
+        let reply = raw(&mut other, r#"{"cmd":"count","collection":"c","db":"shop"}"#);
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+
+        // a db in the request wins over the default and does not change it
+        let reply = raw(&mut one, r#"{"cmd":"count","collection":"c","db":"elsewhere"}"#);
+        assert!(reply.contains(r#""count":0"#), "{}", reply);
+        let reply = raw(&mut one, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+
+        let reply = raw(&mut one, r#"{"cmd":"use","db":"second"}"#);
+        assert!(reply.contains(r#""db":"second""#), "{}", reply);
+        let reply = raw(&mut one, r#"{"cmd":"count","collection":"c"}"#);
+        assert!(reply.contains(r#""count":0"#), "{}", reply);
+    }
+
+    #[test]
+    fn use_refuses_a_bad_name_and_keeps_the_database_it_had() {
+        let mut client = Client::connect(start());
+        raw(&mut client, r#"{"cmd":"use","db":"shop"}"#);
+
+        for line in [
+            r#"{"cmd":"use","db":"admin"}"#,
+            r#"{"cmd":"use","db":"local"}"#,
+            r#"{"cmd":"use","db":"_users"}"#,
+            r#"{"cmd":"use","db":""}"#,
+            r#"{"cmd":"use","db":"a b"}"#,
+            r#"{"cmd":"use","db":"../x"}"#,
+        ] {
+            let reply = raw(&mut client, line);
+            assert!(reply.contains(r#""code":"invalid""#), "{} {}", line, reply);
+        }
+        for line in [r#"{"cmd":"use"}"#, r#"{"cmd":"use","db":5}"#] {
+            let reply = raw(&mut client, line);
+            assert!(reply.contains(r#""code":"bad_request""#), "{} {}", line, reply);
+        }
+        let reply = raw(&mut client, r#"{"cmd":"insert","collection":"c","doc":{}}"#);
+        assert!(reply.contains(r#""ok":true"#), "{}", reply);
+        let reply = raw(&mut client, r#"{"cmd":"listDatabases"}"#);
+        assert_eq!(reply.trim(), r#"{"databases":["shop"],"ok":true}"#);
+
+        // a name in a request is held to the same rules
+        let reply = raw(&mut client, r#"{"cmd":"insert","collection":"c","doc":{},"db":"admin"}"#);
+        assert!(reply.contains(r#""code":"invalid""#), "{}", reply);
+        let reply = raw(&mut client, r#"{"cmd":"find","collection":"c","db":"a/b"}"#);
+        assert!(reply.contains(r#""code":"invalid""#), "{}", reply);
+    }
+
+    #[test]
+    fn a_request_for_a_database_with_none_given_is_a_bad_request() {
+        let mut client = Client::connect(start());
+        for line in [
+            r#"{"cmd":"find","collection":"c"}"#,
+            r#"{"cmd":"insert","collection":"c","doc":{}}"#,
+            r#"{"cmd":"listCollections"}"#,
+            r#"{"cmd":"dropDatabase"}"#,
+            r#"{"cmd":"compact"}"#,
+        ] {
+            let reply = raw(&mut client, line);
+            assert!(reply.contains(r#""ok":false"#), "{}", reply);
+            assert!(reply.contains(r#""code":"bad_request""#), "{} {}", line, reply);
+            assert!(reply.contains("no database"), "{}", reply);
+        }
+        let reply = raw(&mut client, r#"{"cmd":"listDatabases"}"#);
+        assert_eq!(reply.trim(), r#"{"databases":[],"ok":true}"#);
+    }
+
+    #[test]
+    fn a_database_is_made_by_a_write_listed_and_dropped() {
+        let mut client = Client::connect(start());
+        let list = |client: &mut Client| raw(client, r#"{"cmd":"listDatabases"}"#);
+
+        // asking about one that is not there is an answer from an empty one, and makes nothing
+        let reply = client.ask(r#"{"cmd":"find","collection":"c","db":"ghost"}"#);
+        assert!(reply.contains(r#""docs":[]"#), "{}", reply);
+        let reply = client.ask(r#"{"cmd":"listCollections","db":"ghost"}"#);
+        assert!(reply.contains(r#""collections":[]"#), "{}", reply);
+        let reply = client.ask(
+            r#"{"cmd":"update","collection":"c","filter":{},"update":{"$set":{"a":1}},"db":"ghost"}"#
+        );
+        assert!(reply.contains(r#""count":0"#), "{}", reply);
+        assert!(list(&mut client).contains(r#""databases":[]"#));
+
+        for name in ["b", "a"] {
+            let line =
+                format!(r#"{{"cmd":"insert","collection":"c","doc":{{"x":1}},"db":"{}"}}"#, name);
+            assert!(client.ask(&line).contains(r#""ok":true"#));
+        }
+        assert_eq!(list(&mut client).trim(), r#"{"databases":["a","b"],"ok":true}"#);
+
+        let reply = client.ask(r#"{"cmd":"dropDatabase","db":"a"}"#);
+        assert_eq!(reply.trim(), r#"{"dropped":1,"ok":true}"#);
+        assert_eq!(list(&mut client).trim(), r#"{"databases":["b"],"ok":true}"#);
+        let reply = client.ask(r#"{"cmd":"dropDatabase","db":"a"}"#);
+        assert_eq!(reply.trim(), r#"{"dropped":0,"ok":true}"#);
+        let reply = client.ask(r#"{"cmd":"count","collection":"c","db":"b"}"#);
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+        let reply = client.ask(r#"{"cmd":"count","collection":"c","db":"a"}"#);
+        assert!(reply.contains(r#""count":0"#), "{}", reply);
+
+        // dropped, it can be started again
+        assert!(
+            client
+                .ask(r#"{"cmd":"insert","collection":"c","doc":{},"db":"a"}"#)
+                .contains(r#""ok":true"#)
+        );
+        assert_eq!(list(&mut client).trim(), r#"{"databases":["a","b"],"ok":true}"#);
+    }
+
+    #[test]
+    fn dropping_a_database_over_the_wire_deletes_its_file_and_only_that_one() {
+        let dir = temp_dir("drop_wire");
+        let addr = start_with(Databases::open(&dir, SyncPolicy::Group).unwrap());
+        let mut client = Client::connect(addr);
+        for name in ["one", "two"] {
+            let line =
+                format!(r#"{{"cmd":"insert","collection":"c","doc":{{"x":1}},"db":"{}"}}"#, name);
+            assert!(client.ask(&line).contains(r#""ok":true"#));
+        }
+        assert!(dir.join("one.log").exists() && dir.join("two.log").exists());
+
+        let reply = client.ask(r#"{"cmd":"dropDatabase","db":"one"}"#);
+        assert!(reply.contains(r#""dropped":1"#), "{}", reply);
+        assert!(!dir.join("one.log").exists());
+        assert!(dir.join("two.log").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_databases_over_the_wire_keep_a_collection_of_the_same_name_apart() {
+        let mut client = Client::connect(start());
+        assert!(
+            client
+                .ask(r#"{"cmd":"insert","collection":"people","doc":{"n":1},"db":"one"}"#)
+                .contains(r#""ok":true"#)
+        );
+        assert!(
+            client
+                .ask(r#"{"cmd":"insert","collection":"people","doc":{"n":2},"db":"one"}"#)
+                .contains(r#""ok":true"#)
+        );
+        assert!(
+            client
+                .ask(r#"{"cmd":"insert","collection":"people","doc":{"n":9},"db":"two"}"#)
+                .contains(r#""ok":true"#)
+        );
+        assert!(
+            client
+                .ask(r#"{"cmd":"createIndex","collection":"people","field":"n","db":"two"}"#)
+                .contains(r#""ok":true"#)
+        );
+
+        let reply = client.ask(r#"{"cmd":"count","collection":"people","db":"one"}"#);
+        assert!(reply.contains(r#""count":2"#), "{}", reply);
+        let reply = client.ask(r#"{"cmd":"count","collection":"people","db":"two"}"#);
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+        let reply = client.ask(r#"{"cmd":"listIndexes","collection":"people","db":"one"}"#);
+        assert!(reply.contains(r#""indexes":[]"#), "{}", reply);
+        let reply = client.ask(r#"{"cmd":"listCollections","db":"two"}"#);
+        assert!(reply.contains(r#""collections":["people"]"#), "{}", reply);
+    }
+
+    #[test]
+    fn users_belong_to_the_server_and_need_no_database() {
+        let addr = start_with_users(Some(TOKEN), &[]);
+        let mut client = Client::connect(addr);
+        assert!(raw(&mut client, &auth_line(TOKEN)).contains(r#""ok":true"#));
+
+        let made =
+            r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#;
+        assert!(raw(&mut client, made).contains(r#""created":true"#));
+        let reply = raw(&mut client, r#"{"cmd":"users","db":"somewhere"}"#);
+        assert!(reply.contains(r#""name":"boss""#), "{}", reply);
+        let reply = raw(&mut client, r#"{"cmd":"users","db":"elsewhere"}"#);
+        assert!(reply.contains(r#""name":"boss""#), "{}", reply);
+    }
+
+    fn binary_ask(client: &mut Binary, pairs: Vec<(&str, Value)>) -> Document {
+        client.send_without_db(&request(pairs));
+        client.receive().expect("the server closed the connection")
+    }
+
+    #[test]
+    fn the_binary_wire_takes_a_db_in_the_request_and_use() {
+        let mut client = Binary::connect(start());
+        let person = |n: i64| Value::Document(request(vec![("n", Value::Int(n))]));
+        let insert = |n: i64, db: Option<&'static str>| {
+            let mut pairs = vec![
+                ("cmd", text("insert")),
+                ("collection", text("c")),
+                ("doc", person(n))
+            ];
+            if let Some(db) = db {
+                pairs.push(("db", text(db)));
+            }
+            pairs
+        };
+
+        let reply = binary_ask(&mut client, insert(1, None));
+        assert!(
+            matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "bad_request")
+        );
+
+        assert!(succeeded(&binary_ask(&mut client, insert(1, Some("x")))));
+        let reply = binary_ask(&mut client, vec![("cmd", text("use")), ("db", text("y"))]);
+        assert!(succeeded(&reply));
+        assert!(matches!(reply.fields.get("db"), Some(Value::String(db)) if db == "y"));
+        assert!(succeeded(&binary_ask(&mut client, insert(2, None))));
+        assert!(succeeded(&binary_ask(&mut client, insert(3, None))));
+
+        let count = |client: &mut Binary, db: Option<&'static str>| {
+            let mut pairs = vec![("cmd", text("count")), ("collection", text("c"))];
+            if let Some(db) = db {
+                pairs.push(("db", text(db)));
+            }
+            match binary_ask(client, pairs).fields.get("count") {
+                Some(Value::Int(count)) => *count,
+                other => panic!("no count, {}", other.is_some()),
+            }
+        };
+        assert_eq!(count(&mut client, None), 2);
+        assert_eq!(count(&mut client, Some("x")), 1);
+        assert_eq!(count(&mut client, Some("y")), 2);
+
+        let reply = binary_ask(&mut client, vec![("cmd", text("listDatabases"))]);
+        let Some(Value::Array(names)) = reply.fields.get("databases") else { panic!("no list") };
+        assert_eq!(names.len(), 2);
+        assert!(names[0].equals(&text("x")) && names[1].equals(&text("y")));
+
+        let reply = binary_ask(&mut client, vec![("cmd", text("dropDatabase")), ("db", text("x"))]);
+        assert!(matches!(reply.fields.get("dropped"), Some(Value::Int(1))));
+        assert_eq!(count(&mut client, Some("x")), 0);
     }
 }

@@ -7,6 +7,7 @@ use crate::engine::database::Database;
 use crate::query::aggregate::{ self, Pipeline };
 use crate::query::find::{ Direction, FindOptions };
 use crate::query::projection::Projection;
+use crate::users::store::UserStore;
 use crate::users::{ Role, User };
 
 pub enum Request {
@@ -123,9 +124,36 @@ pub enum Request {
     },
     DropDatabase,
     ListCollections,
+    ListDatabases,
+    Use,
+}
+
+// a request and the `db` of its message, if it has one
+pub struct Call {
+    pub db: Option<String>,
+    pub request: Request,
+}
+
+impl Call {
+    pub fn parse(line: &str) -> Result<Call, Error> {
+        let Value::Document(msg) = from_json(line)? else {
+            return Err(Error::bad_request("request must be a document"));
+        };
+        Call::from_document(msg)
+    }
+
+    pub fn from_document(mut msg: Document) -> Result<Call, Error> {
+        let db = optional_text(&mut msg, "db")?;
+        let request = Request::from_document(msg)?;
+        if matches!(request, Request::Use) && db.is_none() {
+            return Err(Error::bad_request("use needs a db"));
+        }
+        Ok(Call { db, request })
+    }
 }
 
 impl Request {
+    #[cfg(test)]
     pub fn parse(line: &str) -> Result<Request, Error> {
         let Value::Document(msg) = from_json(line)? else {
             return Err(Error::bad_request("request must be a document"));
@@ -157,6 +185,12 @@ impl Request {
             }
             "listCollections" => {
                 return Ok(Request::ListCollections);
+            }
+            "listDatabases" => {
+                return Ok(Request::ListDatabases);
+            }
+            "use" => {
+                return Ok(Request::Use);
             }
             "createUser" => {
                 return Ok(Request::CreateUser {
@@ -317,7 +351,9 @@ impl Request {
                 Request::ListIndexes { .. } |
                 Request::Users |
                 Request::Distinct { .. } |
-                Request::ListCollections
+                Request::ListCollections |
+                Request::ListDatabases |
+                Request::Use
         )
     }
 
@@ -328,6 +364,7 @@ impl Request {
             | Request::Count { .. }
             | Request::ListIndexes { .. } => Role::Read,
             Request::Distinct { .. } | Request::ListCollections => Role::Read,
+            Request::ListDatabases | Request::Use => Role::Read,
             Request::Aggregate { .. } => Role::Read,
             | Request::Insert { .. }
             | Request::InsertMany { .. }
@@ -603,24 +640,25 @@ pub fn read(db: &Database, request: &Request) -> Document {
                 .collect();
             ok("indexes", Value::Array(indexes))
         }
-        Request::Users => {
-            let users = db
-                .users()
-                .into_iter()
-                .map(|(name, role)| {
-                    let user = Document::from_pairs(
-                        vec![
-                            ("name", Value::String(name.to_string())),
-                            ("role", Value::String(role.name().to_string()))
-                        ]
-                    );
-                    Value::Document(user)
-                })
-                .collect();
-            ok("users", Value::Array(users))
-        }
         _ => error(&Error::bad_request("not a read request")),
     }
+}
+
+pub fn read_users(users: &UserStore) -> Document {
+    let users = users
+        .users()
+        .into_iter()
+        .map(|(name, role)| {
+            let user = Document::from_pairs(
+                vec![
+                    ("name", Value::String(name.to_string())),
+                    ("role", Value::String(role.name().to_string()))
+                ]
+            );
+            Value::Document(user)
+        })
+        .collect();
+    ok("users", Value::Array(users))
 }
 
 // no one reply is bigger than this, which a few big documents can come to
@@ -662,15 +700,7 @@ pub fn too_big() -> Document {
 // whole log, and not one collection.
 impl Request {
     pub fn exclusive(&self) -> bool {
-        matches!(
-            self,
-            Request::Compact |
-                Request::CreateUser { .. } |
-                Request::UpdateUser { .. } |
-                Request::DropUser { .. } |
-                Request::Drop { .. } |
-                Request::DropDatabase
-        )
+        matches!(self, Request::Compact | Request::Drop { .. })
     }
 
     pub fn keys(&self) -> Result<Option<User>, Error> {
@@ -703,8 +733,7 @@ pub fn write(db: &mut Database, request: Request) -> Document {
         db.ensure_collection(collection);
     }
     let response = if request.exclusive() {
-        let keys = request.keys();
-        write_exclusive(db, request, keys)
+        write_exclusive(db, request)
     } else {
         write_shared(db, request)
     };
@@ -712,35 +741,45 @@ pub fn write(db: &mut Database, request: Request) -> Document {
     response
 }
 
-pub fn write_exclusive(
-    db: &mut Database,
+pub fn write_exclusive(db: &mut Database, request: Request) -> Document {
+    let result = match request {
+        Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
+        Request::Drop { collection } => {
+            db.drop_collection(&collection).map(|dropped| ("dropped", Value::Bool(dropped)))
+        }
+        _ => Err(Error::bad_request("not a write that needs the whole database")),
+    };
+
+    match result {
+        Ok((name, value)) => ok(name, value),
+        Err(e) => error(&e),
+    }
+}
+
+pub fn write_users(
+    users: &mut UserStore,
     request: Request,
     keys: Result<Option<User>, Error>
 ) -> Document {
     let result = match request {
-        Request::Compact => db.compact().map(|_| ("compacted", Value::Bool(true))),
         Request::CreateUser { name, .. } => {
             match keys {
                 Ok(Some(user)) =>
-                    db.create_user(&name, user).map(|_| ("created", Value::Bool(true))),
+                    users.create_user(&name, user).map(|_| ("created", Value::Bool(true))),
                 Ok(None) => Err(Error::bad_request("a user needs keys")),
                 Err(e) => Err(e),
             }
         }
         Request::UpdateUser { name, role, .. } => {
-            keys.and_then(|keys| db.update_user(&name, keys, role)).map(|_| (
+            keys.and_then(|keys| users.update_user(&name, keys, role)).map(|_| (
                 "updated",
                 Value::Bool(true),
             ))
         }
-        Request::DropUser { name } => db.drop_user(&name).map(|_| ("dropped", Value::Bool(true))),
-        Request::Drop { collection } => {
-            db.drop_collection(&collection).map(|dropped| ("dropped", Value::Bool(dropped)))
+        Request::DropUser { name } => {
+            users.drop_user(&name).map(|_| ("dropped", Value::Bool(true)))
         }
-        Request::DropDatabase => {
-            db.drop_database().map(|count| ("dropped", Value::Int(count as i64)))
-        }
-        _ => Err(Error::bad_request("not a write that needs the whole database")),
+        _ => Err(Error::bad_request("not a write to the users")),
     };
 
     match result {
@@ -843,6 +882,18 @@ fn ok(name: &str, value: Value) -> Document {
 fn ok_all(mut pairs: Vec<(&str, Value)>) -> Document {
     pairs.insert(0, ("ok", Value::Bool(true)));
     Document::from_pairs(pairs)
+}
+
+pub fn selected_database(name: &str) -> Document {
+    ok("db", Value::String(name.to_string()))
+}
+
+pub fn database_list(names: Vec<String>) -> Document {
+    ok("databases", Value::Array(names.into_iter().map(Value::String).collect()))
+}
+
+pub fn dropped_database(count: usize) -> Document {
+    ok("dropped", Value::Int(count as i64))
 }
 
 pub fn authenticated() -> Document {
@@ -1546,6 +1597,17 @@ mod tests {
         }
     }
 
+    fn run_users(users: &mut UserStore, line: &str) -> Document {
+        match Request::parse(line) {
+            Ok(Request::Users) => read_users(users),
+            Ok(request) => {
+                let keys = request.keys();
+                write_users(users, request, keys)
+            }
+            Err(e) => error(&e),
+        }
+    }
+
     fn code(reply: &Document) -> &str {
         match reply.fields.get("code") {
             Some(Value::String(code)) => code,
@@ -1555,57 +1617,60 @@ mod tests {
 
     #[test]
     fn users_are_made_listed_changed_and_dropped_with_commands() {
-        let mut db = Database::new();
-        let first = run(
-            &mut db,
+        let mut users = UserStore::new();
+        let first = run_users(
+            &mut users,
             r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}"#
         );
         assert_eq!(code(&first), "invalid");
-        let boss = run(
-            &mut db,
+        let boss = run_users(
+            &mut users,
             r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#
         );
         assert!(succeeded(&boss));
-        let made = run(
-            &mut db,
+        let made = run_users(
+            &mut users,
             r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"readWrite"}"#
         );
         assert!(succeeded(&made), "{}", to_json(&Value::Document(made)));
         assert!(matches!(made.fields.get("created"), Some(Value::Bool(true))));
 
-        let again = run(
-            &mut db,
+        let again = run_users(
+            &mut users,
             r#"{"cmd":"createUser","user":"alice","password":"correct horse","role":"read"}"#
         );
         assert!(!succeeded(&again));
         assert_eq!(code(&again), "duplicate");
 
-        let short = run(
-            &mut db,
+        let short = run_users(
+            &mut users,
             r#"{"cmd":"createUser","user":"bob","password":"short","role":"read"}"#
         );
         assert_eq!(code(&short), "invalid");
 
-        let listing = run(&mut db, r#"{"cmd":"users"}"#);
+        let listing = run_users(&mut users, r#"{"cmd":"users"}"#);
         let text = to_json(&Value::Document(listing));
         assert_eq!(
             text,
             r#"{"ok":true,"users":[{"name":"alice","role":"readWrite"},{"name":"boss","role":"admin"}]}"#
         );
 
-        let changed = run(&mut db, r#"{"cmd":"updateUser","user":"alice","role":"admin"}"#);
+        let changed = run_users(
+            &mut users,
+            r#"{"cmd":"updateUser","user":"alice","role":"admin"}"#
+        );
         assert!(succeeded(&changed));
-        let changed = run(
-            &mut db,
+        let changed = run_users(
+            &mut users,
             r#"{"cmd":"updateUser","user":"alice","password":"another password"}"#
         );
         assert!(succeeded(&changed));
-        assert_eq!(db.users(), vec![("alice", Role::Admin), ("boss", Role::Admin)]);
-        let nobody = run(&mut db, r#"{"cmd":"updateUser","user":"zed","role":"read"}"#);
+        assert_eq!(users.users(), vec![("alice", Role::Admin), ("boss", Role::Admin)]);
+        let nobody = run_users(&mut users, r#"{"cmd":"updateUser","user":"zed","role":"read"}"#);
         assert_eq!(code(&nobody), "invalid");
 
-        assert!(succeeded(&run(&mut db, r#"{"cmd":"dropUser","user":"alice"}"#)));
-        assert_eq!(code(&run(&mut db, r#"{"cmd":"dropUser","user":"alice"}"#)), "invalid");
+        assert!(succeeded(&run_users(&mut users, r#"{"cmd":"dropUser","user":"alice"}"#)));
+        assert_eq!(code(&run_users(&mut users, r#"{"cmd":"dropUser","user":"alice"}"#)), "invalid");
     }
 
     #[test]
@@ -2283,16 +2348,6 @@ mod tests {
             r#"["a","c"]"#
         );
         assert_eq!(reply_code(&run(&mut db, r#"{"cmd":"drop"}"#)), "bad_request");
-
-        let all = run(&mut db, r#"{"cmd":"dropDatabase"}"#);
-        assert!(matches!(all.fields.get("dropped"), Some(Value::Int(2))));
-        assert_eq!(field_json(&run(&mut db, r#"{"cmd":"listCollections"}"#), "collections"), "[]");
-        let inserted = run(&mut db, r#"{"cmd":"insert","collection":"a","doc":{"n":1}}"#);
-        assert!(succeeded(&inserted));
-        assert_eq!(
-            field_json(&run(&mut db, r#"{"cmd":"listCollections"}"#), "collections"),
-            r#"["a"]"#
-        );
     }
 
     #[test]
@@ -2316,8 +2371,10 @@ mod tests {
             assert!(Request::parse(line).ok().unwrap().is_write());
         }
         assert_eq!(needs(r#"{"cmd":"dropDatabase"}"#), Role::Admin);
-        for line in [r#"{"cmd":"drop","collection":"c"}"#, r#"{"cmd":"dropDatabase"}"#] {
-            assert!(Request::parse(line).ok().unwrap().exclusive(), "{}", line);
+        assert!(Request::parse(r#"{"cmd":"drop","collection":"c"}"#).ok().unwrap().exclusive());
+        for line in [r#"{"cmd":"listDatabases"}"#, r#"{"cmd":"use","db":"a"}"#] {
+            assert_eq!(needs(line), Role::Read, "{}", line);
+            assert!(!Request::parse(line).ok().unwrap().is_write(), "{}", line);
         }
         for line in [
             r#"{"cmd":"insert","collection":"c","docs":[{}]}"#,
@@ -2334,5 +2391,46 @@ mod tests {
             let request = Request::parse(line).ok().unwrap();
             assert!(request.creates().is_none() && !request.exclusive(), "{}", line);
         }
+    }
+
+    #[test]
+    fn a_call_carries_the_db_of_the_message() {
+        let call = Call::parse(r#"{"cmd":"find","collection":"c","db":"shop"}"#).ok().unwrap();
+        assert_eq!(call.db.as_deref(), Some("shop"));
+        assert!(matches!(call.request, Request::Find { .. }));
+
+        let call = Call::parse(r#"{"cmd":"find","collection":"c"}"#).ok().unwrap();
+        assert!(call.db.is_none());
+
+        let call = Call::parse(r#"{"cmd":"use","db":"shop"}"#).ok().unwrap();
+        assert!(matches!(call.request, Request::Use) && call.db.as_deref() == Some("shop"));
+        let call = Call::parse(r#"{"cmd":"listDatabases"}"#).ok().unwrap();
+        assert!(matches!(call.request, Request::ListDatabases) && call.db.is_none());
+        let call = Call::parse(r#"{"cmd":"dropDatabase","db":"shop"}"#).ok().unwrap();
+        assert!(matches!(call.request, Request::DropDatabase) && call.db.is_some());
+
+        for line in [
+            r#"{"cmd":"use"}"#,
+            r#"{"cmd":"find","collection":"c","db":5}"#,
+            r#"{"cmd":"find","collection":"c","db":null}"#,
+            r#"{"cmd":"use","db":["a"]}"#,
+        ] {
+            let error = Call::parse(line).err().unwrap();
+            assert_eq!(error.code(), "bad_request", "{}", line);
+        }
+        let error = Call::parse(r#"{"cmd":"nope","db":"shop"}"#).err().unwrap();
+        assert_eq!(error.code(), "bad_request");
+    }
+
+    #[test]
+    fn a_call_from_a_binary_message_is_the_same() {
+        let Value::Document(message) = from_json(
+            r#"{"cmd":"count","collection":"c","db":"shop"}"#
+        ).unwrap() else {
+            panic!("not a document")
+        };
+        let call = Call::from_document(message).ok().unwrap();
+        assert_eq!(call.db.as_deref(), Some("shop"));
+        assert!(matches!(call.request, Request::Count { .. }));
     }
 }

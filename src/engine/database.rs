@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{ AtomicBool, AtomicU64, AtomicUsize, Ordering };
+use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
 use std::sync::{ Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard };
 
 use super::collection::Collection;
@@ -20,7 +20,6 @@ use crate::query::update::{
 };
 use crate::query::upsert::{ for_insert, seed };
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
-use crate::users::{ check_name, Role, User };
 
 // the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
@@ -60,7 +59,6 @@ fn logging(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
 // caller with the whole database to itself, which is the tests
 pub struct Database {
     collections: HashMap<String, RwLock<Collection>>,
-    users: HashMap<String, User>,
     log: Option<Mutex<Log>>,
     compact_min: usize,
     // after a compaction that failed, not again until the log is this long
@@ -70,16 +68,13 @@ pub struct Database {
     durable: Option<Durable>,
     live: AtomicUsize,
     logged: AtomicUsize,
-    // once there has been a user there is a login for good, even if the users are gone
-    auth_seen: bool,
-    generation: Arc<AtomicU64>,
+    closed: bool,
 }
 
 impl Database {
     pub fn new() -> Self {
         Database {
             collections: HashMap::new(),
-            users: HashMap::new(),
             log: None,
             compact_min: COMPACT_MIN,
             compact_retry_at: AtomicUsize::new(0),
@@ -87,8 +82,7 @@ impl Database {
             durable: None,
             live: AtomicUsize::new(0),
             logged: AtomicUsize::new(0),
-            auth_seen: false,
-            generation: Arc::new(AtomicU64::new(0)),
+            closed: false,
         }
     }
 
@@ -140,13 +134,8 @@ impl Database {
                     collection.delete(id);
                 }
             }
-            Entry::PutUser { name, user } => {
-                self.users.insert(name, user);
-                self.auth_seen = true;
-            }
-            Entry::DropUser { name } => {
-                self.users.remove(&name);
-            }
+            // logs from before there were databases hold the users, who live in the users log now
+            Entry::PutUser { .. } | Entry::DropUser { .. } => {}
             Entry::Replace { collection, doc } => {
                 let id = doc.id_field("_id")?;
                 self.collection(&collection).replay_replace(&id, doc)?;
@@ -180,6 +169,9 @@ impl Database {
 
     fn begin(&self) -> Result<(), Error> {
         POSITION.set(None);
+        if self.closed {
+            return Err(Error::invalid("the database was dropped"));
+        }
         match &self.log {
             Some(log) => logging(log).healthy(),
             None => Ok(()),
@@ -188,6 +180,25 @@ impl Database {
 
     pub fn full_flag(&self) -> Arc<AtomicBool> {
         self.full.clone()
+    }
+
+    pub fn share_full_flag(&mut self, full: Arc<AtomicBool>) {
+        self.full = full;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    // for a drop: lets go of the log and the documents, and says how many collections there were
+    pub fn close(&mut self) -> usize {
+        let count = self.collection_names().len();
+        self.collections = HashMap::new();
+        self.live.store(0, Ordering::Relaxed);
+        self.log = None;
+        self.durable = None;
+        self.closed = true;
+        count
     }
 
     // For what makes the database bigger. Deletes are still let through, they are the way out.
@@ -231,7 +242,7 @@ impl Database {
         if len < self.compact_min.max(self.compact_retry_at.load(Ordering::Relaxed)) {
             return false;
         }
-        let needed = self.live.load(Ordering::Relaxed) + self.users.len();
+        let needed = self.live.load(Ordering::Relaxed);
         len >= 2 * needed && logging(log).healthy().is_ok()
     }
 
@@ -276,106 +287,10 @@ impl Database {
                 });
             inserts.chain(indexes)
         });
-        let users = self.users.iter().map(|(name, user)| Entry::PutUser {
-            name: name.clone(),
-            user: user.clone(),
-        });
-        log.compact(entries.chain(users))?;
+        log.compact(entries)?;
         self.logged.store(log.len(), Ordering::Relaxed);
         self.compact_retry_at.store(0, Ordering::Relaxed);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn has_users(&self) -> bool {
-        !self.users.is_empty()
-    }
-
-    pub fn auth_required(&self) -> bool {
-        self.auth_seen
-    }
-
-    pub fn user_generation(&self) -> Arc<AtomicU64> {
-        self.generation.clone()
-    }
-
-    pub fn user(&self, name: &str) -> Option<&User> {
-        self.users.get(name)
-    }
-
-    pub fn users(&self) -> Vec<(&str, Role)> {
-        let mut users: Vec<_> = self.users
-            .iter()
-            .map(|(name, user)| (name.as_str(), user.role))
-            .collect();
-        users.sort();
-        users
-    }
-
-    fn admins(&self) -> usize {
-        self.users
-            .values()
-            .filter(|user| user.role == Role::Admin)
-            .count()
-    }
-
-    fn users_changed(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // `user` is built before this is called, with `User::new`, which is slow on purpose
-    pub fn create_user(&mut self, name: &str, user: User) -> Result<(), Error> {
-        self.begin()?;
-        check_name(name)?;
-        if self.users.contains_key(name) {
-            return Err(Error::duplicate(format!("user {} exists already", name)));
-        }
-        if self.users.is_empty() && user.role != Role::Admin {
-            return Err(
-                Error::invalid(
-                    "the first user has to be an admin, or there is nobody to make the others"
-                )
-            );
-        }
-        self.users.insert(name.to_string(), user.clone());
-        self.auth_seen = true;
-        self.users_changed();
-        self.log(Entry::PutUser { name: name.to_string(), user })
-    }
-
-    // `keys` has the new password in a user with some role, only its keys are taken. The role is `role`, or what the user had
-    pub fn update_user(
-        &mut self,
-        name: &str,
-        keys: Option<User>,
-        role: Option<Role>
-    ) -> Result<(), Error> {
-        self.begin()?;
-        let Some(current) = self.users.get(name) else {
-            return Err(Error::invalid(format!("there is no user {}", name)));
-        };
-        let role = role.unwrap_or(current.role);
-        if current.role == Role::Admin && role != Role::Admin && self.admins() == 1 {
-            return Err(Error::invalid("the last admin can't be given another role"));
-        }
-        let mut user = keys.unwrap_or_else(|| current.clone());
-        user.role = role;
-        self.users.insert(name.to_string(), user.clone());
-        self.users_changed();
-        self.log(Entry::PutUser { name: name.to_string(), user })
-    }
-
-    pub fn drop_user(&mut self, name: &str) -> Result<(), Error> {
-        self.begin()?;
-        let Some(current) = self.users.get(name) else {
-            return Err(Error::invalid(format!("there is no user {}", name)));
-        };
-        if self.users.len() == 1 || (current.role == Role::Admin && self.admins() == 1) {
-            return Err(Error::invalid("the last admin can't be dropped"));
-        }
-        self.users.remove(name);
-        self.users_changed();
-        self.log(Entry::DropUser { name: name.to_string() })
     }
 
     pub fn has_collection(&self, name: &str) -> bool {
@@ -725,17 +640,6 @@ impl Database {
         self.live.fetch_sub(dropped.len() + dropped.index_count(), Ordering::Relaxed);
         self.log(Entry::Drop { collection: name.to_string() })?;
         Ok(true)
-    }
-
-    pub fn drop_database(&mut self) -> Result<usize, Error> {
-        self.begin()?;
-        let count = self.collection_names().len();
-        self.collections = HashMap::new();
-        self.live.store(0, Ordering::Relaxed);
-        if count > 0 {
-            self.log(Entry::DropDatabase)?;
-        }
-        Ok(count)
     }
 
     pub fn drop_index_in(&self, collection: &str, fields: &[String]) -> Result<bool, Error> {

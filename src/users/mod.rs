@@ -3,6 +3,7 @@ use std::fmt;
 use crate::error::Error;
 
 pub mod scram;
+pub mod store;
 
 // What a user may do. Each includes the one before.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

@@ -7,6 +7,7 @@ use super::*;
 use crate::server::{ exclusive, shared };
 use crate::document::value::Value;
 use crate::query::find::Direction;
+use crate::users::{ Role, User };
 
 fn person(age: i64) -> Document {
     Document::from_pairs(vec![("age", Value::Int(age))])
@@ -843,81 +844,6 @@ fn an_entry_that_cannot_be_applied_is_named_when_the_log_is_opened() {
     fs::remove_file(&path).unwrap();
 }
 
-fn user(role: Role) -> User {
-    User::new("a long enough password", role).unwrap()
-}
-
-#[test]
-fn users_are_made_changed_and_dropped() {
-    let mut db = Database::new();
-    assert!(!db.has_users());
-    db.create_user("alice", user(Role::Admin)).unwrap();
-    db.create_user("bob", user(Role::Read)).unwrap();
-    assert!(db.has_users());
-    assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::Read)]);
-
-    let error = db.create_user("bob", user(Role::Read)).unwrap_err();
-    assert!(matches!(error, Error::Duplicate(_)));
-    for bad in ["", "has space", "a,b", "a=b", &"x".repeat(65)] {
-        assert!(db.create_user(bad, user(Role::Read)).is_err(), "{:?}", bad);
-    }
-
-    let before = db.user("bob").unwrap().clone();
-    db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
-    let after = db.user("bob").unwrap();
-    assert_eq!(after.role, Role::ReadWrite);
-    assert_eq!((&after.salt, after.stored_key), (&before.salt, before.stored_key));
-
-    db.update_user("bob", Some(user(Role::Read)), None).unwrap();
-    let after = db.user("bob").unwrap();
-    assert_eq!(after.role, Role::ReadWrite);
-    assert_ne!(after.stored_key, before.stored_key);
-    assert!(db.update_user("nobody", None, Some(Role::Read)).is_err());
-
-    db.drop_user("bob").unwrap();
-    assert!(db.user("bob").is_none());
-    assert!(db.drop_user("bob").is_err());
-}
-
-#[test]
-fn users_come_back_after_a_restart_and_a_compaction() {
-    let path = temp_log("users");
-    {
-        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-        db.create_user("alice", user(Role::Admin)).unwrap();
-        db.create_user("bob", user(Role::Read)).unwrap();
-        db.create_user("carol", user(Role::Read)).unwrap();
-        db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
-        db.drop_user("carol").unwrap();
-        db.insert("things", person(1)).unwrap();
-    }
-
-    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-    assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
-    let keys = db.user("alice").unwrap().clone();
-
-    db.compact().unwrap();
-    drop(db);
-    let db = Database::open(&path, SyncPolicy::Always).unwrap();
-    assert_eq!(db.users(), vec![("alice", Role::Admin), ("bob", Role::ReadWrite)]);
-    assert_eq!(db.user("alice").unwrap(), &keys);
-    assert_eq!(count(&db, "things"), 1);
-    fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn the_log_does_not_hold_the_password() {
-    let path = temp_log("no_password");
-    {
-        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-        let user = User::new("hunter2 hunter2 hunter2", Role::Admin).unwrap();
-        db.create_user("alice", user).unwrap();
-    }
-    let bytes = fs::read(&path).unwrap();
-    assert!(!bytes.windows(7).any(|w| w == b"hunter2"));
-    fs::remove_file(&path).unwrap();
-}
-
 #[test]
 fn the_new_update_operators_are_the_same_after_a_restart() {
     let json = |text: &str| {
@@ -1312,59 +1238,6 @@ fn a_full_database_takes_deletes_and_nothing_that_grows_it() {
 }
 
 #[test]
-fn the_last_admin_stays_and_the_first_user_is_an_admin() {
-    let mut db = Database::new();
-    assert!(db.create_user("bob", user(Role::Read)).is_err());
-    assert!(!db.has_users());
-
-    db.create_user("alice", user(Role::Admin)).unwrap();
-    db.create_user("bob", user(Role::Read)).unwrap();
-    assert!(db.drop_user("alice").is_err());
-    assert!(db.update_user("alice", None, Some(Role::ReadWrite)).is_err());
-    db.update_user("alice", Some(user(Role::Admin)), None).unwrap();
-
-    db.update_user("bob", None, Some(Role::Admin)).unwrap();
-    db.update_user("alice", None, Some(Role::Read)).unwrap();
-    assert!(db.drop_user("bob").is_err());
-    db.drop_user("alice").unwrap();
-    assert_eq!(db.users(), vec![("bob", Role::Admin)]);
-}
-
-#[test]
-fn a_login_stays_required_when_the_users_are_gone() {
-    let path = temp_log("login_sticks");
-    {
-        let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
-        log.append(
-            &(Entry::PutUser { name: String::from("alice"), user: user(Role::Admin) })
-        ).unwrap();
-        log.append(&(Entry::DropUser { name: String::from("alice") })).unwrap();
-    }
-    let db = Database::open(&path, SyncPolicy::Always).unwrap();
-    assert!(!db.has_users());
-    assert!(db.auth_required());
-    assert!(!Database::new().auth_required());
-    fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn every_change_to_the_users_moves_the_generation() {
-    let mut db = Database::new();
-    let generation = db.user_generation();
-    let seen = || generation.load(Ordering::Relaxed);
-    assert_eq!(seen(), 0);
-    db.create_user("alice", user(Role::Admin)).unwrap();
-    db.create_user("bob", user(Role::Read)).unwrap();
-    assert_eq!(seen(), 2);
-    db.update_user("bob", None, Some(Role::ReadWrite)).unwrap();
-    assert_eq!(seen(), 3);
-    db.drop_user("bob").unwrap();
-    assert_eq!(seen(), 4);
-    assert!(db.drop_user("bob").is_err());
-    assert_eq!(seen(), 4);
-}
-
-#[test]
 fn upserts_with_the_same_filter_at_once_make_one_document() {
     let path = temp_log("upsert_race");
     let (threads, each) = (8, 50);
@@ -1740,7 +1613,6 @@ fn a_dropped_collection_is_gone_with_its_indexes_after_a_restart_and_a_compactio
         db.create_index("a", "n").unwrap();
         db.insert("a", json(r#"{"n":1}"#)).unwrap();
         db.insert("b", json(r#"{"n":2}"#)).unwrap();
-        db.create_user("u", user(Role::Admin)).unwrap();
         assert_eq!(db.collection_names(), vec!["a", "b"]);
 
         assert!(db.drop_collection("a").unwrap());
@@ -1764,36 +1636,53 @@ fn a_dropped_collection_is_gone_with_its_indexes_after_a_restart_and_a_compactio
         }
         assert_eq!(db.collection_names(), vec!["b"]);
         assert_eq!(db.count("a", &json("{}")).unwrap(), 0);
-        assert!(db.has_users());
         assert_eq!(db.live.load(Ordering::Relaxed), 1);
     }
     fs::remove_file(&path).unwrap();
 }
 
 #[test]
-fn dropping_the_database_keeps_the_users_and_a_later_insert_starts_again() {
-    let path = temp_log("drop_database");
+fn a_log_from_before_the_databases_still_opens_and_its_users_are_left_out() {
+    let path = temp_log("old_log");
     {
-        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
-        db.create_index("a", "n").unwrap();
-        db.insert("a", json(r#"{"n":1}"#)).unwrap();
-        db.insert("b", json(r#"{"n":2}"#)).unwrap();
-        db.create_user("u", user(Role::Admin)).unwrap();
-        assert_eq!(db.drop_database().unwrap(), 2);
-        assert_eq!(db.drop_database().unwrap(), 0);
-        assert!(db.collection_names().is_empty());
-        assert_eq!(db.live.load(Ordering::Relaxed), 0);
-        db.insert("c", json(r#"{"n":3}"#)).unwrap();
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+        let alice = User::new("a long enough password", Role::Admin).unwrap();
+        log.append(&(Entry::PutUser { name: String::from("alice"), user: alice })).unwrap();
+        log.append(
+            &(Entry::Insert { collection: String::from("a"), doc: json(r#"{"n":1}"#) })
+        ).unwrap();
+        log.append(&Entry::DropDatabase).unwrap();
+        log.append(
+            &(Entry::Insert { collection: String::from("c"), doc: json(r#"{"n":3}"#) })
+        ).unwrap();
     }
 
     let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(db.collection_names(), vec!["c"]);
-    assert!(db.has_users());
     db.compact().unwrap();
     drop(db);
-    let db = Database::open(&path, SyncPolicy::Always).unwrap();
-    assert_eq!(db.collection_names(), vec!["c"]);
-    assert!(db.has_users());
+    let (_, entries) = Log::open_all(&path, SyncPolicy::Always).unwrap();
+    assert!(entries.iter().all(|entry| matches!(entry, Entry::Insert { .. })));
+    assert_eq!(entries.len(), 1);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_closed_database_lets_go_of_its_log_and_takes_no_more_writes() {
+    let path = temp_log("closed");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    db.create_index("a", "n").unwrap();
+    db.insert("a", json(r#"{"n":1}"#)).unwrap();
+    db.insert("b", json(r#"{"n":2}"#)).unwrap();
+    assert_eq!(db.close(), 2);
+    assert!(db.is_closed());
+    assert!(db.collection_names().is_empty());
+    assert_eq!(db.live.load(Ordering::Relaxed), 0);
+    assert_eq!(db.insert_in("b", json(r#"{"n":3}"#)).unwrap_err().code(), "invalid");
+
+    // the file is not locked any more, so it can be opened again
+    let again = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(again.collection_names(), vec!["a", "b"]);
     fs::remove_file(&path).unwrap();
 }
 

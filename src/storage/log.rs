@@ -877,8 +877,15 @@ pub fn sync_path(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+pub fn remove(path: &Path) -> Result<(), Error> {
+    fs
+        ::remove_file(path)
+        .map_err(|e| { Error::storage(format!("cannot delete {}: {}", path.display(), e)) })?;
+    sync_dir(path)
+}
+
 // makes a rename survive a power cut
-fn sync_dir(path: &Path) -> Result<(), Error> {
+pub fn sync_dir(path: &Path) -> Result<(), Error> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

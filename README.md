@@ -29,13 +29,14 @@ It runs as a TCP server. Each request and each response is one line of JSON, or 
 ## Try it
 
 ```
-cargo run                    # listens on 127.0.0.1:7878, data in ferrite.log
+cargo run                    # listens on 127.0.0.1:7878, data in ./ferrite_data
 nc 127.0.0.1 7878
 ```
 
-Then type one request per line:
+Then name the database to work in (it is made by the first write to it), and type one request per line:
 
 ```
+{"cmd":"use","db":"shop"}
 {"cmd":"insert","collection":"users","doc":{"name":"Dylan","age":25,"address":{"city":"Leeds"}}}
 {"cmd":"find","collection":"users","filter":{"age":{"$gt":18}},"sort":{"age":-1},"skip":0,"limit":10}
 {"cmd":"count","collection":"users","filter":{"address.city":"Leeds"}}
@@ -65,9 +66,10 @@ Then type one request per line:
 - **`distinct`** (`field`, optional `filter`) replies with `values`: each value once, in sort order, the elements of an array each.
 - **`findOneAndUpdate`** (`filter`, `update`, optional `sort`, `upsert`, `projection`, `"return": "before"|"after"`, default before) and **`findOneAndDelete`** (`filter`, optional `sort`, `projection`) reply with `doc`, or `null` if nothing matched. The find and the change happen under one lock. With `upsert` and no match, `before` gives `null`.
 - **`replace`** (`filter`, `doc`, optional `sort`, `upsert`) replaces the first match with `doc` and keeps its `_id`. A `doc` with another `_id` is an error, and so are field names that start with `$`. The reply is as for `update`: `count` and, for an upsert, `upserted`.
-- **`listCollections`** replies with the sorted `collections` that hold a document or an index. **`drop`** (`collection`) replies `dropped` true or false and removes the collection and its indexes. **`dropDatabase`** removes every collection (the users stay) and replies with how many.
+- **`listCollections`** replies with the sorted `collections` that hold a document or an index. **`drop`** (`collection`) replies `dropped` true or false and removes the collection and its indexes. **`dropDatabase`** closes the selected database, deletes its log file and replies with how many collections it had.
+- **Databases.** Every request takes a `db`, or the connection has one from `use` (`{"cmd":"use","db":"shop"}`), which a `db` in a request overrides. With neither the request is a `bad_request`. A name is 1 to 64 letters, digits, `_` or `-`, and `admin`, `local` and `_users` can't be used. A database is made by the first write to it, a read of one that isn't there finds it empty, and **`listDatabases`** replies with the `databases` there are. Users are not in a database, they are for the whole server.
 
-Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`. The log is `ferrite.log` in the directory the server runs in, or the file named by the `FERRITE_LOG` environment variable.
+Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Pass a different address as the first argument: `cargo run -- 0.0.0.0:9000`. Data is in the directory named by `FERRITE_DATA` (default `ferrite_data` in the directory the server runs in): one log, `<name>.log`, for each database and `_users.log` for the users. A `ferrite.log` (or the file `FERRITE_LOG` names) from before there were databases is moved there on the first start as the database `default`, with its users, and kept as `ferrite.log.old`.
 
 The second argument sets how the log reaches the disk:
 
