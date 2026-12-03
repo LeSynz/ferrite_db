@@ -2836,7 +2836,7 @@ mod tests {
 
         let inc = |name: &str|
             Document::from_pairs(vec![("$inc", Value::Document(eq(name, Value::Int(1))))]);
-        assert!(taken_update(c.update(&Document::new(), &inc("k"), None)));
+        assert!(taken_update(c.update(&Document::new(), &set("k", Value::Int(1)), None)));
         assert_eq!(pairs_of_k_and_n(&c), state);
 
         let from_three = Document::from_pairs(vec![("n", gt(2))]);
