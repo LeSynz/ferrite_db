@@ -58,8 +58,7 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     hmac::verify(&key, b, hmac::sign(&key, a).as_ref()).is_ok()
 }
 
-// a name that is not a user gets a salt that is the same every time, as a user's is, so the
-// first answer doesn't tell the two apart
+// an unknown name gets a stable fake salt, so the reply doesn't reveal who exists
 fn pretend_salt(name: &str) -> Vec<u8> {
     static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
     let secret = SECRET.get_or_init(|| {
@@ -77,7 +76,6 @@ pub struct Exchange {
     nonce: String,
     stored_key: [u8; 32],
     server_key: [u8; 32],
-    // None when the name is not a user, and the exchange can only fail
     grants: Option<Vec<Grant>>,
 }
 
@@ -224,7 +222,6 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// what a client does, for the tests
 #[cfg(test)]
 pub fn client_final(password: &str, client_first: &str, server_first: &str) -> (String, String) {
     let bare = client_first.strip_prefix("n,,").unwrap();
@@ -379,7 +376,6 @@ mod tests {
         let (one, server_first) = start(first, |_| None).unwrap();
         let (_, again) = start(first, |_| None).unwrap();
         let salt = |text: &str| text.split(',').nth(1).unwrap().to_string();
-        // the nonce differs, the salt does not
         assert_eq!(salt(&server_first), salt(&again));
         assert!(server_first.ends_with(&format!("i={}", ITERATIONS)));
         let (_, other) = start("n,,n=somebody,r=abc", |_| None).unwrap();

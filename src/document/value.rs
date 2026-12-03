@@ -43,8 +43,7 @@ impl Value {
         }
     }
 
-    // every pair has an answer, unlike `compare`: null, numbers, strings, documents, arrays, ids,
-    // bools, dates, with NaN before every other number
+    // total order for sorting, unlike `compare`, with NaN before every other number
     pub fn sort_cmp(&self, other: &Value) -> Ordering {
         let (a, b) = (self.sort_rank(), other.sort_rank());
         if a != b {
@@ -76,8 +75,7 @@ impl Value {
         }
     }
 
-    // as MongoDB does it: an array stands for its smallest element going up and its largest
-    // going down, an empty one for nothing, which is before null
+    // as in MongoDB: an array sorts by its smallest element going up, its largest going down, empty as nothing
     pub fn sort_key(&self, descending: bool) -> Option<&Value> {
         let Value::Array(items) = self else {
             return Some(self);

@@ -82,8 +82,7 @@ static ACCEPT_LOG: Throttle = Throttle::new();
 static SPAWN_LOG: Throttle = Throttle::new();
 static CONNECTION_LOG: Throttle = Throttle::new();
 
-// a connection that has to finish by a deadline. A socket's timeouts start over with every byte, so a
-// client sending one byte a minute never trips them. This takes what is left of the deadline before each read and write
+// socket timeouts restart with every byte, so this keeps one deadline and passes what is left
 struct Timed {
     stream: TcpStream,
     deadline: Instant,
@@ -449,8 +448,7 @@ fn handle<S: Connection>(
                     continue;
                 }
 
-                // the first thing sent has to look like a request: a web page can make a browser send HTTP to
-                // this port, and a body that it controls would be run. Closing at the first line that isn't ours ends that
+                // a web page can make a browser send HTTP here, so hang up at the first line that is not ours
                 if !spoke {
                     spoke = true;
                     if !text.is_some_and(|text| text.starts_with('{')) {
@@ -648,8 +646,7 @@ fn login(
     }
 }
 
-// closing with unread data makes the OS reset the connection, which can wipe out a reply that
-// was not read yet. So stop sending, read what is left for a while, then close
+// closing with unread data can make the OS reset the connection and lose the reply, so drain first
 fn hang_up<S: Connection>(reader: &mut BufReader<S>) -> io::Result<()> {
     reader.get_mut().set_deadline(Instant::now() + HANG_UP_TIME);
     reader.get_mut().stop_sending()?;
@@ -796,8 +793,7 @@ fn in_database(databases: &Databases, name: &str, request: Request) -> Document 
     response
 }
 
-// held for reading by everything that works on one collection, so those run together, and for writing only by
-// what needs it all: making a collection, the users, and the log being rewritten
+// read lock for anything on one collection, write lock only for changes to the whole database
 pub(crate) fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -842,7 +838,6 @@ mod tests {
     use crate::storage::log::SyncPolicy;
     use crate::users::{ Grant, User };
 
-    // the database a test client works in, unless the test says otherwise
     const DB: &str = "test";
 
     fn with_db(line: &str) -> String {
@@ -1005,7 +1000,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // cargo test --release clients_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn clients_bench() {
@@ -1251,7 +1245,6 @@ mod tests {
             assert_eq!(client.ask(FIND), "");
         }
 
-        // a wrong guess on one connection does not lock out the right one
         assert!(Client::connect(addr).ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
     }
 
@@ -1326,8 +1319,6 @@ mod tests {
         assert!(client.ask(FIND).contains(r#""ok":true"#));
     }
 
-    // ---- over TLS
-
     use rustls::pki_types::{ CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName };
     use rustls::{ ClientConfig, ClientConnection, RootCertStore };
 
@@ -1396,7 +1387,6 @@ mod tests {
             TlsClient { reader: BufReader::new(StreamOwned::new(conn, tcp)) }
         }
 
-        // an empty reply if the connection could not be used, whatever the reason
         fn ask(&mut self, line: &str) -> String {
             let stream = self.reader.get_mut();
             if
@@ -1661,7 +1651,6 @@ mod tests {
         let config = tls::load(&cert, &key, Some(&ca), None).unwrap();
         let addr = start_tls(config, Limits::default(), Some(TOKEN));
 
-        // the certificate is the way in, and the login still comes after it
         let shown = client_config_with_certificate(&server, client_cert.clone(), client_key);
         let mut client = TlsClient::connect(addr, &shown);
         assert!(client.ask(&auth_line(TOKEN)).contains(r#""ok":true"#));
@@ -1721,7 +1710,6 @@ mod tests {
         assert_eq!(TlsClient::connect(addr, &client_config(Some(&first))).ask(FIND), "");
         assert!(open.ask(FIND).contains(r#""ok":true"#));
 
-        // a file that is not a certificate leaves the one in use, and mending it is noticed
         std::fs::write(&cert, "not a certificate").unwrap();
         thread::sleep(std::time::Duration::from_millis(400));
         assert!(trusted_within_a_while(addr, &second));
@@ -1731,9 +1719,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // ---- slow clients, and what is sent that is not the protocol
-
-    // sends `bytes` one at a time with `gap` between, until the server closes or `give_up` passes. Returns how long it lasted
     fn drip(
         addr: std::net::SocketAddr,
         bytes: &[u8],
@@ -1848,7 +1833,6 @@ mod tests {
             }
             thread::sleep(GAP);
         }
-        // HANG_UP_TIME is 2 s
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
@@ -2043,7 +2027,6 @@ mod tests {
         doc.text_field("payload").unwrap_or_else(|_| panic!("no payload in {}", reply))
     }
 
-    // the whole login of a client that knows SCRAM, true if the server let it in and proved itself too
     fn login_as(client: &mut Client, name: &str, password: &str) -> bool {
         let first = format!("n,,n={},r=clientnonce0123", name);
         let reply = client.ask(&format!(r#"{{"cmd":"scramStart","payload":"{}"}}"#, first));
@@ -2451,7 +2434,6 @@ mod tests {
         assert!(matches!(reply.fields.get("code"), Some(Value::String(code)) if code == "limit"));
         assert!(client.receive().is_none());
 
-        // a length that promises more than comes: closed, nothing answered
         let mut client = Binary::connect(addr);
         client.stream.write_all(&(90u32).to_le_bytes()).unwrap();
         client.stream.write_all(&[0u8; 10]).unwrap();
@@ -2522,7 +2504,6 @@ mod tests {
         assert!(render(Format::Json, &small).len() < 30);
     }
 
-    // cargo test --release wire_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn wire_bench() {
@@ -3104,13 +3085,11 @@ mod tests {
         let reply = raw(&mut one, r#"{"cmd":"count","collection":"c"}"#);
         assert!(reply.contains(r#""count":1"#), "{}", reply);
 
-        // the other connection has no default, but can name the database
         let reply = raw(&mut other, r#"{"cmd":"count","collection":"c"}"#);
         assert!(reply.contains(r#""code":"bad_request""#), "{}", reply);
         let reply = raw(&mut other, r#"{"cmd":"count","collection":"c","db":"shop"}"#);
         assert!(reply.contains(r#""count":1"#), "{}", reply);
 
-        // a db in the request wins over the default and does not change it
         let reply = raw(&mut one, r#"{"cmd":"count","collection":"c","db":"elsewhere"}"#);
         assert!(reply.contains(r#""count":0"#), "{}", reply);
         let reply = raw(&mut one, r#"{"cmd":"count","collection":"c"}"#);
@@ -3147,7 +3126,6 @@ mod tests {
         let reply = raw(&mut client, r#"{"cmd":"listDatabases"}"#);
         assert_eq!(reply.trim(), r#"{"databases":["shop"],"ok":true}"#);
 
-        // a name in a request is held to the same rules
         let reply = raw(&mut client, r#"{"cmd":"insert","collection":"c","doc":{},"db":"admin"}"#);
         assert!(reply.contains(r#""code":"invalid""#), "{}", reply);
         let reply = raw(&mut client, r#"{"cmd":"find","collection":"c","db":"a/b"}"#);
@@ -3178,7 +3156,6 @@ mod tests {
         let mut client = Client::connect(start());
         let list = |client: &mut Client| raw(client, r#"{"cmd":"listDatabases"}"#);
 
-        // asking about one that is not there is an answer from an empty one, and makes nothing
         let reply = client.ask(r#"{"cmd":"find","collection":"c","db":"ghost"}"#);
         assert!(reply.contains(r#""docs":[]"#), "{}", reply);
         let reply = client.ask(r#"{"cmd":"listCollections","db":"ghost"}"#);
@@ -3206,7 +3183,6 @@ mod tests {
         let reply = client.ask(r#"{"cmd":"count","collection":"c","db":"a"}"#);
         assert!(reply.contains(r#""count":0"#), "{}", reply);
 
-        // dropped, it can be started again
         assert!(
             client
                 .ask(r#"{"cmd":"insert","collection":"c","doc":{},"db":"a"}"#)
@@ -3506,7 +3482,6 @@ mod tests {
                 }
             }
         }
-        // only the database with the admin grant was dropped
         let mut boss = logged_in(addr, "boss");
         assert!(worked(&boss.ask(&on("a", PUT))));
         assert!(refused(&mixed.ask(&on("a", r#"{"cmd":"dropDatabase"}"#))));
@@ -3529,7 +3504,6 @@ mod tests {
         assert!(logged_in(addr, "ops").ask(list).contains(r#""databases":["shop"]"#));
         assert!(logged_in(addr, "viewer").ask(list).contains(all));
         assert!(logged_in(addr, "boss").ask(list).contains(all));
-        // a grant on databases that are not there lists nothing
         assert!(logged_in(addr, "mixed").ask(list).contains(r#""databases":[]"#));
         let mut token = Client::connect(addr);
         assert!(worked(&token.ask(&auth_line(TOKEN))));
@@ -3546,7 +3520,6 @@ mod tests {
         let drop = r#"{"cmd":"dropUser","user":"shopper"}"#;
         let list = r#"{"cmd":"users"}"#;
 
-        // an admin on one database, and a read on all of them, can't touch the users, with or without a db
         for name in ["ops", "viewer", "shopper", "mixed"] {
             let mut client = logged_in(addr, name);
             for line in [make, change, drop, list] {
@@ -3564,7 +3537,6 @@ mod tests {
         assert!(worked(&token.ask(&auth_line(TOKEN))));
         assert!(token.ask(r#"{"cmd":"dropUser","user":"zed"}"#).contains(r#""dropped":true"#));
 
-        // the grant on the database still takes what is about that database
         let mut ops = logged_in(addr, "ops");
         assert!(!refused(&ops.ask(&on("shop", r#"{"cmd":"compact"}"#))));
         assert!(refused(&ops.ask(&on("logs", r#"{"cmd":"compact"}"#))));
@@ -3605,7 +3577,6 @@ mod tests {
         );
         assert!(listing.contains(r#","name":"both"}"#), "{}", listing);
 
-        // the shorthand user reaches every database, the other one only its own
         let mut old = logged_in(addr, "old");
         assert!(worked(&old.ask(&on("other", PUT))));
         let mut new = logged_in(addr, "new");
@@ -3656,7 +3627,6 @@ mod tests {
         assert!(reply.contains("log in again"), "{}", reply);
         assert_eq!(shopper.ask(GET_ALL), "");
 
-        // the password is the same, the grants are the new ones and nothing is left of the old
         let mut shopper = logged_in(addr, "shopper");
         assert!(worked(&shopper.ask(&on("logs", GET_ALL))));
         assert!(refused(&shopper.ask(&on("logs", PUT))));
@@ -3664,21 +3634,18 @@ mod tests {
         assert!(refused(&shopper.ask(r#"{"cmd":"use","db":"shop"}"#)));
         assert!(shopper.ask(r#"{"cmd":"listDatabases"}"#).contains(r#""databases":["logs"]"#));
 
-        // the role shorthand replaces the grants with one on every database
         let shorthand = r#"{"cmd":"updateUser","user":"shopper","role":"read"}"#;
         assert!(boss.ask(shorthand).contains(r#""updated":true"#));
         let mut shopper = logged_in(addr, "shopper");
         assert!(worked(&shopper.ask(&on("other", GET_ALL))));
         assert!(refused(&shopper.ask(&on("other", PUT))));
 
-        // a password alone leaves the grants as they were
         let password = r#"{"cmd":"updateUser","user":"shopper","password":"shopper new password"}"#;
         assert!(boss.ask(password).contains(r#""updated":true"#));
         let mut shopper = Client::connect(addr);
         assert!(login_as(&mut shopper, "shopper", "shopper new password"));
         assert!(worked(&shopper.ask(&on("other", GET_ALL))));
 
-        // the only admin on every database keeps it
         let demote =
             r#"{"cmd":"updateUser","user":"boss","grants":[{"db":"shop","role":"admin"}]}"#;
         let reply = boss.ask(demote);

@@ -6,12 +6,9 @@ use std::time::Instant;
 // What went wrong, sorted by what the client can do about it
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    // not valid JSON, or not shaped like a request
     BadRequest(String),
-    // a filter, update or document that can't be used as it is
     Invalid(String),
     Duplicate(String),
-    // a second document under the key of a unique index
     DuplicateKey(String),
     Unauthorized(String),
     Limit(String),

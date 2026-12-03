@@ -143,7 +143,7 @@ impl UserStore {
         self.changed(Entry::PutUser { name: name.to_string(), user })
     }
 
-    // `keys` has the new password in a user with some grants, only its keys are taken. The grants are `grants`, or what the user had
+    // only the keys of `keys` are taken; the grants are `grants`, or what the user had
     pub fn update_user(
         &mut self,
         name: &str,
@@ -201,7 +201,6 @@ mod tests {
         Some(vec![Grant::all(role)])
     }
 
-    // for the users that have one role for everything
     fn roles(users: &UserStore) -> Vec<(&str, Role)> {
         users
             .users()
@@ -359,11 +358,8 @@ mod tests {
         assert_eq!(seen(), 4);
     }
 
-    // written by the binary before grants: boss (admin), writer (made read, changed to readWrite), reader (read) and
-    // gone (readWrite, dropped), each with the password "<name> password"
     const OLD: &[u8] = include_bytes!("fixtures/old_users.bin");
 
-    // the op of every entry in a users log
     fn ops(path: &PathBuf) -> Vec<u8> {
         let bytes = fs::read(path).unwrap();
         let mut ops = Vec::new();
@@ -511,7 +507,6 @@ mod tests {
         ).unwrap();
         users.create_user("shopkeeper", on_shop).unwrap();
 
-        // boss is the only one who can make users, so it stays one, and the shop admin doesn't count
         assert!(users.drop_user("boss").is_err());
         let only_shop = vec![Grant { db: String::from("shop"), role: Role::Admin }];
         assert!(users.update_user("boss", None, Some(only_shop)).is_err());

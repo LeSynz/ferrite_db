@@ -65,7 +65,7 @@ const UPDATE: u8 = 2;
 const DELETE: u8 = 3;
 const DELETE_MANY: u8 = 4;
 const CREATE_INDEX: u8 = 5;
-// the first form of a user, one role for everything. Only read now, a user is written as PUT_USER_GRANTS
+// old user form: one role for everything. Only read now, written as PUT_USER_GRANTS
 const PUT_USER: u8 = 6;
 const DROP_USER: u8 = 7;
 const REPLACE: u8 = 8;
@@ -300,7 +300,7 @@ struct Shared {
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
-// lets a connection wait until its write is on disk after it lets go of the database lock, so others can add to the same sync
+// waits for its write to reach disk after the lock is released, so others can join the same sync
 #[derive(Clone)]
 pub struct Durable(Arc<Shared>);
 
@@ -340,9 +340,8 @@ impl Durable {
     }
 }
 
-// MAGIC and then records: the length of the entry, a checksum of that length, the entry, a checksum of the entry,
-// all u32 little endian. The length has its own checksum so a flipped bit in it is told apart from a crash that
-// cut the entry short
+// MAGIC, then records: u32 length, its checksum, the entry, the entry's checksum, all little endian
+// the length has its own checksum, so a flipped bit there is not taken for a cut-off entry
 const MAGIC: &[u8; 8] = b"FERRITE1";
 
 fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
@@ -379,8 +378,7 @@ pub fn count_records(path: &Path) -> usize {
     read_all(&fs::read(path).unwrap()).map_or(0, |(entries, _)| entries.len())
 }
 
-// reads records one at a time and gives each entry to `apply`, so the log is never all in memory. Says how many
-// entries there were and how much of the file was whole records
+// reads one record at a time, so the whole log is never in memory
 fn read_records<R: Read>(
     mut input: R,
     total: u64,
@@ -665,8 +663,7 @@ impl Log {
         self.shared.clone().map(Durable)
     }
 
-    // after a failed write or sync the disk may be missing what memory has, so there are no more writes
-    // until a restart reads what is really there
+    // after a failed write or sync the file may lack what memory has, so no writes until a restart
     pub fn healthy(&self) -> Result<(), Error> {
         let wrong = if let Some(message) = &self.broken {
             Some(message.clone())
@@ -748,7 +745,7 @@ impl Log {
         Error::storage(message)
     }
 
-    // writes the new file and syncs it on the side, then renames it over the old one, so a crash leaves one or the other
+    // a crash leaves the old log or the new one, never half of each
     pub fn compact(&mut self, entries: impl Iterator<Item = Entry>) -> Result<(), Error> {
         // a log that has lost writes must not be rewritten from a memory that has them
         self.healthy()?;
@@ -824,7 +821,6 @@ impl Log {
     }
 
     fn stop_syncer(&mut self) {
-        // closing the channel makes the sync thread do a last sync and exit
         if let Some((stop, handle)) = self.syncer.take() {
             drop(stop);
             let _ = handle.join();
@@ -846,8 +842,7 @@ impl Drop for Log {
     }
 }
 
-// writes a whole new log, syncs it and returns a handle to append to it. It takes the permissions of the
-// old log before anything is written, so nothing becomes readable that wasn't
+// takes the old log's permissions before writing, so nothing is readable early
 fn write_new(
     path: &Path,
     entries: impl Iterator<Item = Entry>,

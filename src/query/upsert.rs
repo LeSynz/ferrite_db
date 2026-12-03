@@ -58,7 +58,6 @@ fn clash(key: &str) -> Error {
     )
 }
 
-// $setOnInsert as a $set for a document that is made, None without one
 pub fn for_insert(update: &Document) -> Option<Document> {
     let Some(Value::Document(only)) = update.fields.get("$setOnInsert") else {
         return None;

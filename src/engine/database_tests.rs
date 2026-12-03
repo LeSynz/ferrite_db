@@ -664,7 +664,6 @@ fn an_update_on_a_collection_that_is_not_there_makes_nothing_and_still_checks() 
     assert!(db.find("ghost", &ok, &FindOptions::default()).unwrap().is_empty());
     assert!(db.collections.is_empty());
 
-    // a bad request is a bad request whether or not anything is there to run it on
     let bad_filter = Document::from_pairs(vec![("$nope", Value::Int(1))]);
     let bad_update = Document::from_pairs(vec![("$nope", Value::Document(Document::new()))]);
     assert!(db.update("ghost", &bad_filter, &set("a", Value::Int(1)), None).is_err());
@@ -997,7 +996,6 @@ fn positional_updates_are_the_same_after_a_restart() {
         let all = Document::new();
         let steps = [
             (json(r#"{"g":20}"#), r#"{"$set":{"g.$":99}}"#, None),
-            // a limit logs the ids, and the filter next to them for the element
             (json(r#"{"g":{"$gt":0}}"#), r#"{"$inc":{"g.$":1}}"#, Some(2)),
             (json(r#"{"s.k":2}"#), r#"{"$set":{"s.$.found":true}}"#, Some(1)),
             (json(r#"{"_id":{"$exists":true}}"#), r#"{"$inc":{"g.$":1}}"#, Some(1)),
@@ -1065,7 +1063,6 @@ fn json(text: &str) -> Document {
     doc
 }
 
-// runs `f` on a thread, and fails the test if it takes more than `secs`
 fn finishes_within<R: Send + 'static>(secs: u64, f: impl (FnOnce() -> R) + Send + 'static) -> R {
     let (done, result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1135,7 +1132,7 @@ fn many_threads_changing_collections_at_once_lose_nothing_and_the_log_replays_th
             &path,
             SyncPolicy::Every(std::time::Duration::from_millis(5))
         ).unwrap();
-        // a small log limit, so that rewrites happen in the middle of it all
+        // a small limit, so the log is rewritten during the run
         db.compact_min = 60;
         for name in ["a", "b", "c", "shared"] {
             db.ensure_collection(name);
@@ -1149,8 +1146,7 @@ fn many_threads_changing_collections_at_once_lose_nothing_and_the_log_replays_th
                 scope.spawn(move || {
                     let own = ["a", "b", "c"][t % 3];
                     for i in 0..per_thread {
-                        // what the server does for a write: share the database, and have it
-                        // all only to rewrite the log
+                        // like the server: shared lock for writes, exclusive only to compact
                         {
                             let guard = shared(db);
                             guard

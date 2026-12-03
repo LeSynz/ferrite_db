@@ -16,7 +16,7 @@ pub struct Keys {
     loose: bool,
 }
 
-// a key is the encoding of each field one after the other, sorting as the values do and equal for equal values
+// fields encoded one after another, so the key sorts the way the values do
 pub struct Compound {
     fields: Vec<String>,
     unique: bool,
@@ -312,7 +312,7 @@ fn kind(value: &Value) -> Option<u8> {
     }
 }
 
-// past 2^53 the exact integer follows the float, so numbers that share a float stay apart. a bound leaves it off
+// past 2^53 an exact integer follows its float, so they stay apart. A bound leaves it off
 fn put(out: &mut Vec<u8>, value: &Value, exact: bool) {
     match value {
         Value::Null => out.push(0),

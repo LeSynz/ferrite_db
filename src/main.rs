@@ -68,7 +68,6 @@ fn sync_logs_on_signal(_databases: Arc<Databases>, _users_log: PathBuf) {}
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    // the argument wins over FERRITE_ADDR
     let addr = match args.next() {
         Some(addr) => addr,
         None =>

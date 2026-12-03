@@ -84,7 +84,6 @@ pub fn compile(pattern: &str, options: &str) -> Result<Arc<Regex>, Error> {
         .dfa_size_limit(MAX_DFA)
         .build()
         .map_err(|e| {
-            // the last line says what is wrong, the rest draws the pattern
             let message = e.to_string();
             let why = message.lines().last().unwrap_or("");
             Error::invalid(

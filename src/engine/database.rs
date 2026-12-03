@@ -22,7 +22,6 @@ use crate::query::update::{
 use crate::query::upsert::{ for_insert, seed };
 use crate::storage::log::{ Durable, Entry, Log, SyncPolicy };
 
-// the log is rewritten once it holds this many entries and twice as many as it needs
 const COMPACT_MIN: usize = 10_000;
 
 const LOG_IDS_MAX: usize = 64;
@@ -53,11 +52,7 @@ fn logging(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
     log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-// a change to one collection is behind that collection's own lock, so a scan of one doesn't hold up another. The
-// `&self` methods (`_in`, `find_with`, `count`) take the lock of their collection. What changes the set of collections,
-// the users or the whole log takes `&mut self`, which for the server is the lock around the whole database. The log
-// has a lock of its own, taken last, so no order deadlocks. The `&mut self` methods without `_in` do both, for a
-// caller with the whole database to itself, which is the tests
+// `&self` methods take their collection's lock, `&mut self` is the whole database. The log's lock is taken last, so no lock order can deadlock
 pub struct Database {
     collections: HashMap<String, RwLock<Collection>>,
     log: Option<Mutex<Log>>,
@@ -69,7 +64,6 @@ pub struct Database {
     durable: Option<Durable>,
     live: AtomicUsize,
     logged: AtomicUsize,
-    // the entries the log had when it was opened
     replayed: usize,
     closed: bool,
 }
@@ -164,7 +158,6 @@ impl Database {
         self.live.store(live, Ordering::Relaxed);
     }
 
-    // the entries replayed at open and the documents they left
     pub fn recovered(&self) -> (usize, usize) {
         let documents = self.collections.values().map(|cell| reading(cell).len()).sum();
         (self.replayed, documents)
@@ -201,7 +194,6 @@ impl Database {
         self.closed
     }
 
-    // for a drop: lets go of the log and the documents, and says how many collections there were
     pub fn close(&mut self) -> usize {
         let count = self.collection_names().len();
         self.collections = HashMap::new();
@@ -212,7 +204,7 @@ impl Database {
         count
     }
 
-    // For what makes the database bigger. Deletes are still let through, they are the way out.
+    // deletes skip this check, they are how a full database gets smaller
     fn has_room(&self) -> Result<(), Error> {
         if self.full.load(Ordering::Relaxed) {
             memory::refused();
@@ -221,8 +213,7 @@ impl Database {
         Ok(())
     }
 
-    // apply first, log after, so failed changes never reach the log. Called with the collection's lock held, so its
-    // entries are in the order it was changed in, which is all a replay needs
+    // failed changes are not logged, and holding the collection lock keeps the log in order
     fn log(&self, entry: Entry) -> Result<(), Error> {
         let Some(log) = &self.log else {
             return Ok(());
@@ -258,7 +249,7 @@ impl Database {
         len >= 2 * needed && logging(log).healthy().is_ok()
     }
 
-    // The change that got us here already succeeded, so a failure is only reported.
+    // the change already succeeded, so a failed compaction is only reported
     pub fn compact_if_wanted(&mut self) {
         if !self.wants_compaction() {
             return;
@@ -309,7 +300,7 @@ impl Database {
         self.collections.contains_key(name)
     }
 
-    // collections are made on first use, and only here, so the others can look one up without the map changing under them
+    // made only here, so a lookup never sees the map change under it
     pub fn ensure_collection(&mut self, name: &str) {
         self.collection(name);
     }
@@ -351,10 +342,10 @@ impl Database {
     ) -> Result<usize, Error> {
         self.begin()?;
         self.has_room()?;
-        // the time is decided here, so that the log has it and a replay gets the same
+        // time is fixed before logging, so a replay stamps the same value
         let stamped = stamp_time(update, now_ms())?;
         let update = stamped.as_ref().unwrap_or(update);
-        // a collection that is not there is not made for this, but a bad request is still one
+        // a missing collection is not made, but a bad request still fails
         let Some(cell) = self.collections.get(collection) else {
             validate(filter)?;
             validate_update(update)?;
@@ -516,7 +507,7 @@ impl Database {
         Ok(ids)
     }
 
-    // the document as it was, or as it is now with `after`. An upsert has no document from before
+    // the document before the change, or after it with `after`
     pub fn find_one_and_update_in(
         &self,
         collection: &str,
@@ -683,8 +674,7 @@ impl Database {
         }
     }
 
-    // `f` gets the document while the collection is locked and gives back what is kept, so a reply is built without
-    // copying the whole document first
+    // `f` runs under the collection's read lock, so no copy of the document is made
     pub fn get_with<R>(
         &self,
         collection: &str,
@@ -749,9 +739,7 @@ impl Database {
         self.compact_retry_at.load(Ordering::Relaxed)
     }
 
-    // what follows is for a caller with the whole database to itself, which is the tests. It makes the collection if
-    // it needs one and compacts if the log wants it
-
+    // for tests, which own the whole database: they make collections and compact as they go
     #[cfg(test)]
     pub fn insert(&mut self, collection: &str, doc: Document) -> Result<ObjectId, Error> {
         self.ensure_collection(collection);
@@ -829,8 +817,7 @@ fn check_index_fields(fields: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-// what is logged for an update with a limit: the ids, since which documents a limit picks isn't repeatable. With the
-// positional $ the filter is kept too, since it says which element is meant
+// a limited update is logged by id, since a limit can't be replayed; `$` keeps the filter too
 fn logged_filter(ids: &[ObjectId], filter: &Document, with_filter: bool) -> Document {
     let mut logged = ids_filter(ids);
     if !with_filter {

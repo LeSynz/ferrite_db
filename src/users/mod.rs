@@ -61,7 +61,6 @@ impl Grant {
     }
 }
 
-// at least one grant, each database once, and every name one a database can have
 pub fn check_grants(grants: &[Grant]) -> Result<(), Error> {
     if grants.is_empty() {
         return Err(Error::invalid("a user needs at least one grant"));
@@ -77,7 +76,7 @@ pub fn check_grants(grants: &[Grant]) -> Result<(), Error> {
     Ok(())
 }
 
-// what a connection may do, worked out once at login so that a request costs a comparison or two
+// worked out once at login, so each request is a cheap check
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Access {
     all: Option<Role>,
@@ -111,7 +110,6 @@ impl Access {
         self.all >= Some(needs) || self.some.iter().any(|(name, role)| name == db && *role >= needs)
     }
 
-    // the strongest role on a database, from a grant on it or on all of them
     pub fn role_on(&self, db: &str) -> Option<Role> {
         let own = self.some
             .iter()
@@ -124,7 +122,6 @@ impl Access {
         self.all.is_some()
     }
 
-    // what the commands at the level of the server take
     pub fn is_server_admin(&self) -> bool {
         self.all == Some(Role::Admin)
     }
@@ -168,7 +165,7 @@ fn password_char(c: char) -> bool {
     c.is_ascii_graphic() || c == ' '
 }
 
-// SCRAM wants a password normalized with SASLprep, which needs Unicode tables, so only plain ASCII is taken
+// SASLprep needs Unicode tables, so only plain ASCII passwords are accepted
 fn check_password(password: &str) -> Result<(), Error> {
     if !password.chars().all(password_char) {
         return Err(
@@ -184,7 +181,6 @@ fn check_password(password: &str) -> Result<(), Error> {
 }
 
 impl User {
-    // a role for all databases, which is one grant on *
     #[cfg(test)]
     pub fn new(password: &str, role: Role) -> Result<User, Error> {
         User::with_grants(password, vec![Grant::all(role)])
@@ -198,7 +194,6 @@ impl User {
         Ok(User { grants, salt, iterations: scram::ITERATIONS, stored_key, server_key })
     }
 
-    // an admin on every database, which is who may make users
     pub fn is_server_admin(&self) -> bool {
         self.grants.iter().any(|grant| grant.db == ALL && grant.role == Role::Admin)
     }

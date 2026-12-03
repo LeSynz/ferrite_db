@@ -4,10 +4,8 @@ use crate::document::document::Document;
 use crate::document::value::Value;
 use crate::error::Error;
 
-// which fields a find gives back, as in MongoDB: {"name": 1, "address.city": 1} gives only those (and _id),
-// {"password": 0} all but those. They can't be mixed, except _id: 0 in the first. A path goes into documents and
-// the documents of arrays. {"tags": {"$slice": 3}} is the first 3 elements, -3 the last 3, [skip, n] n after the
-// first skip. It goes with either kind, and alone it gives the whole document with that array cut down
+// {"name": 1} gives only those fields (and _id), {"name": 0} all but them; they can't be mixed, except _id: 0
+// {"tags": {"$slice": 3}} cuts an array down and works with either kind
 
 #[derive(Default)]
 struct Node {
@@ -157,7 +155,7 @@ impl Projection {
     }
 }
 
-// puts a path in the tree, and refuses it if it clashes with one that is there, "a" with "a.b"
+// refuses a path that clashes with one already there, like "a" with "a.b"
 fn add(root: &mut Node, path: &str, slice: Option<Slice>) -> Result<(), Error> {
     let clash = || Error::invalid(format!("{:?} in a projection clashes with another path", path));
     let mut node = root;
@@ -201,8 +199,7 @@ fn include_document(doc: &Document, node: &Node) -> Document {
     out
 }
 
-// what is left of a value when only some of it is wanted: a document or array is cut down,
-// anything else has nothing to want and is left out
+// a value that is neither a document nor an array has nothing to keep, so it is left out
 fn include_value(value: &Value, node: &Node) -> Option<Value> {
     match value {
         Value::Document(doc) => Some(Value::Document(include_document(doc, node))),
@@ -327,7 +324,6 @@ mod tests {
             project(r#"{"address.geo":0,"address.zip":0,"items":0,"tags":0}"#, DOC),
             r#"{"_id":1,"address":{"city":"Leeds"},"age":30,"name":"Sam"}"#
         );
-        // a path that leads into something that is not a document leaves it out
         assert_eq!(project(r#"{"name.first":1}"#, DOC), r#"{"_id":1}"#);
         assert_eq!(
             project(r#"{"name.first":0,"address":0,"items":0,"tags":0}"#, DOC),
@@ -447,7 +443,6 @@ mod tests {
             cut(r#"{"t":{"$slice":2},"_id":0,"name":1,"o.t":{"$slice":-1}}"#),
             r#"{"name":"Sam","o":{"t":[3]},"t":[1,2]}"#
         );
-        // _id for itself, and a slice, is both
         assert_eq!(cut(r#"{"_id":0,"t":{"$slice":1}}"#).contains("_id"), false);
         let items = r#"{"_id":1,"items":[{"k":1,"t":[1,2,3]},{"k":2,"t":[4,5]}]}"#;
         assert_eq!(

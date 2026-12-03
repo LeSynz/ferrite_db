@@ -27,15 +27,14 @@ fn has_logs(dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-// A server from before there were databases had one log, users in it. If the data directory has no log yet, a copy
-// becomes the database `default` and the users move to the users log. The original is renamed to `<name>.old`
+// with no log yet, a pre-database log becomes `default` and its users move to the users log. Original renamed to `<name>.old`
 pub fn from_single_log(old: &Path, dir: &Path) -> Result<bool, Error> {
     if !old.is_file() || has_logs(dir)? {
         return Ok(false);
     }
     fs::create_dir_all(dir).map_err(|e| failed("make", dir, e))?;
 
-    // not named .log until they are whole, so a crash half way leaves nothing that looks like a database
+    // written under temp names, so a crash half way leaves nothing that looks like a database
     let database = dir.join(format!("{}.log.migrating", DATABASE));
     let users = dir.join(format!("{}.migrating", USERS_LOG));
     for path in [&database, &users] {
@@ -64,7 +63,6 @@ pub fn from_single_log(old: &Path, dir: &Path) -> Result<bool, Error> {
     }
     drop(out);
 
-    // compacting writes the database again without the users
     let mut db = Database::open(&database, SyncPolicy::Always)?;
     db.compact()?;
     drop(db);
@@ -93,8 +91,7 @@ mod tests {
     use crate::users::scram;
     use crate::users::store::UserStore;
 
-    // written by the binary of 0.3.0, before there were databases: users alice (admin, "alice password") and bob
-    // (made read, changed to readWrite), a user that was dropped, 4 people with an index on age, 1 thing
+    // fixture written by 0.3.0, before there were databases
     const OLD: &[u8] = include_bytes!("fixtures/single_database.bin");
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -164,7 +161,6 @@ mod tests {
                 .all(|entry| !matches!(entry, Entry::PutUser { .. } | Entry::DropUser { .. }))
         );
 
-        // the second start has nothing to move
         assert!(!from_single_log(&old, &data).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -1503,7 +1503,6 @@ mod tests {
             .collect()
     }
 
-    // the same documents with and without an index, arrays left out since the index can't hand them out in order
     fn pair() -> (Collection, Collection) {
         pair_of(
             values_of_every_kind()
@@ -1617,7 +1616,6 @@ mod tests {
         let numbers_in_group_0 = Document::from_pairs(
             vec![("g", Value::Int(0)), ("v", Value::Document(eq("$gt", Value::Int(0))))]
         );
-        // no limits here, which documents a limit picks differs between the two
         for collection in [&mut plain, &mut indexed] {
             collection.update(&group(2), &set_v(s("changed")), None).unwrap();
             collection.update(&numbers_in_group_0, &set_v(Value::Float(f64::NAN)), None).unwrap();
@@ -1866,7 +1864,6 @@ mod tests {
     fn a_document_is_found_once_however_many_of_its_elements_match() {
         let (_, indexed) = collections_with_arrays();
         let found = indexed.find(&eq("tags", s("red")), &FindOptions::default()).unwrap();
-        // the ones with red in the array more than once, and the plain "red" one, count once each
         assert_eq!(found.len(), 4);
         let all = ids(found);
         let mut unique = all.clone();
@@ -2047,7 +2044,6 @@ mod tests {
 
     #[test]
     fn string_bounds_that_cannot_both_be_met_by_one_value_can_be_met_by_two_elements() {
-        // "1" is below "a", and "b" is above "ab", so [ "1", "b" ] meets both
         let doc = eq("arr", list(vec![s("1"), s("b")]));
         let both = Value::Document(Document::from_pairs(vec![("$gt", s("ab")), ("$lte", s("a"))]));
         let scalar = eq("arr", s("b"));

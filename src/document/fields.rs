@@ -8,8 +8,7 @@ use super::value::Value;
 // shared between documents, since nearly all of them have the same few
 pub type Name = Arc<str>;
 
-// a plain list is smaller and quicker up to this many fields, then a map, so a big
-// document doesn't make every lookup a walk
+// a plain list is quicker for small documents, a map after this many fields so big ones stay fast
 pub const LIST_MAX: usize = 24;
 
 pub fn name_order<'a>(list: &[(Name, Value)], order: &'a mut [u8; LIST_MAX]) -> &'a [u8] {
@@ -151,8 +150,7 @@ impl Fields {
         }
     }
 
-    // makes equal names one allocation through `known`, and stops adding at `limit` so endless
-    // new names can't make it grow for good
+    // equal names share one allocation, and `known` stops growing at `limit` so endless names can't grow it for good
     pub fn share_names(&mut self, known: &mut HashSet<Name>, limit: usize) {
         match self {
             Fields::List(list) => {

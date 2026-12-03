@@ -102,7 +102,7 @@ impl Files {
     }
 }
 
-// TLS 1.3 only, which has no weak suites and no renegotiation to think about
+// TLS 1.3 only: no weak suites, no renegotiation
 fn config_from(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,

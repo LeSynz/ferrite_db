@@ -39,7 +39,6 @@ pub enum Request {
         filter: Document,
         update: Document,
         limit: Option<usize>,
-        // insert a document if nothing matches
         upsert: bool,
     },
     Delete {
@@ -128,7 +127,6 @@ pub enum Request {
     Use,
 }
 
-// a request and the `db` of its message, if it has one
 pub struct Call {
     pub db: Option<String>,
     pub request: Request,
@@ -304,7 +302,6 @@ impl Request {
                     upsert,
                 })
             }
-            // by id, or by filter for all matches or the first `limit` of them
             "delete" => {
                 match (msg.fields.contains_key("id"), msg.fields.contains_key("filter")) {
                     (true, false) => Ok(Request::Delete { collection, id: msg.id_field("id")? }),
@@ -1563,7 +1560,6 @@ mod tests {
 
         let update =
             r#"{"cmd":"update","collection":"users","filter":{"name":"a"},"update":{"$set":{"tags.1":"purple","items.0.p":6},"$inc":{"scores.2":2}}}"#;
-        // $inc past the end adds the element
         assert_eq!(number(&run(&mut db, update), "count"), 1);
         assert_eq!(count(&mut db, r#"{"tags":"blue"}"#), 0);
         assert_eq!(count(&mut db, r#"{"tags":"purple"}"#), 1);
@@ -1929,7 +1925,6 @@ mod tests {
             format!(r#"{{"_id":{{"$oid":"{}"}},"born":true,"name":"a","visits":1}}"#, id)
         );
 
-        // the same again finds the document, changes it, and keeps $setOnInsert out of it
         let again = run(
             &mut db,
             r#"{"cmd":"update","collection":"c","filter":{"name":"a"},"update":{"$inc":{"visits":1},"$setOnInsert":{"born":false}},"upsert":true}"#

@@ -23,7 +23,7 @@ impl Document {
         }
     }
 
-    // "address.city" is the city of the address document, "scores.0" the first score. One value or none
+    // paths like "address.city" or "scores.0" lead to one value or none
     pub fn get_path(&self, path: &str) -> Option<&Value> {
         let mut parts = path.split('.');
         let mut current = self.fields.get(parts.next()?)?;
@@ -73,8 +73,7 @@ impl Document {
         }
     }
 
-    // every value a path leads to. Through an array it follows a number as a position and also every
-    // element that is a document: "items.price" is the price of every item
+    // through an array a number is a position, and documents in it are searched too: "items.price"
     pub fn resolve(&self, path: &str) -> Vec<&Value> {
         let parts: Vec<&str> = path.split('.').collect();
         let mut found = Vec::new();
@@ -115,8 +114,7 @@ impl Document {
         f(&[current])
     }
 
-    // makes the documents on the way and fails if one is something else. A number goes to that
-    // position in an array, or adds to its end
+    // creates missing documents on the way and fails on a non-document. A number means an array position, or its end
     pub fn set_path(&mut self, path: &str, value: Value) -> Result<(), Error> {
         let mut parts = Vec::new();
         let mut count = 0;
@@ -183,7 +181,7 @@ pub fn array_index(part: &str) -> Option<usize> {
     part.parse().ok()
 }
 
-// arrays in arrays make the routes grow exponentially, so `seen` walks each one once for each place in the path
+// nested arrays make routes grow exponentially; `seen` stops a walk repeating one
 fn walk<'a>(
     value: &'a Value,
     parts: &[&str],

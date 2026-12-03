@@ -29,9 +29,7 @@ const UPDATE_OPS: [&str; 15] = [
     "$pullAll",
 ];
 
-// checks an update without a document, so a bad one is an error even when nothing matches. Two targets that
-// overlap ("a" and "a.b", or "a" under both $set and $inc) would give a different document depending on
-// which went first, and a replay of the log might not do the same, so they are refused
+// overlapping targets ("a" and "a.b") would depend on the order, so they are refused
 pub fn validate_update(update: &Document) -> Result<(), Error> {
     let mut paths: Vec<Vec<&str>> = Vec::new();
     let filters = ArrayFilters::parse(update)?;
@@ -97,7 +95,6 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
                     0
                 }
                 "$rename" => {
-                    // the value that moves has a depth only a document can tell, set_path checks it
                     paths.push(rename_target(name, &parts, value)?);
                     0
                 }
@@ -129,8 +126,7 @@ pub fn validate_update(update: &Document) -> Result<(), Error> {
         return Err(Error::invalid(format!("the array filter for {} is not used", id)));
     }
 
-    // with a positional operator one path can be about many elements, so a position and a positional part count as
-    // the same here, which also refuses a few updates that don't clash: items.0.a with items.1.b
+    // a position and a positional part count as the same, so a few safe updates are refused too
     if positional {
         for path in &mut paths {
             for part in path.iter_mut() {
@@ -166,7 +162,7 @@ pub fn apply_update(doc: &mut Document, update: &Document) -> Result<(), Error> 
     apply_validated(doc, update, &Document::new())
 }
 
-// whether an update has a positional $ path, which is worked out from the filter, so a log that replays it needs the filter
+// a replayed log needs the filter to find positional paths again
 pub fn uses_filter(update: &Document) -> bool {
     update.fields
         .iter()
@@ -176,7 +172,7 @@ pub fn uses_filter(update: &Document) -> bool {
         })
 }
 
-// for a caller that has run validate_update already. `filter` is the one that found the document, for the positional $
+// callers run validate_update first; `filter` is the query for the positional $
 pub fn apply_validated(
     doc: &mut Document,
     update: &Document,
@@ -312,12 +308,10 @@ struct Push<'a> {
     values: Vec<&'a Value>,
     position: Option<i64>,
     slice: Option<i64>,
-    // true for ascending, and the field of the elements to sort by
     sort: Option<(bool, Option<&'a str>)>,
 }
 
-// the value to add, or {"$each": [...]} with modifiers. $addToSet has $each and no more. A document with names
-// starting with $ has to be $each, or what is pushed couldn't be stored
+// a document value with $-names has to go in $each, or it can't be stored
 fn push_spec<'a>(arg: &'a Value, op: &str) -> Result<Push<'a>, Error> {
     let mut spec = Push { values: Vec::new(), position: None, slice: None, sort: None };
     let Value::Document(modifiers) = arg else {
@@ -390,8 +384,7 @@ fn push(doc: &mut Document, name: &str, arg: &Value, unique: bool) -> Result<(),
     }
 }
 
-// puts in the values, sorts, then cuts, as MongoDB does. Sorting uses the total order of `find`, so a replay
-// of the log gets the same array
+// the sort uses the total order of find, so a replayed log gets the same array
 fn add(items: &mut Vec<Value>, spec: &Push, unique: bool) {
     if unique {
         for value in &spec.values {
@@ -460,8 +453,7 @@ fn current_date(arg: &Value) -> Result<(), Error> {
     }
 }
 
-// makes an update with $currentDate fit to be logged: a replay would get another time, so the time goes in as a
-// $set of one date before it is applied. None if there is nothing to change
+// $currentDate is logged as a $set of the time, so a replay gets the same date
 pub fn stamp_time(update: &Document, at: i64) -> Result<Option<Document>, Error> {
     let Some(Value::Document(targets)) = update.fields.get("$currentDate") else {
         return Ok(None);
@@ -469,7 +461,6 @@ pub fn stamp_time(update: &Document, at: i64) -> Result<Option<Document>, Error>
     let mut set = match update.fields.get("$set") {
         None => Document::new(),
         Some(Value::Document(set)) => set.clone(),
-        // validate_update names what is wrong with it
         Some(_) => {
             return Ok(None);
         }
@@ -582,8 +573,7 @@ fn rename_target<'a>(name: &str, parts: &[&str], target: &'a Value) -> Result<Ve
     Ok(new_parts)
 }
 
-// moves the value over what the new name had, and leaves a missing field alone. It doesn't go through arrays,
-// since which element is meant is not clear
+// $rename doesn't go through arrays, since which element is meant is unclear
 fn rename(doc: &mut Document, name: &str, target: &Value) -> Result<(), Error> {
     let Value::String(new) = target else {
         return Err(Error::invalid("$rename needs a string"));
@@ -822,7 +812,6 @@ mod tests {
 
     #[test]
     fn a_failed_update_with_arrays_leaves_nothing_half_done_for_the_caller_to_see() {
-        // apply_update says it can leave a copy half changed, which is why callers pass a copy
         let original = with_lists();
         let mut copy = original.clone();
         let both = Document::from_pairs(
@@ -887,7 +876,6 @@ mod tests {
 
     #[test]
     fn many_targets_are_checked_without_comparing_every_pair() {
-        // 100,000 targets would be 5 billion pairs
         let fields: Vec<(String, Value)> = (0..100_000)
             .map(|i| (format!("f{}.x", i), Value::Int(1)))
             .collect();
@@ -901,7 +889,6 @@ mod tests {
 
     #[test]
     fn an_update_gives_the_same_document_whatever_order_the_maps_are_in() {
-        // each map is made with its own random order, so many rounds see many orders
         let mut seen = std::collections::HashSet::new();
         for _ in 0..200 {
             let mut doc = with_lists();
@@ -1146,7 +1133,6 @@ mod tests {
     fn add_to_set_adds_what_is_not_there_yet() {
         assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":3}}"#), r#"{"a":[1,2,3]}"#);
         assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":2}}"#), r#"{"a":[1,2]}"#);
-        // 2.0 is 2
         assert_eq!(after(r#"{"a":[1,2]}"#, r#"{"$addToSet":{"a":2.0}}"#), r#"{"a":[1,2]}"#);
         assert_eq!(after(r#"{}"#, r#"{"$addToSet":{"a":"x"}}"#), r#"{"a":["x"]}"#);
         assert_eq!(
@@ -1250,7 +1236,6 @@ mod tests {
         assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":3}}"#), r#"{"a":5}"#);
         assert_eq!(after(r#"{}"#, r#"{"$min":{"a":3}}"#), r#"{"a":3}"#);
         assert_eq!(after(r#"{}"#, r#"{"$max":{"a":3}}"#), r#"{"a":3}"#);
-        // equal keeps what was there, so an int stays an int
         assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":5.0}}"#), r#"{"a":5}"#);
         assert_eq!(after(r#"{"a":5}"#, r#"{"$max":{"a":5.5}}"#), r#"{"a":5.5}"#);
         assert_eq!(after(r#"{"a":"b"}"#, r#"{"$min":{"a":"a"}}"#), r#"{"a":"a"}"#);
@@ -1299,7 +1284,6 @@ mod tests {
         ] {
             assert!(refused(r#"{"a":1,"b":2}"#, change), "{}", change);
         }
-        // through an array, which element is meant is not clear
         assert!(refused(r#"{"a":[{"x":1}]}"#, r#"{"$rename":{"a.x":"b"}}"#));
         assert!(refused(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"b.c"}}"#));
         assert_eq!(after(r#"{"a":{"b":1}}"#, r#"{"$rename":{"zzz.b":"c"}}"#), r#"{"a":{"b":1}}"#);
@@ -1359,7 +1343,6 @@ mod tests {
             r#"{"$set":{"a":{"$date":7}}}"#
         );
         assert!(stamp_time(&json(r#"{"$currentDate":{"a":5}}"#), 1).is_err());
-        // a $set that isn't a document is left for validate_update to refuse
         assert!(stamp_time(&json(r#"{"$currentDate":{"a":true},"$set":5}"#), 1).unwrap().is_none());
     }
 
@@ -1444,7 +1427,6 @@ mod tests {
             after(r#"{"a":[{"k":1},{"k":2}]}"#, r#"{"$pullAll":{"a":[{"k":2}]}}"#),
             r#"{"a":[{"k":1}]}"#
         );
-        // values, not conditions: this is a document to be equal to
         assert_eq!(after(r#"{"a":[1,5]}"#, r#"{"$pullAll":{"a":[{"$gt":0}]}}"#), r#"{"a":[1,5]}"#);
         assert_eq!(after(r#"{"b":1}"#, r#"{"$pullAll":{"a":[1]}}"#), r#"{"b":1}"#);
         assert!(refused(r#"{"a":1}"#, r#"{"$pullAll":{"a":[1]}}"#));

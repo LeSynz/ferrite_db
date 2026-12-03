@@ -120,12 +120,10 @@ fn write_fields<'a>(out: &mut String, fields: impl Iterator<Item = (&'a str, &'a
 // deeper than this could overflow the parser's stack
 pub const MAX_DEPTH: usize = 100;
 
-// a 16 MiB line of [1,1,1,...] is eight million values and grew past a gigabyte once
-// parsed, so the count is limited as well as the length
+// a 16 MiB line of 1s is eight million values and passed a gigabyte once parsed, so the count is capped too
 pub const MAX_VALUES: usize = 1_000_000;
 
-// a stored document sits in a log entry, so it can be one level less, or it could be
-// written to the log and not read back
+// a stored document sits inside a log entry, so it gets one level less or it could not be read back
 pub const MAX_DOC_DEPTH: usize = MAX_DEPTH - 1;
 
 pub fn from_json(text: &str) -> Result<Value, Error> {
@@ -747,7 +745,6 @@ mod tests {
         assert!(from_json("1.7976931348623157e308").is_ok());
         assert!(matches!(from_json("9223372036854775807"), Ok(Value::Int(i64::MAX))));
         assert!(matches!(from_json("-9223372036854775808"), Ok(Value::Int(i64::MIN))));
-        // 1e-400 is zero, which is a number
         assert!(matches!(from_json("1e-400"), Ok(Value::Float(n)) if n == 0.0));
         assert!(from_json(r#"{"x":1e400}"#).is_err());
         assert!(from_json("[1, 2, 1e400]").is_err());

@@ -18,8 +18,7 @@ const DATE: u8 = 9;
 
 const PREALLOCATE: usize = 1024;
 
-// little endian. a string is a u32 length and its bytes, an array or document a u32 count and the items,
-// a document item is a name and a value
+// little endian. a string is a u32 length and its bytes, an array or document a u32 count and the items
 pub fn put_u32(out: &mut Vec<u8>, n: u32) {
     out.extend_from_slice(&n.to_le_bytes());
 }

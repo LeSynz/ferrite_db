@@ -338,10 +338,8 @@ mod tests {
             tagged(None, "e"),
             tagged(Some(Value::Array(vec![Value::String(String::from("x")), Value::Int(0)])), "f")
         ];
-        // keys going up: d nothing, e null, f 0, a 1, c 2, b 3
         let up = run(&p, vec![("tags", Direction::Ascending)], 0, None);
         assert_eq!(up, ["d", "e", "f", "a", "c", "b"]);
-        // keys going down: f "x", a 5, b 3, c 2, e null, d nothing
         let down = run(&p, vec![("tags", Direction::Descending)], 0, None);
         assert_eq!(down, ["f", "a", "b", "c", "e", "d"]);
     }
@@ -353,7 +351,6 @@ mod tests {
             tagged(Some(ints(&[1, 2])), "y"),
             tagged(Some(ints(&[1])), "z")
         ];
-        // all three are 1 going up, so ids decide, which is the order they were made in
         p.sort_by_key(|(id, _)| *id);
         let by_id: Vec<String> = p
             .iter()
@@ -370,7 +367,6 @@ mod tests {
             tagged(Some(Value::Array(vec![inner(5), Value::Int(9)])), "a"),
             tagged(Some(Value::Array(vec![Value::Int(7)])), "b")
         ];
-        // a's elements are 9 and [5], and a number is before an array, so its smallest is 9
         assert_eq!(run(&p, vec![("tags", Direction::Ascending)], 0, None), ["b", "a"]);
         assert_eq!(run(&p, vec![("tags", Direction::Descending)], 0, None), ["a", "b"]);
     }

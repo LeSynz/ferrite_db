@@ -170,8 +170,7 @@ fn count(spec: &Value, least: i64, stage: &str) -> Result<usize, Error> {
     }
 }
 
-// `finish` runs with the collection's read lock held, as a find does. A $lookup reads another collection, so what
-// comes before it is copied out and the lock released first: a request never holds two collection locks
+// $lookup reads another collection, so the output is copied and the lock dropped first: a request never holds two collection locks
 pub fn run<R>(
     db: &Database,
     collection: &str,

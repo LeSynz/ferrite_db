@@ -169,7 +169,7 @@ pub fn matches(doc: &Document, filter: &Document) -> Result<bool, Error> {
     Ok(Filter::compile(filter)?.matches(doc))
 }
 
-// checks the shape of a filter without a document, so a bad one is an error even when an index says nothing can match
+// checked without a document, so a bad filter errors even when an index rules it out
 pub fn validate(filter: &Document) -> Result<(), Error> {
     Filter::compile(filter).map(|_| ())
 }
@@ -547,8 +547,7 @@ fn reject_array_operators(condition: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-// the first element a condition on the array is about: for {"grades": {"$gte": 8}} the first that is 8 or more,
-// for $elemMatch the first that meets all of it
+// the first element that meets the array condition is the one positional `$` means
 pub fn first_element(items: &[Value], condition: &Value) -> Result<Option<usize>, Error> {
     reject_array_operators(condition)?;
     let element = match condition {
@@ -848,7 +847,6 @@ mod tests {
         assert!(!lists(vec![("tags", list(vec![s("blue"), s("red")]))]));
         assert!(!lists(vec![("tags", list(vec![s("red")]))]));
         assert!(lists(vec![("empty", list(vec![]))]));
-        // [[1, 2], [3]] has [1, 2] as an element, and a number inside that is two levels down
         assert!(lists(vec![("grid", ints(&[1, 2]))]));
         assert!(!lists(vec![("grid", Value::Int(1))]));
     }
@@ -914,7 +912,6 @@ mod tests {
                 vec![("price", op("$lt", Value::Int(10))), ("qty", op("$gt", Value::Int(2)))]
             )
         );
-        // a is cheap with qty 1, b has qty 3 but is not cheap, so no one item does both
         assert!(!lists(vec![("items", op("$elemMatch", cheap_and_many))]));
 
         let cheap = Value::Document(
@@ -1012,7 +1009,6 @@ mod tests {
             ),
         ];
         for filter in &bad {
-            // `matches` can skip a bad operator when nothing is there to test, `validate` can't
             assert!(validate(filter).is_err());
         }
     }
@@ -1033,9 +1029,7 @@ mod tests {
             ).unwrap()
         };
 
-        // [[5]]: the only element is [5], and an array is not above 1
         assert!(!check(&nested, &gt1));
-        // [[0, 5]]: the same, and 5 and 0 can't make up for each other through it
         assert!(!check(&spread, &wide));
         assert!(!check(&spread, &gt1));
         assert!(!check(&flat, &wide));
@@ -1079,7 +1073,6 @@ mod tests {
         }
         assert!(!check("n", "$gt", Value::Null));
         assert!(!check("n", "$lt", Value::Null));
-        // a document with a field is above an empty one, as in MongoDB
         assert!(check("d", "$gt", Value::Document(Document::new())));
         assert!(!check("d", "$lt", Value::Document(Document::new())));
     }
@@ -1176,12 +1169,10 @@ mod tests {
         assert!(!hit(doc, r#"{"a":{"$mod":[3,0]}}"#));
         assert!(hit(doc, r#"{"a":{"$mod":[5,0]}}"#));
         assert!(hit(doc, r#"{"f":{"$mod":[3,1]}}"#));
-        // the sign follows the number, as in MongoDB
         assert!(hit(doc, r#"{"neg":{"$mod":[3,-1]}}"#));
         assert!(!hit(doc, r#"{"neg":{"$mod":[3,2]}}"#));
         assert!(!hit(doc, r#"{"s":{"$mod":[1,0]}}"#));
         assert!(hit(doc, r#"{"tags":{"$mod":[5,4]}}"#));
-        // this one overflows in a plain %
         assert!(hit(doc, r#"{"big":{"$mod":[-1,0]}}"#));
         assert!(!hit(doc, r#"{"missing":{"$mod":[2,0]}}"#));
     }
@@ -1250,7 +1241,6 @@ mod tests {
             assert!(validate(&json(filter)).is_err(), "{}", filter);
             assert!(matches(&json(r#"{"a":1}"#), &json(filter)).is_err(), "{}", filter);
         }
-        // inside $elemMatch, which only looks at arrays, so only validate sees it
         assert!(validate(&json(r#"{"a":{"$elemMatch":{"$mod":[0,1]}}}"#)).is_err());
         assert!(
             validate(

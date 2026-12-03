@@ -82,7 +82,6 @@ fn by_id<'a>(ids: impl Iterator<Item = &'a ObjectId>) -> Vec<ObjectId> {
     ids
 }
 
-// false when `visit` has had enough
 fn emit(
     ids: Vec<ObjectId>,
     visit: &mut dyn FnMut(&ObjectId) -> Result<bool, Error>
@@ -272,9 +271,7 @@ impl Postings {
     }
 }
 
-// every document is in the index once under `whole`, in the part of the sort order its value belongs to, so all of
-// them can be handed out in order. A document with an array value is also under `elements` once per element, and so is one
-// that has the field inside the documents of an array, so a lookup for 3 finds [1, 2, 3]
+// docs go under `whole` once and under `elements` once per array element, so a lookup for 3 finds [1, 2, 3]
 pub struct Index {
     field: String,
     pub unique: bool,
@@ -441,13 +438,11 @@ impl Index {
             self.dates.is_empty()
     }
 
-    // an array goes where its smallest or largest element goes, among the other types, which the groups of
-    // `in_order` can't do, so with an array in the index the caller sorts the documents itself
+    // `in_order` can't place arrays by their elements, so with an array in the index the caller sorts
     pub fn can_walk_in_order(&self) -> bool {
         self.arrays.is_empty()
     }
 
-    // hands the ids of every document to `visit` in the order a sort on this field gives, until it says false.
     // `docs` is only read for values that are not alike inside one slot
     pub fn in_order(
         &self,
@@ -588,9 +583,7 @@ impl Index {
         Some(whole + self.elements.entries.get(&key).map_or(0, Ids::len))
     }
 
-    // takes the operators of a filter like {"$gt": 5, "$lte": 10}, None if there is no range operator. The bounds are
-    // inclusive even for $gt and $lt, which can return a few too many ids but never too few: Int(2^53 + 1) and Int(2^53)
-    // have the same key. The caller checks every document again
+    // bounds are inclusive even for $gt and $lt, since 2^53 + 1 and 2^53 share a key, so extra ids, never too few
     pub fn range(&self, ops: &Document) -> Option<Found<'_>> {
         let (mut lower, mut upper) = (None, None);
         for (op, arg) in &ops.fields {
@@ -612,8 +605,7 @@ impl Index {
                 }
                 let (lo, hi) = (lower.and_then(number_order), upper.and_then(number_order));
                 let (one_lo, one_hi) = one_bound(lower.is_some(), lo, hi);
-                // with no array on the path a document has one value and it has to meet both bounds, otherwise it can have two,
-                // one for each bound
+                // without arrays one value must meet both bounds, with arrays each bound can meet a different element
                 if self.elements.is_empty() {
                     return Some(numbers_in(&self.whole.numbers, lo, hi));
                 }
@@ -637,7 +629,7 @@ impl Index {
                     )
                 )
             }
-            // no sorted map for these, so a range can't be answered, and "nothing" would be wrong: $gte true finds true
+            // no sorted map for these, and "nothing" would be wrong: $gte true finds true
             _ => None,
         }
     }
@@ -674,8 +666,7 @@ pub(super) fn key_values<'a>(doc: &'a Document, field: &str) -> (Vec<&'a Value>,
     (keys, array)
 }
 
-// one value has to meet both bounds, but the elements of an array can meet one each: [1, 9] is above 2 and below
-// 5 though no element is between
+// elements of an array can each meet one bound: [1, 9] is above 2 and below 5, no element between
 fn one_bound<T>(has_lower: bool, lo: Option<T>, hi: Option<T>) -> (Option<T>, Option<T>) {
     if has_lower { (lo, None) } else { (None, hi) }
 }

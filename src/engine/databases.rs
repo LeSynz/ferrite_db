@@ -43,17 +43,15 @@ pub struct Handle {
 }
 
 impl Handle {
-    // what a request for a database that isn't there is answered from
     pub fn empty() -> Handle {
         Handle { db: RwLock::new(Database::new()), durable: None }
     }
 }
 
-// every database of the server, by name. The map's lock is let go of before the work on a database starts
+// the map lock is released before a request works on its database
 pub struct Databases {
     dir: Option<PathBuf>,
     policy: SyncPolicy,
-    // one flag for the memory limit, shared by all of them
     full: Arc<AtomicBool>,
     map: RwLock<HashMap<String, Arc<Handle>>>,
 }

@@ -5,11 +5,7 @@ use crate::document::document::{ Document, array_index };
 use crate::document::value::Value;
 use crate::error::Error;
 
-// positional parts of an update path, as in MongoDB:
-//   items.$.price        the first element of items that the filter matched
-//   items.$[].price      every element of items
-//   items.$[big].price   the elements that the array filter for `big` lets through
-// array filters travel in the update as "$arrayFilters", the request calls them "arrayFilters"
+// `$` is the first match, `$[]` every element, `$[id]` those an arrayFilters entry lets through
 
 pub const FILTERS: &str = "$arrayFilters";
 
@@ -24,7 +20,6 @@ pub fn is_positional(part: &str) -> bool {
     part.starts_with('$')
 }
 
-// a part that starts with $ and is none of the three is not a field name
 pub fn step(part: &str) -> Result<Step<'_>, Error> {
     if part == "$" {
         return Ok(Step::First);
@@ -53,7 +48,6 @@ pub struct PathInfo<'a> {
     pub identifiers: Vec<&'a str>,
 }
 
-// the first part can't be positional, `$` is the only one in its path
 pub fn check_path<'a>(name: &str, parts: &[&'a str]) -> Result<PathInfo<'a>, Error> {
     let mut info = PathInfo { positional: false, identifiers: Vec::new() };
     let mut first_matches = 0;
@@ -95,8 +89,7 @@ pub fn check_path<'a>(name: &str, parts: &[&'a str]) -> Result<PathInfo<'a>, Err
     Ok(info)
 }
 
-// a condition on the element itself ("big": {"$gt": 5}) or on a field of it ("big.price"),
-// all together, or any one for $or
+// an array filter on the element itself or on one of its fields, joined by $and or $or
 enum Test<'a> {
     Item(Element<'a>),
     Field(Filter<'a>),
@@ -143,7 +136,6 @@ impl<'a> ArrayFilters<'a> {
     }
 }
 
-// $and and $or can't nest for ever, the test is recursive
 const MAX_NESTING: usize = 32;
 
 fn build<'a>(
@@ -214,8 +206,7 @@ pub struct Context<'a> {
     pub array_filters: &'a ArrayFilters<'a>,
 }
 
-// the paths with a number for each position a positional path is about: several for `$[]` and
-// `$[id]`, one for `$`, none for an empty array. After something that isn't there a part is a plain name
+// one path per position the positional path is about, none for an empty array
 pub fn expand(doc: &Document, path: &str, ctx: &Context) -> Result<Vec<String>, Error> {
     let parts: Vec<&str> = path.split('.').collect();
     let mut out = Vec::new();
@@ -297,7 +288,6 @@ fn walk_value(
                     }
                 }
                 Step::Name(name) => {
-                    // a position, or not one, and then set_path says so
                     return match array_index(name).and_then(|i| items.get(i)) {
                         Some(item) if !rest.is_empty() => {
                             walk_value(item, rest, &join(prefix, name), ctx, out, path)
@@ -333,7 +323,6 @@ fn walk_value(
     }
 }
 
-// condition on the array, on a field of its elements, or inside an $and.
 fn first_match(
     filter: &Document,
     array_path: &str,

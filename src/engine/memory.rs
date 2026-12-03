@@ -10,7 +10,6 @@ const TRIM_EVERY: Duration = Duration::from_secs(1);
 
 #[cfg(target_env = "gnu")]
 unsafe extern "C" {
-    // glibc, hands free memory back to the system
     fn malloc_trim(pad: usize) -> i32;
 }
 
@@ -35,7 +34,7 @@ pub fn resident() -> Option<usize> {
 // below this a limit would stop the server doing anything
 const MIN_LIMIT: usize = 64 << 20;
 
-// seven tenths of the memory there is, leaving the rest to the system and to the lag of the sampler
+// 70% of the memory, leaving room for the system and the sampler's lag
 fn derive(meminfo: &str, cgroup_max: Option<&str>) -> Option<usize> {
     let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
     let kb: usize = line.split_whitespace().nth(1)?.parse().ok()?;
