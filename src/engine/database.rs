@@ -5,6 +5,7 @@ use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
 use std::sync::{ Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard };
 
 use super::collection::Collection;
+use super::memory;
 use crate::error::Error;
 use crate::document::document::{ Document, bad_field_name };
 use crate::document::object_id::ObjectId;
@@ -68,6 +69,8 @@ pub struct Database {
     durable: Option<Durable>,
     live: AtomicUsize,
     logged: AtomicUsize,
+    // the entries the log had when it was opened
+    replayed: usize,
     closed: bool,
 }
 
@@ -82,6 +85,7 @@ impl Database {
             durable: None,
             live: AtomicUsize::new(0),
             logged: AtomicUsize::new(0),
+            replayed: 0,
             closed: false,
         }
     }
@@ -97,6 +101,7 @@ impl Database {
         })?;
         db.durable = log.durable();
         db.logged.store(log.len(), Ordering::Relaxed);
+        db.replayed = log.len();
         db.log = Some(Mutex::new(log));
         db.count_live();
         db.compact_if_wanted();
@@ -159,6 +164,12 @@ impl Database {
         self.live.store(live, Ordering::Relaxed);
     }
 
+    // the entries replayed at open and the documents they left
+    pub fn recovered(&self) -> (usize, usize) {
+        let documents = self.collections.values().map(|cell| reading(cell).len()).sum();
+        (self.replayed, documents)
+    }
+
     pub fn durable(&self) -> Option<Durable> {
         self.durable.clone()
     }
@@ -204,6 +215,7 @@ impl Database {
     // For what makes the database bigger. Deletes are still let through, they are the way out.
     fn has_room(&self) -> Result<(), Error> {
         if self.full.load(Ordering::Relaxed) {
+            memory::refused();
             return Err(Error::limit("the server is at its memory limit, delete something first"));
         }
         Ok(())

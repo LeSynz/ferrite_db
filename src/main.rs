@@ -82,20 +82,24 @@ fn main() {
             }
     };
 
-    // "group", or milliseconds between fsyncs, where 0 syncs on every write
-    let policy = match args.next().as_deref() {
-        None => SyncPolicy::Every(Duration::from_millis(100)),
-        Some("group") => SyncPolicy::Group,
-        Some(text) =>
-            match text.parse::<u64>() {
-                Ok(0) => SyncPolicy::Always,
-                Ok(ms) => SyncPolicy::Every(Duration::from_millis(ms)),
+    // the argument wins over FERRITE_SYNC, which is "group", or milliseconds between fsyncs where 0 syncs on every write
+    let sync = match args.next() {
+        Some(text) => Some(text),
+        None =>
+            match std::env::var("FERRITE_SYNC") {
+                Ok(text) => Some(text),
+                Err(std::env::VarError::NotPresent) => None,
                 Err(_) => {
-                    eprintln!("sync must be \"group\" or a number of milliseconds");
+                    eprintln!("FERRITE_SYNC is not valid text");
                     process::exit(1);
                 }
             }
     };
+    let sync = sync.unwrap_or_else(|| String::from("100"));
+    let policy = SyncPolicy::parse(&sync).unwrap_or_else(|| {
+        eprintln!("sync must be \"group\" or a number of milliseconds");
+        process::exit(1);
+    });
 
     // in the environment and not an argument, which `ps` shows to everyone
     let token = match std::env::var("FERRITE_TOKEN") {
@@ -159,15 +163,14 @@ fn main() {
         eprintln!("warning: listening on {} without TLS, so the token goes over the network as plain text", addr);
     }
 
-    // megabytes, for the whole process
+    // megabytes, for the whole process. 0 is no limit, and unset is most of the memory there is
     let max_memory = match std::env::var("FERRITE_MAX_MEMORY") {
         Ok(text) =>
             match text.parse::<usize>() {
-                Ok(mb) if mb > 0 && memory::resident().is_some() => Some(mb << 20),
+                Ok(0) => None,
+                Ok(mb) if memory::resident().is_some() => Some(mb << 20),
                 Ok(_) => {
-                    eprintln!(
-                        "FERRITE_MAX_MEMORY has to be above 0, and needs /proc to be measured"
-                    );
+                    eprintln!("FERRITE_MAX_MEMORY needs /proc to be measured, or 0 for no limit");
                     process::exit(1);
                 }
                 Err(_) => {
@@ -175,7 +178,8 @@ fn main() {
                     process::exit(1);
                 }
             }
-        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotPresent) =>
+            if memory::resident().is_some() { memory::default_limit() } else { None }
         Err(_) => {
             eprintln!("FERRITE_MAX_MEMORY is not valid text");
             process::exit(1);
@@ -194,7 +198,7 @@ fn main() {
     let old_log = std::path::absolute(&old_log).unwrap_or(old_log);
 
     // before the port, so clients don't sit in the backlog during a long replay
-    println!("opening {}", data.display());
+    println!("opening {}, sync {}", data.display(), sync);
     match migrate::from_single_log(&old_log, &data) {
         Ok(true) => println!("moved {} into the database default", old_log.display()),
         Ok(false) => {}
@@ -219,8 +223,12 @@ fn main() {
     });
     sync_logs_on_signal(databases.clone(), users_log);
 
-    if let Some(max) = max_memory {
-        memory::watch(max, databases.full_flag());
+    match max_memory {
+        Some(max) => {
+            println!("memory limit {} MB", max >> 20);
+            memory::watch(max, databases.full_flag());
+        }
+        None => println!("no memory limit"),
     }
 
     println!(

@@ -4,6 +4,7 @@ use std::io;
 use std::path::{ Path, PathBuf };
 use std::sync::atomic::AtomicBool;
 use std::sync::{ Arc, RwLock, RwLockReadGuard, RwLockWriteGuard };
+use std::time::Instant;
 
 use super::database::Database;
 use crate::error::Error;
@@ -104,7 +105,16 @@ impl Databases {
                 continue;
             }
             let name = name.to_string();
+            let started = Instant::now();
             let handle = databases.load(&path)?;
+            let (replayed, documents) = reading(&handle.db).recovered();
+            println!(
+                "recovered {}: {} log entries replayed, {} documents, {} ms",
+                name,
+                replayed,
+                documents,
+                started.elapsed().as_millis()
+            );
             writing(&databases.map).insert(name, handle);
         }
         Ok(databases)

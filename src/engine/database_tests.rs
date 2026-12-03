@@ -2050,3 +2050,20 @@ fn replacing_and_inserting_many_keep_a_unique_index_true() {
     assert_eq!(db.insert("c", row(2, 1)).unwrap_err().code(), "duplicate_key");
     fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn what_was_replayed_and_what_it_left_is_counted() {
+    let path = temp_log("recovered");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(db.recovered(), (0, 0));
+        for i in 0..5 {
+            db.insert("c", json(&format!(r#"{{"n":{}}}"#, i))).unwrap();
+        }
+        db.insert("other", json(r#"{"n":9}"#)).unwrap();
+        db.delete_many("c", &json(r#"{"n":{"$lt":2}}"#), None).unwrap();
+    }
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(db.recovered(), (7, 4));
+    fs::remove_file(&path).unwrap();
+}

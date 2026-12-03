@@ -265,6 +265,19 @@ pub enum SyncPolicy {
     Group,
 }
 
+impl SyncPolicy {
+    // "group", or milliseconds between fsyncs, where 0 syncs on every write
+    pub fn parse(text: &str) -> Option<SyncPolicy> {
+        if text == "group" {
+            return Some(SyncPolicy::Group);
+        }
+        match text.parse::<u64>().ok()? {
+            0 => Some(SyncPolicy::Always),
+            ms => Some(SyncPolicy::Every(Duration::from_millis(ms))),
+        }
+    }
+}
+
 type Syncer = (Sender<()>, JoinHandle<()>);
 
 // a panic while the lock is held poisons it, but what is behind it is a few counters that are never left half changed, so go on
@@ -1680,5 +1693,15 @@ mod tests {
         drop(log);
         assert_eq!(numbers(&open(&path).unwrap().1), vec![0, 1]);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn sync_text_is_group_or_milliseconds() {
+        assert!(matches!(SyncPolicy::parse("group"), Some(SyncPolicy::Group)));
+        assert!(matches!(SyncPolicy::parse("0"), Some(SyncPolicy::Always)));
+        assert!(matches!(SyncPolicy::parse("250"), Some(SyncPolicy::Every(d)) if d == Duration::from_millis(250)));
+        assert!(SyncPolicy::parse("").is_none());
+        assert!(SyncPolicy::parse("fast").is_none());
+        assert!(SyncPolicy::parse("-5").is_none());
     }
 }

@@ -71,7 +71,7 @@ Then name the database to work in (it is made by the first write to it), and typ
 
 Replies look like `{"ok":true,...}` or `{"ok":false,"error":"..."}`. The server listens on `127.0.0.1:7878`. Set `FERRITE_ADDR` or pass an address as the first argument to change that (`cargo run -- 0.0.0.0:9000`), and the argument wins if both are given. Data is in the directory named by `FERRITE_DATA` (default `ferrite_data` in the directory the server runs in): one log, `<name>.log`, for each database and `_users.log` for the users. A `ferrite.log` (or the file `FERRITE_LOG` names) from before there were databases is moved there on the first start as the database `default`, with its users, and kept as `ferrite.log.old`.
 
-The second argument sets how the log reaches the disk:
+The second argument, or `FERRITE_SYNC` (which is what `/etc/ferrite/ferrite.conf` can set, and the argument wins if both are given), sets how the log reaches the disk:
 
 - A number of milliseconds between fsyncs, 100 by default. A crash of the process loses nothing, but a power cut can lose the last 100 ms of writes.
 - `group`: a write is only answered once it is on disk, and writes from different clients share one fsync. No acknowledged write is lost, and it gets faster the more clients write at once.
@@ -190,13 +190,13 @@ The commands and the replies are the ones in the examples above, as documents: `
 
 ## Memory limit
 
-The whole database lives in RAM. To keep it from growing until the system kills the process, set a limit in megabytes:
+The whole database lives in RAM. To keep it from growing until the system kills the process there is always a limit. Unless `FERRITE_MAX_MEMORY` says otherwise it is 70% of the memory of the machine (or of the cgroup limit, when the server runs under one, such as a container or a unit with `MemoryMax`), and never under 64 MB. It is printed at start (`memory limit 1433 MB`). To set it yourself, in megabytes, where `0` means no limit:
 
 ```
 FERRITE_MAX_MEMORY=3000 cargo run
 ```
 
-The size of the whole process is looked at every 100 ms (Linux only, it reads `/proc`). At the limit, `insert`, `update`, upserts and `createIndex` are refused with a `limit` error, and deletes still work. Writes are allowed again once the process is under nine tenths of the limit. A burst of writes can pass the limit by what it adds in 100 ms, so leave some room under what the machine has.
+Where the memory can't be read (not Linux) there is no limit unless you give one. The size of the whole process is looked at every 100 ms (Linux only, it reads `/proc`). At the limit, `insert`, `update`, upserts and `createIndex` are refused with a `limit` error, and deletes still work. Writes are allowed again once the process is under nine tenths of the limit. A burst of writes can pass the limit by what it adds in 100 ms, so leave some room under what the machine has.
 
 ## Limits
 
