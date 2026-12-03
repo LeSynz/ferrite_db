@@ -1,6 +1,6 @@
 [package]
 name = "ferrite_db"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Work in progress: a Mongo-style document database server, built while learning Rust"
 license = "MIT"
