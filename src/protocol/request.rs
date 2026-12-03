@@ -243,7 +243,7 @@ impl Request {
                     after: returns_after(&msg)?,
                     projection: read_projection(&msg)?,
                     filter: take_document(&mut msg, "filter")?,
-                    update: take_document(&mut msg, "update")?,
+                    update: take_update(&mut msg)?,
                 })
             }
             "findOneAndDelete" => {
@@ -294,14 +294,7 @@ impl Request {
                 })
             }
             "update" => {
-                let mut update = take_document(&mut msg, "update")?;
-                // the array filters travel inside the update, so that the log keeps them
-                if let Some(filters) = msg.fields.remove("arrayFilters") {
-                    if update.fields.contains_key("$arrayFilters") {
-                        return Err(Error::bad_request("arrayFilters is given twice"));
-                    }
-                    update.fields.insert("$arrayFilters", filters);
-                }
+                let update = take_update(&mut msg)?;
                 let upsert = read_flag(&msg, "upsert")?;
                 Ok(Request::Update {
                     collection,
@@ -488,6 +481,18 @@ fn take_document(msg: &mut Document, name: &str) -> Result<Document, Error> {
         Some(Value::Document(doc)) => Ok(doc),
         _ => Err(Error::bad_request(format!("missing document field {}", name))),
     }
+}
+
+// the array filters travel inside the update, so that the log keeps them
+fn take_update(msg: &mut Document) -> Result<Document, Error> {
+    let mut update = take_document(msg, "update")?;
+    if let Some(filters) = msg.fields.remove("arrayFilters") {
+        if update.fields.contains_key("$arrayFilters") {
+            return Err(Error::bad_request("arrayFilters is given twice"));
+        }
+        update.fields.insert("$arrayFilters", filters);
+    }
+    Ok(update)
 }
 
 fn read_flag(msg: &Document, name: &str) -> Result<bool, Error> {
@@ -2374,6 +2379,53 @@ mod tests {
             r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$nope":{"a":1}}}"#
         );
         assert_eq!(reply_code(&bad), "invalid");
+    }
+
+    #[test]
+    fn find_one_and_update_takes_array_filters_like_update() {
+        let mut db = Database::new();
+        run(
+            &mut db,
+            r#"{"cmd":"insert","collection":"c","docs":[{"n":1,"g":[1,5,9]},{"n":2,"g":[2,6,10]}]}"#
+        );
+        let before = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[big]":0}},"arrayFilters":[{"big":{"$gte":5}}],"sort":{"n":-1},"projection":{"g":1,"_id":0}}"#
+        );
+        assert_eq!(field_json(&before, "doc"), r#"{"g":[2,6,10]}"#);
+        let after = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{"n":1},"update":{"$inc":{"g.$[big]":1}},"arrayFilters":[{"big":{"$gte":5}}],"return":"after","projection":{"g":1,"_id":0}}"#
+        );
+        assert_eq!(field_json(&after, "doc"), r#"{"g":[1,6,10]}"#);
+        let count = run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"g":[2,0,0]}}"#);
+        assert_eq!(number(&count, "count"), 1);
+
+        let upserted = run(
+            &mut db,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{"n":3},"update":{"$set":{"g.$[x]":0}},"arrayFilters":[{"x":1}],"upsert":true}"#
+        );
+        assert_eq!(reply_code(&upserted), "invalid");
+
+        let bad_request = [
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0},"$arrayFilters":[{"x":1}]},"arrayFilters":[{"x":1}]}"#,
+        ];
+        let invalid = [
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}}}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":[]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":{"x":1}}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g.$[x]":0}},"arrayFilters":[5]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"c","filter":{},"update":{"$set":{"g":0}},"arrayFilters":[{"x":1}]}"#,
+            r#"{"cmd":"findOneAndUpdate","collection":"nowhere","filter":{},"update":{"$set":{"g.$[x]":0}}}"#,
+        ];
+        for line in bad_request {
+            assert_eq!(reply_code(&run(&mut db, line)), "bad_request", "{}", line);
+        }
+        for line in invalid {
+            assert_eq!(reply_code(&run(&mut db, line)), "invalid", "{}", line);
+        }
+        let count = run(&mut db, r#"{"cmd":"count","collection":"c","filter":{"g":[1,6,10]}}"#);
+        assert_eq!(number(&count, "count"), 1);
     }
 
     #[test]

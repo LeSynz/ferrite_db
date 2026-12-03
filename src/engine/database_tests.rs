@@ -1580,6 +1580,43 @@ fn find_one_and_update_gives_the_document_before_or_after_and_replays_the_same()
 }
 
 #[test]
+fn find_one_and_update_with_array_filters_replays_the_same() {
+    let path = temp_log("one_and_update_filters");
+    let expected = {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.create_index("c", "n").unwrap();
+        db.insert("c", json(r#"{"n":1,"g":[1,5,9],"k":[{"v":1},{"v":8}]}"#)).unwrap();
+        db.insert("c", json(r#"{"n":2,"g":[2,6,10]}"#)).unwrap();
+        let all = json("{}");
+        let big = r#""$arrayFilters":[{"big":{"$gte":5}}]"#;
+
+        let bump = json(&format!(r#"{{"$inc":{{"g.$[big]":100}},{}}}"#, big));
+        let top = first_by("n", Direction::Descending);
+        let before = db.find_one_and_update_in("c", &all, &bump, &top, false, false).unwrap();
+        assert!(before.unwrap().get_path("g") == Some(&json(r#"{"g":[2,6,10]}"#).fields["g"]));
+
+        let zero = json(&format!(r#"{{"$set":{{"g.$[big]":0}},{}}}"#, big));
+        let bottom = first_by("n", Direction::Ascending);
+        let after = db.find_one_and_update_in("c", &all, &zero, &bottom, false, true).unwrap();
+        assert!(after.unwrap().get_path("g") == Some(&json(r#"{"g":[1,0,0]}"#).fields["g"]));
+
+        let deep = json(r#"{"$set":{"k.$[e].v":0},"$arrayFilters":[{"e.v":{"$gt":5}}]}"#);
+        let filter = json(r#"{"k.v":8}"#);
+        db.find_one_and_update_in("c", &filter, &deep, &first_one(), false, false).unwrap();
+
+        let no_filter = json(r#"{"$set":{"g.$[big]":0}}"#);
+        assert!(db.find_one_and_update_in("c", &all, &no_filter, &top, false, false).is_err());
+        ages_json(&db)
+    };
+
+    let db = Database::open(&path, SyncPolicy::Always).unwrap();
+    assert_eq!(ages_json(&db), expected);
+    assert!(expected.contains(&r#"{"g":[1,0,0],"k":[{"v":1},{"v":0}],"n":1}"#.to_string()));
+    assert!(expected.contains(&r#"{"g":[2,106,110],"n":2}"#.to_string()));
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn find_one_and_delete_removes_the_first_after_the_sort_and_replays_the_same() {
     let path = temp_log("one_and_delete");
     {
