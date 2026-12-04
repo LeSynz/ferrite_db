@@ -52,12 +52,14 @@ pub const ALL: &str = "*";
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Grant {
     pub db: String,
+    // None is the whole database
+    pub collection: Option<String>,
     pub role: Role,
 }
 
 impl Grant {
     pub fn all(role: Role) -> Grant {
-        Grant { db: ALL.to_string(), role }
+        Grant { db: ALL.to_string(), collection: None, role }
     }
 }
 
@@ -69,9 +71,29 @@ pub fn check_grants(grants: &[Grant]) -> Result<(), Error> {
         if grant.db != ALL {
             databases::check_name(&grant.db)?;
         }
-        if grants[..i].iter().any(|before| before.db == grant.db) {
+        if let Some(collection) = &grant.collection {
+            check_collection_grant(grant, collection)?;
+        }
+        let twice = grants[..i]
+            .iter()
+            .any(|before| before.db == grant.db && before.collection == grant.collection);
+        if twice {
             return Err(Error::invalid(format!("{} is in the grants twice", grant.db)));
         }
+    }
+    Ok(())
+}
+
+// compact and dropDatabase are about the whole database, so admin has no meaning on one collection
+pub fn check_collection_grant(grant: &Grant, collection: &str) -> Result<(), Error> {
+    if grant.db == ALL {
+        return Err(Error::invalid("a grant on a collection needs a database, not *"));
+    }
+    if collection.is_empty() {
+        return Err(Error::invalid("a collection in a grant can't be empty"));
+    }
+    if grant.role == Role::Admin {
+        return Err(Error::invalid("a grant on a collection is read or readWrite"));
     }
     Ok(())
 }
@@ -81,16 +103,32 @@ pub fn check_grants(grants: &[Grant]) -> Result<(), Error> {
 pub struct Access {
     all: Option<Role>,
     some: Vec<(String, Role)>,
+    // (database, collection, role), which stands in for the database's role on that collection
+    collections: Vec<(String, String, Role)>,
 }
 
 impl Access {
     pub fn root() -> Access {
-        Access { all: Some(Role::Admin), some: Vec::new() }
+        Access { all: Some(Role::Admin), some: Vec::new(), collections: Vec::new() }
     }
 
     pub fn new(grants: &[Grant]) -> Access {
-        let mut access = Access { all: None, some: Vec::new() };
+        let mut access = Access { all: None, some: Vec::new(), collections: Vec::new() };
         for grant in grants {
+            if let Some(collection) = &grant.collection {
+                let found = access.collections
+                    .iter_mut()
+                    .find(|(db, name, _)| *db == grant.db && name == collection);
+                match found {
+                    Some(found) => {
+                        found.2 = found.2.max(grant.role);
+                    }
+                    None => {
+                        access.collections.push((grant.db.clone(), collection.clone(), grant.role));
+                    }
+                }
+                continue;
+            }
             if grant.db == ALL {
                 access.all = access.all.max(Some(grant.role));
                 continue;
@@ -103,6 +141,7 @@ impl Access {
             }
         }
         access.some.sort();
+        access.collections.sort();
         access
     }
 
@@ -116,6 +155,24 @@ impl Access {
             .find(|(name, _)| name == db)
             .map(|(_, role)| *role);
         self.all.max(own)
+    }
+
+    // a grant on the collection if there is one, else the role on its database
+    pub fn role_on_collection(&self, db: &str, collection: &str) -> Option<Role> {
+        let own = self.collections
+            .iter()
+            .find(|(name, found, _)| name == db && found == collection)
+            .map(|(_, _, role)| *role);
+        own.or_else(|| self.role_on(db))
+    }
+
+    pub fn allows_collection(&self, db: &str, collection: &str, needs: Role) -> bool {
+        self.role_on_collection(db, collection) >= Some(needs)
+    }
+
+    // some grant reaches the database, even if only one collection of it
+    pub fn has_access(&self, db: &str) -> bool {
+        self.role_on(db).is_some() || self.collections.iter().any(|(name, _, _)| name == db)
     }
 
     pub fn sees_all(&self) -> bool {
@@ -230,7 +287,11 @@ mod tests {
     }
 
     fn grant(db: &str, role: Role) -> Grant {
-        Grant { db: db.to_string(), role }
+        Grant { db: db.to_string(), collection: None, role }
+    }
+
+    fn on(db: &str, collection: &str, role: Role) -> Grant {
+        Grant { db: db.to_string(), collection: Some(collection.to_string()), role }
     }
 
     #[test]
@@ -286,5 +347,68 @@ mod tests {
         let twice = check_grants(&[grant("shop", Role::Read), grant("shop", Role::Admin)]);
         assert_eq!(twice.unwrap_err().code(), "invalid");
         assert!(check_grants(&[grant("*", Role::Read), grant("*", Role::Read)]).is_err());
+    }
+
+    #[test]
+    fn a_grant_on_a_collection_takes_the_place_of_the_database_grant_for_that_collection() {
+        let access = Access::new(
+            &[grant("shop", Role::ReadWrite), on("shop", "secrets", Role::Read)]
+        );
+        assert_eq!(access.role_on_collection("shop", "orders"), Some(Role::ReadWrite));
+        assert_eq!(access.role_on_collection("shop", "secrets"), Some(Role::Read));
+        assert!(access.allows_collection("shop", "orders", Role::ReadWrite));
+        assert!(access.allows_collection("shop", "secrets", Role::Read));
+        assert!(!access.allows_collection("shop", "secrets", Role::ReadWrite));
+        assert!(access.allows("shop", Role::ReadWrite));
+
+        let wider = Access::new(&[grant("*", Role::Read), on("shop", "orders", Role::ReadWrite)]);
+        assert!(wider.allows_collection("shop", "orders", Role::ReadWrite));
+        assert!(!wider.allows_collection("shop", "other", Role::ReadWrite));
+        assert!(wider.allows_collection("logs", "orders", Role::Read));
+        assert!(!wider.allows_collection("logs", "orders", Role::ReadWrite));
+
+        let only = Access::new(&[on("shop", "orders", Role::ReadWrite)]);
+        assert!(only.allows_collection("shop", "orders", Role::ReadWrite));
+        assert!(!only.allows_collection("shop", "other", Role::Read));
+        assert!(!only.allows_collection("logs", "orders", Role::Read));
+        assert_eq!(only.role_on_collection("shop", "other"), None);
+        // it is not a grant on the database
+        assert!(!only.allows("shop", Role::Read));
+        assert_eq!(only.role_on("shop"), None);
+        assert!(!only.sees_all() && !only.is_server_admin());
+        assert!(only.has_access("shop"));
+        assert!(!only.has_access("logs"));
+        assert!(Access::new(&[grant("shop", Role::Read)]).has_access("shop"));
+        assert!(!Access::new(&[grant("shop", Role::Read)]).has_access("logs"));
+        assert!(Access::root().allows_collection("any", "thing", Role::Admin));
+    }
+
+    #[test]
+    fn the_same_collection_grants_in_any_order_are_the_same_access() {
+        let one = Access::new(&[on("a", "x", Role::Read), on("a", "y", Role::ReadWrite)]);
+        let two = Access::new(
+            &[on("a", "y", Role::ReadWrite), on("a", "x", Role::Read), on("a", "x", Role::Read)]
+        );
+        assert_eq!(one, two);
+        assert_ne!(one, Access::new(&[on("a", "x", Role::Read), on("a", "y", Role::Read)]));
+        assert_ne!(one, Access::new(&[grant("a", Role::Read), grant("a", Role::ReadWrite)]));
+    }
+
+    #[test]
+    fn a_collection_grant_is_read_or_readwrite_on_a_database_and_each_one_once() {
+        let two = [on("shop", "orders", Role::Read), on("shop", "users", Role::ReadWrite)];
+        assert!(check_grants(&two).is_ok());
+        let both = [grant("shop", Role::Admin), on("shop", "orders", Role::Read)];
+        assert!(check_grants(&both).is_ok());
+        for bad in [
+            on("shop", "orders", Role::Admin),
+            on("*", "orders", Role::Read),
+            on("shop", "", Role::Read),
+            on("a b", "orders", Role::Read),
+        ] {
+            assert_eq!(check_grants(&[bad.clone()]).unwrap_err().code(), "invalid", "{:?}", bad);
+        }
+        let twice = check_grants(&[on("shop", "a", Role::Read), on("shop", "a", Role::ReadWrite)]);
+        assert_eq!(twice.unwrap_err().code(), "invalid");
     }
 }

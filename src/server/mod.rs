@@ -11,6 +11,7 @@ use rustls::{ ServerConnection, StreamOwned };
 use crate::engine::database::Database;
 use crate::engine::databases::{ self, Databases, Handle };
 use crate::error::{ Error, Throttle };
+use crate::query::aggregate;
 use crate::document::document::Document;
 use crate::document::json::document_to_json;
 use crate::protocol::request::{
@@ -27,17 +28,22 @@ use crate::protocol::request::{
     selected_database,
     too_big,
     unconfirmed,
+    written_reply,
     write_exclusive,
     write_shared,
     write_users,
 };
 use crate::protocol::wire::{ self, MAGIC };
+use crate::replication::Status;
 use crate::users::{ Access, Role };
 use crate::users::scram::{ self, Exchange };
 use crate::users::store::UserStore;
 
 use tls::Tls;
 
+mod changes;
+mod replicate;
+mod transaction;
 pub mod auth;
 pub mod tls;
 
@@ -52,6 +58,14 @@ pub struct Limits {
     pub login_timeout: Duration,
     pub max_failed_logins: usize,
     pub lockout: Duration,
+    pub txn_idle: Duration,
+    pub max_txn_ops: usize,
+    pub max_txn_bytes: usize,
+    // a transaction copies each collection it uses
+    pub max_txn_docs: usize,
+    // and all the copies of one transaction together, and how many collections it can use
+    pub max_txn_total_docs: usize,
+    pub max_txn_collections: usize,
 }
 
 impl Default for Limits {
@@ -64,6 +78,12 @@ impl Default for Limits {
             login_timeout: Duration::from_secs(10),
             max_failed_logins: 5,
             lockout: Duration::from_secs(60),
+            txn_idle: Duration::from_secs(30),
+            max_txn_ops: 10_000,
+            max_txn_bytes: 64 << 20,
+            max_txn_docs: 1_000_000,
+            max_txn_total_docs: 2_000_000,
+            max_txn_collections: 100,
         }
     }
 }
@@ -172,6 +192,7 @@ fn address_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+#[cfg(test)]
 pub fn serve_with(
     listener: TcpListener,
     databases: Arc<Databases>,
@@ -181,6 +202,18 @@ pub fn serve_with(
     tls: Option<Arc<Tls>>
 ) {
     let users = Arc::new(RwLock::new(users));
+    serve(listener, databases, users, limits, token, tls, Arc::new(Status::leader()));
+}
+
+pub fn serve(
+    listener: TcpListener,
+    databases: Arc<Databases>,
+    users: Arc<RwLock<UserStore>>,
+    limits: Limits,
+    token: Option<String>,
+    tls: Option<Arc<Tls>>,
+    status: Arc<Status>
+) {
     let token: Option<Arc<str>> = token.map(Arc::from);
     let active = Arc::new(AtomicUsize::new(0));
     let per_address: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -232,6 +265,7 @@ pub fn serve_with(
         let token = token.clone();
         let tls = tls.clone();
         let failures = Arc::clone(&failures);
+        let status = Arc::clone(&status);
         let spawned = thread::Builder::new().spawn(move || {
             let _slot = slot;
             let context = Context {
@@ -241,6 +275,7 @@ pub fn serve_with(
                 token: token.as_deref(),
                 failures: &failures,
                 ip,
+                status: &status,
             };
             if let Err(e) = run(stream, tls, &context) {
                 if !ordinary(&e) && CONNECTION_LOG.ready() {
@@ -254,6 +289,10 @@ pub fn serve_with(
             }
         }
     }
+}
+
+fn timed_out(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
 }
 
 fn ordinary(e: &io::Error) -> bool {
@@ -341,6 +380,7 @@ struct Context<'a> {
     token: Option<&'a str>,
     failures: &'a Failures,
     ip: IpAddr,
+    status: &'a Arc<Status>,
 }
 
 struct Watch {
@@ -395,7 +435,7 @@ fn handle<S: Connection>(
 ) -> io::Result<()> {
     let limits = context.limits;
     let mut access = if required { None } else { Some(Access::root()) };
-    let mut user: Option<String> = None;
+    let mut user: Option<(String, [u8; 32])> = None;
     let mut selected: Option<String> = None;
     let mut pending: Option<(Exchange, u64)> = None;
     let mut login_by = Instant::now() + limits.login_timeout;
@@ -405,6 +445,9 @@ fn handle<S: Connection>(
         (if access.is_some() { limits.idle_timeout } else { limits.login_timeout });
     let mut spoke = false;
     let mut format = Format::Json;
+    let mut following = None;
+    let mut open: Option<transaction::Open> = None;
+    let mut replicate = None;
 
     let mut reader = BufReader::new(stream);
     let mut line: Vec<u8> = Vec::new();
@@ -426,6 +469,21 @@ fn handle<S: Connection>(
             }
             format = Format::Binary;
             spoke = true;
+        }
+
+        if let Some(waiting) = &open {
+            let idle_by = waiting.last() + limits.txn_idle;
+            reader.get_mut().set_deadline(by.min(idle_by));
+            match reader.fill_buf() {
+                Ok(_) => reader.get_mut().set_deadline(by),
+                Err(e) if idle_by <= by && timed_out(&e) => {
+                    reply(&mut reader, format, &transaction::idle(), limits.idle_timeout)?;
+                    return hang_up(&mut reader);
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
         }
 
         line.clear();
@@ -486,11 +544,13 @@ fn handle<S: Connection>(
         if let Some(current) = &access {
             if watch.changed() {
                 match &user {
-                    Some(name) => {
-                        let now = shared(context.users)
+                    Some((name, key)) => {
+                        let same = shared(context.users)
                             .user(name)
-                            .map(|user| Access::new(&user.grants));
-                        if now.as_ref() != Some(current) {
+                            .is_some_and(|now| {
+                                now.stored_key == *key && Access::new(&now.grants) == *current
+                            });
+                        if !same {
                             let refusal = error(
                                 &Error::unauthorized(
                                     "your user was changed or dropped, log in again"
@@ -526,8 +586,8 @@ fn handle<S: Connection>(
                 match login(request, context, &watch, &mut pending) {
                     Login::Accepted { access: allowed, response, user: who } => {
                         access = Some(allowed);
-                        if let Some((name, seen)) = who {
-                            user = Some(name);
+                        if let Some((name, key, seen)) = who {
+                            user = Some((name, key));
                             watch.seen = seen;
                         }
                         response
@@ -543,9 +603,49 @@ fn handle<S: Connection>(
                     Login::Required => error(&Error::unauthorized("authentication required")),
                 }
             }
-            Some(access) => respond(context, &mut selected, required, access, request),
+            Some(access) => {
+                let size = line.len();
+                respond(
+                    context,
+                    &mut selected,
+                    &mut following,
+                    &mut replicate,
+                    &mut open,
+                    required,
+                    access,
+                    request,
+                    size
+                )
+            }
         };
         reply(&mut reader, format, &response, limits.idle_timeout)?;
+        if let Some(open) = &mut open {
+            open.touch();
+        }
+
+        if let Some(current) = &access {
+            let lapsed = || {
+                if !watch.changed() {
+                    return false;
+                }
+                match &user {
+                    Some((name, key)) =>
+                        !shared(context.users)
+                            .user(name)
+                            .is_some_and(|now| {
+                                now.stored_key == *key && Access::new(&now.grants) == *current
+                            }),
+                    None => !required && shared(context.users).auth_required(),
+                }
+            };
+            // a watch is not held to the idle timeout, only its writes are
+            if let Some(following) = following.take() {
+                return changes::follow(&mut reader, format, following, limits.idle_timeout, lapsed);
+            }
+            if let Some(offers) = replicate.take() {
+                return replicate::stream(&mut reader, context, offers, lapsed);
+            }
+        }
 
         deadline = Instant::now() + limits.idle_timeout;
         if line.capacity() > KEEP_BUFFER {
@@ -585,7 +685,7 @@ enum Login {
     Accepted {
         access: Access,
         response: Document,
-        user: Option<(String, u64)>,
+        user: Option<(String, [u8; 32], u64)>,
     },
     Next(Document),
     Wrong,
@@ -628,12 +728,13 @@ fn login(
             match pending.take() {
                 Some((exchange, seen)) => {
                     let name = exchange.name().to_string();
+                    let key = exchange.stored_key();
                     match exchange.finish(&payload) {
                         Ok((grants, last)) => {
                             Login::Accepted {
                                 access: Access::new(&grants),
                                 response: scram_reply(&last),
-                                user: Some((name, seen)),
+                                user: Some((name, key, seen)),
                             }
                         }
                         Err(_) => Login::Wrong,
@@ -663,9 +764,13 @@ fn send(stream: &mut impl Write, reply: &[u8]) -> io::Result<()> {
 fn respond(
     context: &Context,
     selected: &mut Option<String>,
+    following: &mut Option<changes::Following>,
+    replicate: &mut Option<replicate::Offers>,
+    transaction: &mut Option<transaction::Open>,
     auth_enabled: bool,
     access: &Access,
-    call: Result<Call, Error>
+    call: Result<Call, Error>,
+    size: usize
 ) -> Document {
     let call = match call {
         Ok(call) => call,
@@ -674,6 +779,12 @@ fn respond(
         }
     };
     let Call { db, request } = call;
+    let control = matches!(request, Request::Begin | Request::Commit | Request::Abort);
+    if transaction.is_some() && !control && !request.in_transaction() {
+        return error(
+            &Error::bad_request("that can't be done in a transaction, commit or abort it first")
+        );
+    }
     match request {
         Request::Auth { .. } | Request::ScramStart { .. } | Request::ScramFinish { .. } => {
             if auth_enabled {
@@ -684,8 +795,8 @@ fn respond(
         }
         Request::Use => {
             let name = db.unwrap_or_default();
-            if !access.allows(&name, Role::Read) {
-                return error(&refusal(access, &name, Role::Read));
+            if !access.has_access(&name) {
+                return error(&refusal(access, &name, None, Role::Read));
             }
             match databases::check_name(&name) {
                 Ok(()) => {
@@ -699,16 +810,31 @@ fn respond(
         Request::ListDatabases => {
             let mut names = context.databases.names();
             if !access.sees_all() {
-                names.retain(|name| access.role_on(name).is_some());
+                names.retain(|name| access.has_access(name));
             }
             database_list(names)
+        }
+        request if
+            context.status.is_follower() &&
+            (request.is_write() || matches!(request, Request::Begin))
+        => {
+            error(&Error::read_only("this server follows another one, send writes to the leader"))
         }
         request if request.at_server_level() => {
             if !access.is_server_admin() {
                 return error(&Error::unauthorized("that needs admin on all databases"));
             }
-            if matches!(request, Request::Users) {
-                return read_users(&shared(context.users));
+            match request {
+                Request::Users => {
+                    return read_users(&shared(context.users));
+                }
+                Request::ReplicationStatus => {
+                    return context.status.report(context.databases, context.users);
+                }
+                Request::Replicate { logs } => {
+                    return replicate::begin(context, logs, replicate);
+                }
+                _ => {}
             }
             let keys = request.keys();
             write_users(&mut exclusive(context.users), request, keys)
@@ -719,8 +845,39 @@ fn respond(
                     &Error::bad_request("no database, send a db with the request or use one first")
                 );
             };
-            if !access.allows(name, request.needs()) {
-                return error(&refusal(access, name, request.needs()));
+            let named = request.collections();
+            if control && !access.has_access(name) {
+                return error(&refusal(access, name, None, Role::Read));
+            }
+            if !control && named.is_empty() && !access.allows(name, request.needs()) {
+                return error(&refusal(access, name, None, request.needs()));
+            }
+            for (collection, needs) in named {
+                if !access.allows_collection(name, collection, needs) {
+                    return error(&refusal(access, name, Some(collection), needs));
+                }
+            }
+            if let Some(output) = request.output() {
+                let target = output.database().unwrap_or(name);
+                if !access.allows_collection(target, output.collection(), Role::ReadWrite) {
+                    return error(
+                        &refusal(access, target, Some(output.collection()), Role::ReadWrite)
+                    );
+                }
+            }
+            if control || transaction.is_some() {
+                let limits = &context.limits;
+                return transaction::handle(
+                    context.databases,
+                    limits,
+                    transaction,
+                    name,
+                    request,
+                    size
+                );
+            }
+            if matches!(request, Request::Watch { .. }) {
+                return changes::begin(context.databases, name, request, following);
             }
             in_database(context.databases, name, request)
         }
@@ -728,16 +885,23 @@ fn respond(
 }
 
 // without the name in it, which is the client's own text
-fn refusal(access: &Access, db: &str, needs: Role) -> Error {
-    match access.role_on(db) {
+fn refusal(access: &Access, db: &str, collection: Option<&str>, needs: Role) -> Error {
+    let role = match collection {
+        Some(collection) => access.role_on_collection(db, collection),
+        None => access.role_on(db),
+    };
+    match role {
         Some(role) => {
             Error::unauthorized(
                 format!(
-                    "a user with the role {} on that database can't do that, it needs {}",
+                    "a user with the role {} there can't do that, it needs {}",
                     role.name(),
                     needs.name()
                 )
             )
+        }
+        None if collection.is_some() => {
+            Error::unauthorized("that user has no access to that collection")
         }
         None => Error::unauthorized("that user has no access to that database"),
     }
@@ -752,6 +916,11 @@ fn in_database(databases: &Databases, name: &str, request: Request) -> Document 
             Ok(count) => dropped_database(count),
             Err(e) => error(&e),
         };
+    }
+
+    if request.output_database().is_some_and(|other| other != name) {
+        let source = databases.get(name).unwrap_or_else(|| Arc::new(Handle::empty()));
+        return aggregate_across(databases, &source, request);
     }
 
     // a database is made by what writes to it, anything else on one that is not there finds it empty
@@ -802,6 +971,66 @@ pub(crate) fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// the shared lock on the database, with the collection made first if it is not there
+fn writable<'a>(db: &'a RwLock<Database>, collection: &str) -> RwLockReadGuard<'a, Database> {
+    let guard = shared(db);
+    if guard.has_collection(collection) {
+        return guard;
+    }
+    drop(guard);
+    exclusive(db).ensure_collection(collection);
+    shared(db)
+}
+
+// an $out or $merge into another database: read here, then write there, so no request holds both
+fn aggregate_across(databases: &Databases, source: &Handle, request: Request) -> Document {
+    let Request::Aggregate { collection, pipeline } = request else {
+        return error(&Error::bad_request("not an aggregate"));
+    };
+    let (Some(output), Some(target)) = (
+        pipeline.output(),
+        pipeline.output().and_then(|output| output.database()),
+    ) else {
+        return error(&Error::bad_request("the pipeline writes nowhere"));
+    };
+
+    let docs = {
+        let db = shared(&source.db);
+        if db.is_closed() {
+            return error(&Error::invalid("the database was dropped"));
+        }
+        aggregate::collect(&db, &collection, &pipeline)
+    };
+    let docs = match docs {
+        Ok(docs) => docs,
+        Err(e) => {
+            return error(&e);
+        }
+    };
+
+    let handle = match databases.get_or_create(target) {
+        Ok(handle) => handle,
+        Err(e) => {
+            return error(&e);
+        }
+    };
+    let guard = writable(&handle.db, output.collection());
+    let written = output.write(&guard, docs);
+    let wanted = guard.wants_compaction();
+    drop(guard);
+    if wanted {
+        exclusive(&handle.db).compact_if_wanted();
+    }
+    if let Some(position) = Database::take_position() {
+        if let Some(durable) = &handle.durable {
+            if let Err(e) = durable.wait(position) {
+                return unconfirmed(&e);
+            }
+        }
+    }
+    written_reply(written)
+}
+
 fn run_write(db: &RwLock<Database>, request: Request) -> Document {
     if request.exclusive() {
         let mut db = exclusive(db);
@@ -810,14 +1039,10 @@ fn run_write(db: &RwLock<Database>, request: Request) -> Document {
         return response;
     }
 
-    let mut guard = shared(db);
-    if let Some(collection) = request.creates() {
-        if !guard.has_collection(collection) {
-            drop(guard);
-            exclusive(db).ensure_collection(collection);
-            guard = shared(db);
-        }
-    }
+    let guard = match request.creates() {
+        Some(collection) => writable(db, collection),
+        None => shared(db),
+    };
     let response = write_shared(&guard, request);
     let wanted = guard.wants_compaction();
     drop(guard);
@@ -2681,8 +2906,48 @@ mod tests {
 
         let own = r#"{"cmd":"updateUser","user":"boss","password":"boss new password"}"#;
         assert!(boss.ask(own).contains(r#""updated":true"#));
-        assert!(boss.ask(FIND).contains(r#""ok":true"#));
+        let reply = boss.ask(FIND);
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(boss.ask(FIND), "");
         assert!(by_token.ask(INSERT).contains(r#""ok":true"#));
+        let mut boss = Client::connect(addr);
+        assert!(!login_as(&mut boss, "boss", "boss password"));
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss new password"));
+        assert!(boss.ask(FIND).contains(r#""ok":true"#));
+    }
+
+    #[test]
+    fn a_new_password_ends_the_connections_that_logged_in_with_the_old_one_even_if_it_is_alike() {
+        let addr = start_with_users(
+            None,
+            &[
+                ("boss", "boss password", Role::Admin),
+                ("zed", "zed password", Role::ReadWrite),
+                ("amy", "amy password", Role::ReadWrite),
+            ]
+        );
+        let mut boss = Client::connect(addr);
+        assert!(login_as(&mut boss, "boss", "boss password"));
+        let (mut zed, mut zed_again, mut amy) = (
+            Client::connect(addr),
+            Client::connect(addr),
+            Client::connect(addr),
+        );
+        assert!(login_as(&mut zed, "zed", "zed password"));
+        assert!(login_as(&mut zed_again, "zed", "zed password"));
+        assert!(login_as(&mut amy, "amy", "amy password"));
+
+        let same = r#"{"cmd":"updateUser","user":"zed","password":"zed password"}"#;
+        assert!(boss.ask(same).contains(r#""updated":true"#));
+        for client in [&mut zed, &mut zed_again] {
+            let reply = client.ask(INSERT);
+            assert!(reply.contains("log in again"), "{}", reply);
+            assert_eq!(client.ask(FIND), "");
+        }
+        assert!(amy.ask(INSERT).contains(r#""ok":true"#));
+        assert!(boss.ask(FIND).contains(r#""ok":true"#));
+        assert!(login_as(&mut Client::connect(addr), "zed", "zed password"));
     }
 
     #[test]
@@ -3318,8 +3583,12 @@ mod tests {
 
     fn grants(list: &[(&str, Role)]) -> Vec<Grant> {
         list.iter()
-            .map(|(db, role)| Grant { db: db.to_string(), role: *role })
+            .map(|(db, role)| Grant { db: db.to_string(), collection: None, role: *role })
             .collect()
+    }
+
+    fn scoped(db: &str, collection: &str, role: Role) -> Grant {
+        Grant { db: db.to_string(), collection: Some(collection.to_string()), role }
     }
 
     fn grant_store(users: &[(&str, Vec<Grant>)]) -> UserStore {
@@ -3438,6 +3707,56 @@ mod tests {
             assert!(worked(&viewer.ask(&format!(r#"{{"cmd":"use","db":"{}"}}"#, db))), "{}", db);
             assert!(refused(&viewer.ask(&on(db, PUT))), "{}", db);
         }
+    }
+
+    #[test]
+    fn an_out_or_merge_needs_write_access_to_both_databases_and_writes_to_the_other_one() {
+        let addr = grant_server();
+        let out = |target: &str|
+            format!(
+                r#"{{"cmd":"aggregate","collection":"u","pipeline":[{{"$out":{}}}]}}"#,
+                target
+            );
+        let merge = |target: &str|
+            format!(
+                r#"{{"cmd":"aggregate","collection":"u","pipeline":[{{"$merge":{{"into":{},"whenMatched":"keepExisting"}}}}]}}"#,
+                target
+            );
+        let to = |db: &str| format!(r#"{{"db":"{}","coll":"copy"}}"#, db);
+
+        let mut shopper = logged_in(addr, "shopper");
+        let reply = shopper.ask(&on("shop", &out(r#""copy""#)));
+        assert!(worked(&reply) && reply.contains(r#""count":1"#), "{}", reply);
+        assert!(worked(&shopper.ask(&on("shop", &out(&to("shop"))))));
+        assert!(refused(&shopper.ask(&on("shop", &out(&to("logs"))))));
+        assert!(refused(&shopper.ask(&on("shop", &merge(&to("logs"))))));
+        assert!(refused(&shopper.ask(&on("logs", &out(r#""copy""#)))));
+
+        let mut auditor = logged_in(addr, "auditor");
+        assert!(refused(&auditor.ask(&on("shop", &out(r#""copy""#)))));
+        assert!(refused(&auditor.ask(&on("shop", &out(&to("logs"))))));
+        assert!(worked(&auditor.ask(&on("shop", GET_ALL))));
+
+        let mut mixed = logged_in(addr, "mixed");
+        // the source only has to be read, the write is the target's
+        assert!(worked(&mixed.ask(&on("a", &out(&to("b"))))));
+        assert!(refused(&mixed.ask(&on("b", &out(&to("a"))))));
+        let reply = mixed.ask(&on("b", &out(&to("c"))));
+        assert!(worked(&reply) && reply.contains(r#""count":0"#), "{}", reply);
+
+        let mut boss = logged_in(addr, "boss");
+        let reply = boss.ask(&on("shop", &out(&to("other"))));
+        assert!(worked(&reply) && reply.contains(r#""count":1"#), "{}", reply);
+        let reply = boss.ask(&on("other", r#"{"cmd":"find","collection":"copy"}"#));
+        assert!(reply.contains(r#""a":1"#), "{}", reply);
+        let reply = boss.ask(&on("shop", &out(&to("fresh"))));
+        assert!(worked(&reply), "{}", reply);
+        let reply = boss.ask(&on("fresh", r#"{"cmd":"count","collection":"copy"}"#));
+        assert!(reply.contains(r#""count":1"#), "{}", reply);
+        let reply = boss.ask(&on("shop", &merge(&to("other"))));
+        assert!(worked(&reply) && reply.contains(r#""count":0"#), "{}", reply);
+        let reply = boss.ask(&on("shop", &out(r#"{"db":"admin","coll":"x"}"#)));
+        assert!(reply.contains("invalid"), "{}", reply);
     }
 
     #[test]
@@ -3653,6 +3972,298 @@ mod tests {
         assert!(worked(&boss.ask(&on("logs", GET_ALL))));
     }
 
+    fn collection_server() -> std::net::SocketAddr {
+        let store = grant_store(
+            &[
+                ("boss", grants(&[("*", Role::Admin)])),
+                ("clerk", vec![scoped("shop", "orders", Role::ReadWrite)]),
+                ("viewer", vec![scoped("shop", "orders", Role::Read)]),
+                (
+                    "limited",
+                    vec![
+                        Grant { db: "shop".to_string(), collection: None, role: Role::ReadWrite },
+                        scoped("shop", "secrets", Role::Read)
+                    ],
+                ),
+                (
+                    "joiner",
+                    vec![
+                        scoped("shop", "orders", Role::Read),
+                        scoped("shop", "people", Role::Read)
+                    ],
+                ),
+                (
+                    "copier",
+                    vec![
+                        Grant { db: "shop".to_string(), collection: None, role: Role::Read },
+                        scoped("shop", "copy", Role::ReadWrite)
+                    ],
+                ),
+            ]
+        );
+        let addr = start_with_store(store, Some(TOKEN));
+        let mut boss = logged_in(addr, "boss");
+        for collection in ["orders", "secrets", "people", "other"] {
+            let line = in_collection("insert", collection);
+            assert!(worked(&boss.ask(&on("shop", &line))));
+        }
+        addr
+    }
+
+    fn in_collection(command: &str, collection: &str) -> String {
+        let more = match command {
+            "insert" => r#","doc":{"a":2}"#,
+            "delete" => r#","filter":{"a":2}"#,
+            "distinct" | "createIndex" => r#","field":"a""#,
+            "update" => r#","filter":{},"update":{"$set":{"a":3}}"#,
+            "aggregate" => r#","pipeline":[]"#,
+            "get" => r#","id":{"$oid":"000000000000000000000000"}"#,
+            _ => "",
+        };
+        format!(r#"{{"cmd":"{}","collection":"{}"{}}}"#, command, collection, more)
+    }
+
+    #[test]
+    fn a_grant_on_one_collection_reaches_that_collection_and_no_other() {
+        let addr = collection_server();
+        let mut clerk = logged_in(addr, "clerk");
+        let allowed = ["find", "count", "insert", "update", "delete", "listIndexes", "createIndex"];
+        for command in allowed {
+            let line = in_collection(command, "orders");
+            assert!(worked(&clerk.ask(&on("shop", &line))), "{}", line);
+        }
+        let all = [
+            "find",
+            "count",
+            "insert",
+            "update",
+            "delete",
+            "drop",
+            "listIndexes",
+            "distinct",
+            "createIndex",
+            "aggregate",
+            "get",
+        ];
+        for command in all {
+            let line = in_collection(command, "secrets");
+            let reply = clerk.ask(&on("shop", &line));
+            assert!(refused(&reply), "{} gave {}", line, reply);
+            assert!(reply.contains("no access to that collection"), "{}", reply);
+        }
+        assert!(refused(&clerk.ask(&on("logs", &in_collection("find", "orders")))));
+        // nothing here is a collection, so a grant on one is not enough
+        for line in [
+            r#"{"cmd":"listCollections"}"#,
+            r#"{"cmd":"compact"}"#,
+            r#"{"cmd":"dropDatabase"}"#,
+        ] {
+            assert!(refused(&clerk.ask(&on("shop", line))), "{}", line);
+        }
+
+        assert!(worked(&clerk.ask(r#"{"cmd":"use","db":"shop"}"#)));
+        assert!(worked(&raw(&mut clerk, &in_collection("find", "orders"))));
+        assert!(refused(&raw(&mut clerk, &in_collection("find", "people"))));
+        assert!(refused(&clerk.ask(r#"{"cmd":"use","db":"logs"}"#)));
+        assert!(clerk.ask(r#"{"cmd":"listDatabases"}"#).contains(r#""databases":["shop"]"#));
+        assert!(worked(&clerk.ask(&on("shop", &in_collection("drop", "orders")))));
+    }
+
+    #[test]
+    fn a_read_grant_on_a_collection_does_not_write_to_it() {
+        let addr = collection_server();
+        let mut viewer = logged_in(addr, "viewer");
+        assert!(worked(&viewer.ask(&on("shop", &in_collection("find", "orders")))));
+        for command in ["insert", "delete", "drop"] {
+            let reply = viewer.ask(&on("shop", &in_collection(command, "orders")));
+            assert!(refused(&reply), "{} gave {}", command, reply);
+            assert!(reply.contains("needs readWrite"), "{}", reply);
+        }
+        assert!(refused(&viewer.ask(&on("shop", &in_collection("find", "people")))));
+    }
+
+    #[test]
+    fn a_collection_grant_takes_the_place_of_the_database_grant_for_its_collection() {
+        let addr = collection_server();
+        let mut limited = logged_in(addr, "limited");
+        assert!(worked(&limited.ask(&on("shop", &in_collection("insert", "orders")))));
+        assert!(worked(&limited.ask(&on("shop", &in_collection("find", "secrets")))));
+        let reply = limited.ask(&on("shop", &in_collection("insert", "secrets")));
+        assert!(refused(&reply) && reply.contains("needs readWrite"), "{}", reply);
+        assert!(refused(&limited.ask(&on("shop", &in_collection("drop", "secrets")))));
+        assert!(worked(&limited.ask(&on("shop", r#"{"cmd":"listCollections"}"#))));
+    }
+
+    #[test]
+    fn a_lookup_needs_a_grant_on_the_collection_it_reads_from() {
+        let addr = collection_server();
+        let join = |from: &str| {
+            format!(
+                r#"{{"cmd":"aggregate","collection":"orders","pipeline":[{{"$lookup":{{"from":"{}","localField":"a","foreignField":"a","as":"x"}}}}]}}"#,
+                from
+            )
+        };
+        let mut clerk = logged_in(addr, "clerk");
+        assert!(worked(&clerk.ask(&on("shop", &join("orders")))));
+        let reply = clerk.ask(&on("shop", &join("secrets")));
+        assert!(refused(&reply), "{}", reply);
+        assert!(!reply.contains(r#""a":2"#), "{}", reply);
+
+        let mut joiner = logged_in(addr, "joiner");
+        let reply = joiner.ask(&on("shop", &join("people")));
+        assert!(worked(&reply) && reply.contains(r#""x":[{"#), "{}", reply);
+        assert!(refused(&joiner.ask(&on("shop", &join("secrets")))));
+    }
+
+    #[test]
+    fn every_stage_that_reads_another_collection_needs_a_grant_on_it() {
+        let addr = collection_server();
+        let plain = |from: &str| {
+            format!(r#"{{"$lookup":{{"from":"{}","localField":"a","foreignField":"a","as":"x"}}}}"#, from)
+        };
+        let piped = |from: &str| {
+            format!(r#"{{"$lookup":{{"from":"{}","let":{{"v":"$a"}},"pipeline":[{{"$match":{{"$expr":{{"$eq":["$a","$$v"]}}}}}}],"as":"x"}}}}"#, from)
+        };
+        let bare = |from: &str| format!(r#"{{"$lookup":{{"from":"{}","pipeline":[],"as":"x"}}}}"#, from);
+        let graph = |from: &str| {
+            format!(r#"{{"$graphLookup":{{"from":"{}","startWith":"$a","connectFromField":"a","connectToField":"a","as":"x"}}}}"#, from)
+        };
+        let faceted = |from: &str| format!(r#"{{"$facet":{{"f":[{}]}}}}"#, plain(from));
+        let nested = |from: &str| {
+            format!(r#"{{"$lookup":{{"from":"orders","pipeline":[{}],"as":"y"}}}}"#, plain(from))
+        };
+        let facet_nested = |from: &str| format!(r#"{{"$facet":{{"f":[{}]}}}}"#, nested(from));
+        let stages: [&dyn Fn(&str) -> String; 7] = [
+            &plain,
+            &piped,
+            &bare,
+            &graph,
+            &faceted,
+            &nested,
+            &facet_nested,
+        ];
+        let run = |stage: String| {
+            format!(r#"{{"cmd":"aggregate","collection":"orders","pipeline":[{}]}}"#, stage)
+        };
+        let mut clerk = logged_in(addr, "clerk");
+        for (at, stage) in stages.iter().enumerate() {
+            assert!(worked(&clerk.ask(&on("shop", &run(stage("orders"))))), "stage {} on orders", at);
+            let reply = clerk.ask(&on("shop", &run(stage("secrets"))));
+            assert!(refused(&reply), "stage {} on secrets gave {}", at, reply);
+            assert!(!reply.contains(r#""a":2"#), "{}", reply);
+        }
+        let mut joiner = logged_in(addr, "joiner");
+        for (at, stage) in stages.iter().enumerate() {
+            let reply = joiner.ask(&on("shop", &run(stage("people"))));
+            assert!(worked(&reply) && reply.contains(r#""a":2"#), "stage {} gave {}", at, reply);
+            assert!(refused(&joiner.ask(&on("shop", &run(stage("secrets"))))), "stage {}", at);
+        }
+    }
+
+    #[test]
+    fn an_out_or_merge_needs_write_on_its_collection_even_when_it_names_the_database() {
+        let addr = collection_server();
+        let out = |target: &str| {
+            format!(r#"{{"cmd":"aggregate","collection":"orders","pipeline":[{{"$out":{}}}]}}"#, target)
+        };
+        let merge = |target: &str| {
+            format!(r#"{{"cmd":"aggregate","collection":"orders","pipeline":[{{"$merge":{{"into":{}}}}}]}}"#, target)
+        };
+        let to = |coll: &str| format!(r#"{{"db":"shop","coll":"{}"}}"#, coll);
+
+        let mut clerk = logged_in(addr, "clerk");
+        assert!(worked(&clerk.ask(&on("shop", &out(&to("orders"))))));
+        for line in [out(r#""secrets""#), out(&to("secrets")), merge(r#""secrets""#), merge(&to("secrets"))] {
+            let reply = clerk.ask(&on("shop", &line));
+            assert!(refused(&reply), "{} gave {}", line, reply);
+        }
+        let mut boss = logged_in(addr, "boss");
+        let reply = boss.ask(&on("shop", &in_collection("find", "secrets")));
+        assert!(reply.contains(r#""a":2"#) && !reply.contains(r#""docs":[]"#), "{}", reply);
+
+        let mut viewer = logged_in(addr, "viewer");
+        assert!(refused(&viewer.ask(&on("shop", &out(&to("orders"))))));
+        assert!(refused(&viewer.ask(&on("shop", &out(r#""orders""#)))));
+
+        let mut copier = logged_in(addr, "copier");
+        let from_orders = |target: &str| on("shop", &out(target));
+        assert!(worked(&copier.ask(&from_orders(&to("copy")))));
+        assert!(worked(&copier.ask(&from_orders(r#""copy""#))));
+        assert!(refused(&copier.ask(&from_orders(&to("orders")))));
+        assert!(refused(&copier.ask(&from_orders(r#""orders""#))));
+    }
+
+    #[test]
+    fn collection_grants_are_made_listed_and_changed_through_the_wire() {
+        let addr = collection_server();
+        let mut boss = logged_in(addr, "boss");
+        let make = r#"{"cmd":"createUser","user":"temp","password":"temp password","grants":[{"db":"shop","collection":"orders","role":"read"}]}"#;
+        assert!(worked(&boss.ask(make)));
+        let listing = boss.ask(r#"{"cmd":"users"}"#);
+        assert!(
+            listing.contains(
+                r#"{"grants":[{"collection":"orders","db":"shop","role":"read"}],"name":"temp"}"#
+            ),
+            "{}",
+            listing
+        );
+        let mut temp = logged_in(addr, "temp");
+        assert!(worked(&temp.ask(&on("shop", &in_collection("find", "orders")))));
+        assert!(refused(&temp.ask(&on("shop", &in_collection("find", "people")))));
+
+        let change = r#"{"cmd":"updateUser","user":"temp","grants":[{"db":"shop","collection":"people","role":"read"}]}"#;
+        assert!(worked(&boss.ask(change)));
+        let reply = temp.ask(&on("shop", &in_collection("find", "orders")));
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(temp.ask(GET_ALL), "");
+        let mut temp = logged_in(addr, "temp");
+        assert!(refused(&temp.ask(&on("shop", &in_collection("find", "orders")))));
+        assert!(worked(&temp.ask(&on("shop", &in_collection("find", "people")))));
+
+        let to_db = r#"{"cmd":"updateUser","user":"temp","grants":[{"db":"shop","role":"read"}]}"#;
+        assert!(worked(&boss.ask(to_db)));
+        let reply = temp.ask(&on("shop", &in_collection("find", "people")));
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(temp.ask(GET_ALL), "");
+        let mut temp = logged_in(addr, "temp");
+        assert!(worked(&temp.ask(&on("shop", &in_collection("find", "orders")))));
+    }
+
+    #[test]
+    fn a_dropped_user_with_collection_grants_loses_the_connection_too() {
+        let addr = collection_server();
+        let mut boss = logged_in(addr, "boss");
+        let mut clerk = logged_in(addr, "clerk");
+        assert!(worked(&clerk.ask(&on("shop", &in_collection("find", "orders")))));
+        assert!(boss.ask(r#"{"cmd":"dropUser","user":"clerk"}"#).contains(r#""dropped":true"#));
+        let reply = clerk.ask(&on("shop", &in_collection("find", "orders")));
+        assert!(reply.contains("log in again"), "{}", reply);
+        assert_eq!(clerk.ask(GET_ALL), "");
+        assert!(!login_as(&mut Client::connect(addr), "clerk", "clerk password"));
+    }
+
+    #[test]
+    fn collection_grants_are_what_they_were_after_a_restart() {
+        let dir = temp_dir("collection_grants_restart");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(databases::USERS_LOG);
+        {
+            let mut store = UserStore::open(&path).unwrap();
+            put_user_lines(
+                &mut store,
+                &[
+                    r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#,
+                    r#"{"cmd":"createUser","user":"amy","password":"amy password","grants":[{"db":"shop","collection":"orders","role":"readWrite"}]}"#,
+                ]
+            );
+        }
+        let addr = start_with_store(UserStore::open(&path).unwrap(), None);
+        let mut amy = logged_in(addr, "amy");
+        assert!(worked(&amy.ask(&on("shop", &in_collection("insert", "orders")))));
+        assert!(refused(&amy.ask(&on("shop", &in_collection("find", "people")))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn put_user_lines(store: &mut UserStore, lines: &[&str]) {
         for line in lines {
             let Ok(Call { request, .. }) = Call::parse(line) else { panic!("{}", line) };
@@ -3803,4 +4414,7 @@ mod tests {
         let reply = binary_ask(&mut bin, vec![("cmd", text("users"))]);
         assert!(!succeeded(&reply));
     }
+
+    mod transaction;
+    mod watch;
 }

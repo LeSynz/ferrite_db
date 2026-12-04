@@ -1,10 +1,10 @@
 use std::fs::{ self, File, OpenOptions };
-use std::io::{ self, BufReader, BufWriter, Read, Write };
+use std::io::{ self, BufReader, BufWriter, Read, Seek, SeekFrom, Write };
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{ Path, PathBuf };
 use std::sync::{ Arc, Condvar, Mutex, MutexGuard };
-use std::sync::atomic::{ AtomicBool, Ordering };
+use std::sync::atomic::{ AtomicBool, AtomicU64, Ordering };
 use std::sync::mpsc::{ self, Receiver, RecvTimeoutError, Sender };
 use std::thread::{ self, JoinHandle };
 use std::time::{ Duration, Instant };
@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::document::document::Document;
 use crate::document::object_id::ObjectId;
 use crate::engine::databases;
-use crate::users::{ Grant, Role, User, ALL };
+use crate::users::{ check_collection_grant, Grant, Role, User, ALL };
 use super::binary::{ put_document, put_id, put_string, put_u32, Reader };
 
 pub enum Entry {
@@ -74,8 +74,27 @@ const DROP_DATABASE: u8 = 10;
 const CREATE_INDEX_WITH: u8 = 20;
 const DROP_INDEX: u8 = 21;
 const PUT_USER_GRANTS: u8 = 22;
+// the same with a collection after each database, "" for all of it. Only for a user that has one
+const PUT_USER_SCOPED: u8 = 23;
+// entries that are applied together: a count, then each entry with its length in front
+const GROUP: u8 = 30;
 
 impl Entry {
+    pub fn collection(&self) -> Option<&str> {
+        match self {
+            | Entry::Insert { collection, .. }
+            | Entry::Update { collection, .. }
+            | Entry::Delete { collection, .. }
+            | Entry::DeleteMany { collection, .. }
+            | Entry::Replace { collection, .. } => Some(collection),
+            _ => None,
+        }
+    }
+
+    pub fn adds(&self) -> bool {
+        !matches!(self, Entry::Delete { .. } | Entry::DeleteMany { .. } | Entry::Drop { .. })
+    }
+
     #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -88,13 +107,13 @@ impl Entry {
             Entry::Insert { collection, doc } => {
                 out.push(INSERT);
                 put_string(out, collection);
-                put_document(out, doc);
+                put_document(out, doc, false);
             }
             Entry::Update { collection, filter, update } => {
                 out.push(UPDATE);
                 put_string(out, collection);
-                put_document(out, filter);
-                put_document(out, update);
+                put_document(out, filter, false);
+                put_document(out, update, false);
             }
             Entry::Delete { collection, id } => {
                 out.push(DELETE);
@@ -128,11 +147,15 @@ impl Entry {
                 put_fields(out, fields);
             }
             Entry::PutUser { name, user } => {
-                out.push(PUT_USER_GRANTS);
+                let scoped = user.grants.iter().any(|grant| grant.collection.is_some());
+                out.push(if scoped { PUT_USER_SCOPED } else { PUT_USER_GRANTS });
                 put_string(out, name);
                 put_u32(out, user.grants.len() as u32);
                 for grant in &user.grants {
                     put_string(out, &grant.db);
+                    if scoped {
+                        put_string(out, grant.collection.as_deref().unwrap_or(""));
+                    }
                     out.push(grant.role.byte());
                 }
                 put_u32(out, user.iterations);
@@ -148,7 +171,7 @@ impl Entry {
             Entry::Replace { collection, doc } => {
                 out.push(REPLACE);
                 put_string(out, collection);
-                put_document(out, doc);
+                put_document(out, doc, false);
             }
             Entry::Drop { collection } => {
                 out.push(DROP);
@@ -200,7 +223,7 @@ impl Entry {
                 let grants = vec![Grant::all(read_role(&mut reader)?)];
                 Entry::PutUser { name: collection, user: read_user(&mut reader, grants)? }
             }
-            PUT_USER_GRANTS => {
+            PUT_USER_GRANTS | PUT_USER_SCOPED => {
                 let count = reader.count(5)?;
                 if count == 0 {
                     return Err(Error::storage("a user has no grants"));
@@ -211,7 +234,17 @@ impl Entry {
                     if db != ALL && databases::check_name(&db).is_err() {
                         return Err(Error::storage("a grant is on a name that is not a database"));
                     }
-                    grants.push(Grant { db, role: read_role(&mut reader)? });
+                    let collection = match op {
+                        PUT_USER_SCOPED => Some(reader.string()?).filter(|name| !name.is_empty()),
+                        _ => None,
+                    };
+                    let grant = Grant { db, collection, role: read_role(&mut reader)? };
+                    if let Some(collection) = &grant.collection {
+                        if check_collection_grant(&grant, collection).is_err() {
+                            return Err(Error::storage("a grant on a collection is not allowed"));
+                        }
+                    }
+                    grants.push(grant);
                 }
                 Entry::PutUser { name: collection, user: read_user(&mut reader, grants)? }
             }
@@ -226,6 +259,35 @@ impl Entry {
         reader.finish()?;
         Ok(entry)
     }
+}
+
+fn encode_group(out: &mut Vec<u8>, entries: &[Entry]) {
+    out.push(GROUP);
+    put_u32(out, entries.len() as u32);
+    for entry in entries {
+        let at = out.len();
+        out.extend_from_slice(&[0u8; 4]);
+        entry.encode_into(out);
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+}
+
+fn decode_group(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+    let mut reader = Reader::new(bytes);
+    reader.byte()?;
+    let count = reader.count(5)?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = reader.count(1)?;
+        let inner = reader.bytes(len)?;
+        if inner.first() == Some(&GROUP) {
+            return Err(Error::storage("a group inside a group"));
+        }
+        entries.push(Entry::decode(inner)?);
+    }
+    reader.finish()?;
+    Ok(entries)
 }
 
 fn put_fields(out: &mut Vec<u8>, fields: &[String]) {
@@ -287,15 +349,20 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct State {
     appended: u64,
+    // how long the file is after the appended entries, which is where the mark moves to once they are synced
+    bytes: u64,
     durable: u64,
     failed: Option<String>,
     stop: bool,
+    #[cfg(test)]
+    fail_sync: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
     synced: Condvar,
+    mark: Arc<Mark>,
 }
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -340,6 +407,30 @@ impl Durable {
     }
 }
 
+// where a log ends and how many times it was rewritten, so a reader can follow the file without a lock
+pub struct Mark {
+    generation: AtomicU64,
+    end: AtomicU64,
+}
+
+impl Mark {
+    fn new(end: u64) -> Mark {
+        Mark { generation: AtomicU64::new(0), end: AtomicU64::new(end) }
+    }
+
+    // the generation goes up before the end moves, and the end is read first, so a new end is never seen with an old generation
+    pub fn read(&self) -> (u64, u64) {
+        self.read_with(|| {})
+    }
+
+    // `between` runs after the end is read, which is where a rewrite can come in
+    fn read_with(&self, between: impl FnOnce()) -> (u64, u64) {
+        let end = self.end.load(Ordering::Acquire);
+        between();
+        (self.generation.load(Ordering::Acquire), end)
+    }
+}
+
 // MAGIC, then records: u32 length, its checksum, the entry, the entry's checksum, all little endian
 // the length has its own checksum, so a flipped bit there is not taken for a cut-off entry
 const MAGIC: &[u8; 8] = b"FERRITE1";
@@ -351,9 +442,26 @@ fn record(entry: &Entry) -> Result<Vec<u8>, Error> {
 }
 
 fn record_into(out: &mut Vec<u8>, entry: &Entry) -> Result<(), Error> {
+    frame(out, |out| entry.encode_into(out))
+}
+
+fn record_group(entries: &[Entry]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(128 * entries.len());
+    frame(&mut out, |out| encode_group(out, entries))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn group_payload(entries: &[Entry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_group(&mut out, entries);
+    out
+}
+
+fn frame(out: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) -> Result<(), Error> {
     let start = out.len();
     out.extend_from_slice(&[0u8; 8]);
-    entry.encode_into(out);
+    encode(out);
     let Ok(len) = u32::try_from(out.len() - start - 8) else {
         out.truncate(start);
         return Err(Error::limit("an entry is too big for the log"));
@@ -371,6 +479,91 @@ fn record_into(out: &mut Vec<u8>, entry: &Entry) -> Result<(), Error> {
 pub fn raw_record(payload: &[u8]) -> Vec<u8> {
     let len = (payload.len() as u32).to_le_bytes();
     [&len[..], &crc32(&len).to_le_bytes(), payload, &crc32(payload).to_le_bytes()].concat()
+}
+
+// the length of a record at the start of `bytes`, and what the whole record takes
+fn record_size(bytes: &[u8]) -> Result<Option<usize>, Error> {
+    if bytes.len() < 8 {
+        return Ok(None);
+    }
+    let len = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if crc32(&len) != u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) {
+        return Err(Error::storage("a record has a bad length"));
+    }
+    Ok(Some(u32::from_le_bytes(len) as usize + 12))
+}
+
+// whole records of an open log from `from`, about `max` bytes of them, never past `end`, which has to be where a record ends
+pub fn read_records_at(file: &mut File, from: u64, end: u64, max: usize) -> Result<Vec<u8>, Error> {
+    let cut = |e: io::Error| Error::storage(format!("cannot read the log: {}", e));
+    file.seek(SeekFrom::Start(from)).map_err(cut)?;
+    let mut bytes = vec![0u8; (end - from).min(max as u64) as usize];
+    file.read_exact(&mut bytes).map_err(cut)?;
+
+    let mut used = 0;
+    while let Some(size) = record_size(&bytes[used..])? {
+        if used + size > bytes.len() {
+            // one record bigger than `max`, which is sent whole
+            if used == 0 && from + (size as u64) <= end {
+                let have = bytes.len();
+                bytes.resize(size, 0);
+                file.read_exact(&mut bytes[have..]).map_err(cut)?;
+                used = size;
+            }
+            break;
+        }
+        used += size;
+    }
+    bytes.truncate(used);
+    Ok(bytes)
+}
+
+// the checksum of the record that ends at `at`. A log that was rewritten has something else there
+pub fn checksum_before(file: &mut File, at: u64) -> io::Result<Option<u32>> {
+    if at == MAGIC.len() as u64 {
+        return Ok(Some(0));
+    }
+    if at < (MAGIC.len() as u64) + 12 {
+        return Ok(None);
+    }
+    let mut sum = [0u8; 4];
+    file.seek(SeekFrom::Start(at - 4))?;
+    match file.read_exact(&mut sum) {
+        Ok(()) => Ok(Some(u32::from_le_bytes(sum))),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// how long a log file is and the checksum of its last record
+pub fn position(path: &Path) -> io::Result<(u64, u32)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let sum = checksum_before(&mut file, len)?.unwrap_or(0);
+    Ok((len, sum))
+}
+
+// the records a leader sent, each entry list being one record, which is applied together or not at all
+pub fn decode_records(bytes: &[u8]) -> Result<Vec<Vec<Entry>>, Error> {
+    let mut records = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let size = record_size(&bytes[at..])?.filter(|size| at + size <= bytes.len());
+        let Some(size) = size else {
+            return Err(Error::storage("a record was cut short"));
+        };
+        let payload = &bytes[at + 8..at + size - 4];
+        let sum = &bytes[at + size - 4..at + size];
+        if crc32(payload) != u32::from_le_bytes([sum[0], sum[1], sum[2], sum[3]]) {
+            return Err(Error::storage("a record's checksum does not match"));
+        }
+        records.push(match payload.first() {
+            Some(&GROUP) => decode_group(payload)?,
+            _ => vec![Entry::decode(payload)?],
+        });
+        at += size;
+    }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -440,9 +633,16 @@ fn read_records<R: Read>(
             return Err(fail(&format!("record {}: the checksum does not match", n)));
         }
 
-        let entry = Entry::decode(&payload).map_err(|e| fail(&format!("record {}: {}", n, e)))?;
-        apply(entry)?;
-        count += 1;
+        let at = |e: Error| fail(&format!("record {}: {}", n, e));
+        if payload.first() == Some(&GROUP) {
+            for entry in decode_group(&payload).map_err(at)? {
+                apply(entry)?;
+                count += 1;
+            }
+        } else {
+            apply(Entry::decode(&payload).map_err(at)?)?;
+            count += 1;
+        }
         pos += 8 + (len as u64) + 4;
     }
     Ok((count, pos))
@@ -535,12 +735,15 @@ pub struct Log {
     group_thread: Option<JoinHandle<()>>,
     entries: usize,
     bytes: u64,
+    mark: Arc<Mark>,
     // once something has gone wrong with the file, nothing more is written to it
     broken: Option<String>,
     #[cfg(test)]
     fail_after: Option<usize>,
     #[cfg(test)]
     fail_clone: bool,
+    #[cfg(test)]
+    fail_sync: bool,
 }
 
 impl Log {
@@ -609,12 +812,22 @@ impl Log {
         let dirty = Arc::new(AtomicBool::new(false));
         let sync_failed = Arc::new(AtomicBool::new(false));
         let syncer = start_syncer(&file, policy, &dirty, &sync_failed)?;
+        let mark = Arc::new(Mark::new(length));
         let shared = matches!(policy, SyncPolicy::Group).then(|| {
-            let state = State { appended: 0, durable: 0, failed: None, stop: false };
+            let state = State {
+                appended: 0,
+                bytes: length,
+                durable: 0,
+                failed: None,
+                stop: false,
+                #[cfg(test)]
+                fail_sync: false,
+            };
             Arc::new(Shared {
                 state: Mutex::new(state),
                 work: Condvar::new(),
                 synced: Condvar::new(),
+                mark: mark.clone(),
             })
         });
 
@@ -629,11 +842,14 @@ impl Log {
             group_thread: None,
             entries,
             bytes: length,
+            mark,
             broken: None,
             #[cfg(test)]
             fail_after: None,
             #[cfg(test)]
             fail_clone: false,
+            #[cfg(test)]
+            fail_sync: false,
         };
         log.start_group()?;
         Ok(log)
@@ -661,6 +877,16 @@ impl Log {
 
     pub fn durable(&self) -> Option<Durable> {
         self.shared.clone().map(Durable)
+    }
+
+    pub fn mark(&self) -> Arc<Mark> {
+        Arc::clone(&self.mark)
+    }
+
+    // whole records as the leader has them, so a replica's file stays the same bytes
+    pub fn append_raw(&mut self, records: &[u8], entries: usize) -> Result<(), Error> {
+        self.healthy()?;
+        self.append_record(records, entries)
     }
 
     // after a failed write or sync the file may lack what memory has, so no writes until a restart
@@ -701,6 +927,16 @@ impl Log {
         self.append_record(&records, entries.len())
     }
 
+    pub fn append_group(&mut self, entries: &[Entry]) -> Result<(), Error> {
+        self.healthy()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let record = record_group(entries)?;
+        self.append_record(&record, entries.len())
+    }
+
     fn append_record(&mut self, record: &[u8], entries: usize) -> Result<(), Error> {
         if let Err(e) = self.write_record(record) {
             // part of it may be in the file, and the next entry would be glued on to it
@@ -710,21 +946,36 @@ impl Log {
         self.bytes += record.len() as u64;
         self.entries += entries;
 
+        // the mark is what followers may read, so it moves only for what the client will be told is written
         match self.policy {
             SyncPolicy::Every(_) if self.syncer.is_some() => {
+                self.mark.end.store(self.bytes, Ordering::Release);
                 self.dirty.store(true, Ordering::Release);
                 Ok(())
             }
             SyncPolicy::Group if self.shared.is_some() => {
                 if let Some(shared) = &self.shared {
-                    locked(&shared.state).appended += entries as u64;
+                    let mut state = locked(&shared.state);
+                    state.appended += entries as u64;
+                    state.bytes = self.bytes;
                     shared.work.notify_one();
                 }
                 Ok(())
             }
             _ => {
-                match self.file.sync_data() {
-                    Ok(()) => Ok(()),
+                #[cfg(test)]
+                let synced = if self.fail_sync {
+                    Err(io::Error::other("no space left on device"))
+                } else {
+                    self.file.sync_data()
+                };
+                #[cfg(not(test))]
+                let synced = self.file.sync_data();
+                match synced {
+                    Ok(()) => {
+                        self.mark.end.store(self.bytes, Ordering::Release);
+                        Ok(())
+                    }
                     Err(e) => Err(self.break_log(format!("cannot sync log: {}", e))),
                 }
             }
@@ -778,11 +1029,14 @@ impl Log {
         self.file = new_file;
         self.entries = count;
         self.bytes = bytes;
+        self.mark.generation.fetch_add(1, Ordering::AcqRel);
+        self.mark.end.store(bytes, Ordering::Release);
         self.dirty.store(false, Ordering::Release);
         self.syncer = start_syncer(&self.file, self.policy, &self.dirty, &self.sync_failed)?;
 
         if let Some(shared) = &self.shared {
             let mut state = locked(&shared.state);
+            state.bytes = bytes;
             if state.failed.is_none() {
                 state.durable = state.appended;
             }
@@ -961,13 +1215,24 @@ fn group_loop(file: File, shared: Arc<Shared>) {
             return;
         }
 
-        let target = state.appended;
+        let (target, bytes) = (state.appended, state.bytes);
+        #[cfg(test)]
+        let failing = state.fail_sync;
         drop(state);
+        #[cfg(test)]
+        let result = if failing {
+            Err(io::Error::other("no space left on device"))
+        } else {
+            file.sync_data()
+        };
+        #[cfg(not(test))]
         let result = file.sync_data();
 
         state = locked(&shared.state);
         match result {
             Ok(()) => {
+                // before `durable`, so whoever waited for this sync finds the followers able to read it
+                shared.mark.end.store(bytes, Ordering::Release);
                 state.durable = target;
             }
             Err(e) => {
@@ -1306,8 +1571,8 @@ mod tests {
     fn a_user_is_written_with_its_grants_and_reads_back_with_them() {
         let mut user = a_user(Role::Read);
         user.grants = vec![
-            Grant { db: String::from("shop"), role: Role::ReadWrite },
-            Grant { db: String::from("logs"), role: Role::Read },
+            Grant { db: String::from("shop"), collection: None, role: Role::ReadWrite },
+            Grant { db: String::from("logs"), collection: None, role: Role::Read },
             Grant::all(Role::Read)
         ];
         let bytes = (Entry::PutUser { name: String::from("alice"), user: user.clone() }).encode();
@@ -1325,7 +1590,49 @@ mod tests {
         let bytes = (Entry::PutUser { name: String::from("a"), user: user.clone() }).encode();
         assert!(Entry::decode(&bytes).is_err());
         for bad in ["", "a b", "admin"] {
-            user.grants = vec![Grant { db: bad.to_string(), role: Role::Read }];
+            user.grants = vec![
+                Grant { db: bad.to_string(), collection: None, role: Role::Read }
+            ];
+            let bytes = (Entry::PutUser { name: String::from("a"), user: user.clone() }).encode();
+            assert!(Entry::decode(&bytes).is_err(), "{:?}", bad);
+        }
+    }
+
+    fn scoped(db: &str, collection: &str, role: Role) -> Grant {
+        Grant { db: db.to_string(), collection: Some(collection.to_string()), role }
+    }
+
+    #[test]
+    fn a_user_with_a_collection_grant_is_written_in_a_new_form_and_reads_back_with_it() {
+        let mut user = a_user(Role::Read);
+        user.grants = vec![
+            Grant { db: String::from("shop"), collection: None, role: Role::Read },
+            scoped("shop", "orders", Role::ReadWrite),
+            scoped("logs", "app", Role::Read)
+        ];
+        let bytes = (Entry::PutUser { name: String::from("alice"), user: user.clone() }).encode();
+        assert_eq!(bytes[0], 23);
+        let Entry::PutUser { name, user: back } = Entry::decode(&bytes).unwrap() else {
+            panic!("not a user")
+        };
+        assert_eq!(name, "alice");
+        assert_eq!(back, user);
+
+        // without one, the form is the one older versions read
+        user.grants = vec![Grant::all(Role::Read)];
+        let bytes = (Entry::PutUser { name: String::from("alice"), user }).encode();
+        assert_eq!(bytes[0], 22);
+    }
+
+    #[test]
+    fn a_collection_grant_that_cannot_exist_is_refused_when_read() {
+        let mut user = a_user(Role::Read);
+        for bad in [
+            scoped("*", "orders", Role::Read),
+            scoped("shop", "orders", Role::Admin),
+            scoped("a b", "orders", Role::Read),
+        ] {
+            user.grants = vec![bad.clone()];
             let bytes = (Entry::PutUser { name: String::from("a"), user: user.clone() }).encode();
             assert!(Entry::decode(&bytes).is_err(), "{:?}", bad);
         }
@@ -1519,12 +1826,20 @@ mod tests {
 
     #[test]
     fn waiting_for_a_sync_that_never_comes_gives_up() {
-        let state = State { appended: 3, durable: 1, failed: None, stop: false };
+        let state = State {
+            appended: 3,
+            bytes: 8,
+            durable: 1,
+            failed: None,
+            stop: false,
+            fail_sync: false,
+        };
         let durable = Durable(
             Arc::new(Shared {
                 state: Mutex::new(state),
                 work: Condvar::new(),
                 synced: Condvar::new(),
+                mark: Arc::new(Mark::new(8)),
             })
         );
         assert!(durable.wait_for(1, Duration::from_millis(20)).is_ok());
@@ -1635,6 +1950,49 @@ mod tests {
     }
 
     #[test]
+    fn followers_are_not_given_a_write_whose_sync_failed() {
+        let path = temp("mark_sync");
+        let (mut log, _) = open(&path).unwrap();
+        log.append(&insert(1, "one")).unwrap();
+        let (_, synced) = log.mark().read();
+        assert_eq!(synced, fs::metadata(&path).unwrap().len());
+
+        log.fail_sync = true;
+        assert!(log.append(&insert(2, "two")).is_err());
+        assert_eq!(log.mark().read().1, synced);
+        assert!(log.healthy().is_err());
+        drop(log);
+        fs::remove_file(&path).unwrap();
+
+        let path = temp("mark_group_sync");
+        let (mut log, _) = Log::open_all(&path, SyncPolicy::Group).unwrap();
+        let durable = log.durable().unwrap();
+        log.append(&insert(1, "one")).unwrap();
+        durable.wait(1).unwrap();
+        let (_, synced) = log.mark().read();
+        assert_eq!(synced, fs::metadata(&path).unwrap().len());
+
+        durable.0.state.lock().unwrap().fail_sync = true;
+        log.append(&insert(2, "two")).unwrap();
+        assert!(durable.wait(2).is_err());
+        assert_eq!(log.mark().read().1, synced);
+        assert!(fs::metadata(&path).unwrap().len() > synced);
+        drop(log);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_rewrite_between_reading_the_end_and_the_generation_is_never_a_new_end_with_the_old_generation() {
+        let mark = Mark::new(100);
+        let (generation, end) = mark.read_with(|| {
+            mark.generation.fetch_add(1, Ordering::AcqRel);
+            mark.end.store(30, Ordering::Release);
+        });
+        assert!(generation == 1 || end == 100, "generation {} with end {}", generation, end);
+        assert_eq!(mark.read(), (1, 30));
+    }
+
+    #[test]
     fn a_failed_sync_for_group_commit_shuts_the_log() {
         let path = temp("group_sync");
         let (mut log, _) = Log::open_all(&path, SyncPolicy::Group).unwrap();
@@ -1688,6 +2046,197 @@ mod tests {
         drop(log);
         assert_eq!(numbers(&open(&path).unwrap().1), vec![0, 1]);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_group_is_one_record_that_reads_back_as_its_entries() {
+        let path = temp("group");
+        let (mut log, _) = open(&path).unwrap();
+        log.append(&insert(1, "a")).unwrap();
+        log.append_group(&[insert(2, "b"), insert(3, "c")]).unwrap();
+        log.append_group(&[]).unwrap();
+        log.append(&insert(4, "d")).unwrap();
+        assert_eq!(log.len(), 4);
+        drop(log);
+
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        let group = record_group(&[insert(2, "b"), insert(3, "c")]).unwrap();
+        let single = record(&insert(1, "a")).unwrap().len() * 2;
+        assert_eq!(size, MAGIC.len() + single + group.len());
+
+        let (log, entries) = open(&path).unwrap();
+        assert_eq!(numbers(&entries), vec![1, 2, 3, 4]);
+        assert_eq!(log.len(), 4);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_group_has_its_own_tag_and_old_tags_are_still_read() {
+        assert_eq!(group_payload(&[insert(1, "a")])[0], 30);
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&record(&insert(1, "a")).unwrap());
+        file.extend_from_slice(&record_group(&[insert(2, "b")]).unwrap());
+        file.extend_from_slice(&record(&insert(3, "c")).unwrap());
+        let (entries, whole) = read_all(&file).unwrap();
+        assert_eq!(numbers(&entries), vec![1, 2, 3]);
+        assert_eq!(whole, file.len());
+    }
+
+    #[test]
+    fn a_group_cut_at_any_byte_is_all_or_nothing() {
+        let path = temp("group_cut");
+        let first = record(&insert(0, "before")).unwrap();
+        let group = record_group(&[insert(1, "a"), insert(2, "é日"), insert(3, "c")]).unwrap();
+        let mut whole = MAGIC.to_vec();
+        whole.extend_from_slice(&first);
+        whole.extend_from_slice(&group);
+        let start = MAGIC.len() + first.len();
+
+        for cut in start..=whole.len() {
+            fs::write(&path, &whole[..cut]).unwrap();
+            let (mut log, entries) = open(&path).unwrap();
+            let expected = if cut == whole.len() { vec![0, 1, 2, 3] } else { vec![0] };
+            assert_eq!(numbers(&entries), expected, "cut at {} of {}", cut, whole.len());
+
+            log.append(&insert(99, "after")).unwrap();
+            drop(log);
+            let (_, again) = open(&path).unwrap();
+            assert_eq!(numbers(&again).last(), Some(&99), "cut at {}", cut);
+            assert_eq!(again.len(), expected.len() + 1, "cut at {}", cut);
+        }
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn every_flipped_bit_in_a_group_is_caught() {
+        let group = record_group(&[insert(1, "a"), insert(2, "b")]).unwrap();
+        let mut whole = MAGIC.to_vec();
+        whole.extend_from_slice(&record(&insert(0, "before")).unwrap());
+        let start = whole.len();
+        whole.extend_from_slice(&group);
+
+        for i in start..whole.len() {
+            for bit in 0..8 {
+                let mut bad = whole.clone();
+                bad[i] ^= 1 << bit;
+                // a flipped bit in the last record is either refused or, as a torn end, drops all of it
+                if let Ok((entries, kept)) = read_all(&bad) {
+                    let found = (numbers(&entries), kept);
+                    assert_eq!(found, (vec![0], start), "byte {} bit {}", i, bit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_inside_a_group_or_with_too_many_entries_is_refused() {
+        let inner = group_payload(&[insert(1, "a")]);
+        let mut nested = vec![GROUP];
+        put_u32(&mut nested, 1);
+        put_u32(&mut nested, inner.len() as u32);
+        nested.extend_from_slice(&inner);
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&raw_record(&nested));
+        assert!(read_all(&file).is_err());
+
+        let mut lying = vec![GROUP];
+        put_u32(&mut lying, 1_000_000);
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(&raw_record(&lying));
+        assert!(read_all(&file).is_err());
+    }
+
+    #[test]
+    fn records_are_read_back_whole_from_any_record_boundary() {
+        let path = temp("read_at");
+        let (mut log, _) = open(&path).unwrap();
+        log.append(&insert(1, "a")).unwrap();
+        log.append_group(&[insert(2, "b"), insert(3, "c")]).unwrap();
+        log.append(&insert(4, "d")).unwrap();
+        let (generation, end) = log.mark().read();
+        assert_eq!((generation, end), (0, fs::metadata(&path).unwrap().len()));
+
+        let mut file = File::open(&path).unwrap();
+        let all = read_records_at(&mut file, 8, end, 1 << 20).unwrap();
+        assert_eq!(all, fs::read(&path).unwrap()[8..]);
+        let records = decode_records(&all).unwrap();
+        assert_eq!(records.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 2, 1]);
+
+        // a small limit still gives whole records, at least one, and walking on from there gets all of it
+        let mut pos = 8;
+        let mut joined = Vec::new();
+        while pos < end {
+            let part = read_records_at(&mut file, pos, end, 10).unwrap();
+            assert!(!part.is_empty());
+            assert!(decode_records(&part).is_ok());
+            pos += part.len() as u64;
+            joined.extend(part);
+        }
+        assert_eq!(joined, all);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_record_cut_short_or_changed_is_not_decoded() {
+        let bytes = record_group(&[insert(1, "a"), insert(2, "b")]).unwrap();
+        for cut in 1..bytes.len() {
+            assert!(decode_records(&bytes[..cut]).is_err(), "cut at {}", cut);
+        }
+        for bit in 0..bytes.len() * 8 {
+            let mut flipped = bytes.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            assert!(decode_records(&flipped).is_err(), "bit {}", bit);
+        }
+        assert!(decode_records(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_checksum_before_a_position_tells_a_rewritten_log_from_the_same_one() {
+        let path = temp("checksum_before");
+        let (mut log, _) = open(&path).unwrap();
+        for n in 0..5 {
+            log.append(&insert(n, "same")).unwrap();
+        }
+        let (end, sum) = position(&path).unwrap();
+        assert_ne!(sum, 0);
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(checksum_before(&mut file, end).unwrap(), Some(sum));
+        assert_eq!(checksum_before(&mut file, 8).unwrap(), Some(0));
+        assert_eq!(checksum_before(&mut file, end + 100).unwrap(), None);
+        assert_eq!(checksum_before(&mut file, 9).unwrap(), None);
+
+        let before = log.mark().read();
+        log.compact((0..3).map(|n| insert(n, "fewer"))).unwrap();
+        let after = log.mark().read();
+        assert_eq!(after.0, before.0 + 1);
+        assert!(after.1 < end);
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(checksum_before(&mut file, end).unwrap(), None);
+        let (len, _) = position(&path).unwrap();
+        assert_eq!(len, after.1);
+        drop(log);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn raw_records_are_appended_as_they_are() {
+        let (from, to) = (temp("raw_from"), temp("raw_to"));
+        let (mut leader, _) = open(&from).unwrap();
+        leader.append(&insert(1, "a")).unwrap();
+        leader.append_group(&[insert(2, "b"), insert(3, "c")]).unwrap();
+        let (_, end) = leader.mark().read();
+        let bytes = read_records_at(&mut File::open(&from).unwrap(), 8, end, 1 << 20).unwrap();
+
+        let (mut replica, _) = open(&to).unwrap();
+        replica.append_raw(&bytes, 3).unwrap();
+        assert_eq!(replica.len(), 3);
+        assert_eq!(replica.mark().read().1, end);
+        drop((leader, replica));
+        assert_eq!(fs::read(&from).unwrap(), fs::read(&to).unwrap());
+        let (_, entries) = open(&to).unwrap();
+        assert_eq!(numbers(&entries), vec![1, 2, 3]);
+        fs::remove_file(&from).unwrap();
+        fs::remove_file(&to).unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@ use regex::Regex;
 
 use super::pattern;
 use crate::document::document::Document;
-use crate::document::value::Value;
+use crate::document::value::{ RegexValue, Value };
 use crate::error::Error;
 
 pub struct Filter<'a> {
@@ -42,7 +42,8 @@ enum Op<'a> {
     Not(Vec<Op<'a>>),
     Mod(i64, i64),
     Type(Vec<Kind>),
-    Regex(Arc<Regex>),
+    // a string that matches, or a stored regex that is the same one
+    Regex(Arc<Regex>, Value),
     All(&'a [Value]),
     Size(usize),
     ElemMatch(Element<'a>),
@@ -64,6 +65,7 @@ enum Kind {
     String,
     ObjectId,
     Date,
+    Regex,
     Array,
     Object,
 }
@@ -120,6 +122,7 @@ impl<'a> Condition<'a> {
     fn compile(condition: &'a Value) -> Result<Condition<'a>, Error> {
         match condition {
             Value::Document(ops) if is_ops(ops)? => Ok(Condition::Ops(compile_ops(ops)?)),
+            Value::Regex(re) => Ok(Condition::Ops(vec![regex_op(re, condition)?])),
             _ => Ok(Condition::Equals(condition)),
         }
     }
@@ -143,11 +146,12 @@ impl<'a> Element<'a> {
     pub fn by_value(condition: &'a Value) -> Result<Element<'a>, Error> {
         match condition {
             Value::Document(ops) if is_ops(ops)? => Ok(Element(Test::Ops(compile_ops(ops)?))),
+            Value::Regex(re) => Ok(Element(Test::Ops(vec![regex_op(re, condition)?]))),
             _ => Ok(Element(Test::Equals(condition))),
         }
     }
 
-    fn elem_match(cond: &'a Document) -> Result<Element<'a>, Error> {
+    pub fn elem_match(cond: &'a Document) -> Result<Element<'a>, Error> {
         if is_operator_doc(cond) && !cond.fields.keys().any(is_logical) {
             Ok(Element(Test::Ops(compile_ops(cond)?)))
         } else {
@@ -248,7 +252,8 @@ fn compile_ops(ops: &Document) -> Result<Vec<Op<'_>>, Error> {
             }
             ("$type", names) => Op::Type(type_kinds(names)?),
             ("$regex", Value::String(pattern)) => {
-                Op::Regex(pattern::compile(pattern, regex_options(ops)?)?)
+                let options = regex_options(ops)?;
+                Op::Regex(pattern::compile(pattern, options)?, pattern::stored(pattern, options)?)
             }
             ("$regex", _) => {
                 return Err(Error::invalid("$regex needs a string"));
@@ -275,6 +280,11 @@ fn compile_ops(ops: &Document) -> Result<Vec<Op<'_>>, Error> {
         out.push(op);
     }
     Ok(out)
+}
+
+// a regex as the value to look for is a pattern for strings, as in MongoDB
+fn regex_op(re: &RegexValue, value: &Value) -> Result<Op<'static>, Error> {
+    Ok(Op::Regex(pattern::compile(&re.pattern, &re.options)?, value.clone()))
 }
 
 fn compile_items(items: &[Value]) -> Result<Vec<Item<'_>>, Error> {
@@ -336,7 +346,7 @@ fn whole_part(value: &Value) -> Option<i64> {
     }
 }
 
-const TYPE_NAMES: [&str; 12] = [
+const TYPE_NAMES: [&str; 13] = [
     "null",
     "bool",
     "int",
@@ -347,6 +357,7 @@ const TYPE_NAMES: [&str; 12] = [
     "string",
     "objectId",
     "date",
+    "regex",
     "array",
     "object",
 ];
@@ -371,6 +382,7 @@ fn type_kind(value: &Value) -> Result<Kind, Error> {
                 "string" => Some(Kind::String),
                 "objectId" => Some(Kind::ObjectId),
                 "date" => Some(Kind::Date),
+                "regex" => Some(Kind::Regex),
                 "array" => Some(Kind::Array),
                 "object" => Some(Kind::Object),
                 _ => None,
@@ -383,6 +395,7 @@ fn type_kind(value: &Value) -> Result<Kind, Error> {
         Value::Int(8) => Some(Kind::Bool),
         Value::Int(9) => Some(Kind::Date),
         Value::Int(10) => Some(Kind::Null),
+        Value::Int(11) => Some(Kind::Regex),
         Value::Int(16 | 18) => Some(Kind::Int),
         Value::Int(19) => Some(Kind::Decimal),
         _ => None,
@@ -406,6 +419,7 @@ impl Kind {
             (Kind::Number, Value::Int(_) | Value::Float(_)) => true,
             (Kind::ObjectId, Value::ObjectId(_)) | (Kind::Array, Value::Array(_)) => true,
             (Kind::Date, Value::Date(_)) | (Kind::Object, Value::Document(_)) => true,
+            (Kind::Regex, Value::Regex(_)) => true,
             _ => false,
         }
     }
@@ -471,9 +485,12 @@ impl Op<'_> {
             Op::Type(kinds) => {
                 any_value(values, expand, |value| kinds.iter().any(|kind| kind.is(value)))
             }
-            Op::Regex(re) => {
+            Op::Regex(re, same) => {
                 any_value(values, expand, |value| {
-                    matches!(value, Value::String(text) if re.is_match(text))
+                    match value {
+                        Value::String(text) => re.is_match(text),
+                        other => other == same,
+                    }
                 })
             }
             // an empty list matches nothing, as in MongoDB
@@ -1269,6 +1286,42 @@ mod tests {
         assert!(!hit(doc, r#"{"none":{"$regex":""}}"#));
         assert!(!hit(doc, r#"{"missing":{"$regex":""}}"#));
         assert!(hit(doc, r#"{"name":{"$regex":""}}"#));
+    }
+
+    #[test]
+    fn a_stored_regex_is_matched_by_equality_and_by_regex_as_in_mongodb() {
+        let doc = r#"{"r":{"$regularExpression":{"pattern":"^ab","options":"i"}},"s":"abc","l":[{"$regularExpression":{"pattern":"x","options":""}}]}"#;
+        let re = |pattern: &str, options: &str| {
+            format!(
+                r#"{{"$regularExpression":{{"pattern":"{}","options":"{}"}}}}"#,
+                pattern,
+                options
+            )
+        };
+        // a regex to look for is a pattern for strings, and equal to the same stored regex
+        assert!(hit(doc, &format!(r#"{{"r":{}}}"#, re("^ab", "i"))));
+        assert!(hit(doc, &format!(r#"{{"r":{}}}"#, re("^ab", "ii"))));
+        assert!(!hit(doc, &format!(r#"{{"r":{}}}"#, re("^ab", ""))));
+        assert!(!hit(doc, &format!(r#"{{"r":{}}}"#, re("^abc", "i"))));
+        assert!(hit(doc, &format!(r#"{{"s":{}}}"#, re("^ab", ""))));
+        assert!(!hit(doc, &format!(r#"{{"s":{}}}"#, re("^b", ""))));
+        assert!(hit(doc, &format!(r#"{{"l":{}}}"#, re("x", ""))));
+        assert!(hit(doc, &format!(r#"{{"l":{{"$elemMatch":{{"$eq":{}}}}}}}"#, re("x", ""))));
+
+        assert!(hit(doc, r#"{"r":{"$regex":"^ab","$options":"i"}}"#));
+        assert!(!hit(doc, r#"{"r":{"$regex":"^ab"}}"#));
+        assert!(!hit(doc, r#"{"r":{"$regex":"ab","$options":"i"}}"#));
+        assert!(hit(doc, r#"{"s":{"$regex":"^ab"}}"#));
+        assert!(hit(doc, r#"{"l":{"$regex":"x"}}"#));
+
+        // $eq and $ne are plain equality, a pattern is not looked for in a string
+        assert!(!hit(doc, &format!(r#"{{"s":{{"$eq":{}}}}}"#, re("^ab", ""))));
+        assert!(hit(doc, &format!(r#"{{"r":{{"$eq":{}}}}}"#, re("^ab", "i"))));
+        assert!(hit(doc, &format!(r#"{{"r":{{"$ne":{}}}}}"#, re("zz", ""))));
+        assert!(hit(doc, r#"{"r":{"$type":"regex"}}"#));
+        assert!(hit(doc, r#"{"l":{"$type":11}}"#));
+        assert!(!hit(doc, r#"{"s":{"$type":"regex"}}"#));
+        assert!(matches(&json(doc), &json(&format!(r#"{{"r":{}}}"#, re("(", "")))).is_err());
     }
 
     #[test]

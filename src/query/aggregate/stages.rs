@@ -15,16 +15,16 @@ use crate::error::Error;
 use crate::query::find::{ Direction, FindOptions, key_cmp, sort_key };
 use crate::query::projection::Projection;
 
-static NULL: Value = Value::Null;
+pub(super) static NULL: Value = Value::Null;
 
-fn check_path(path: &str) -> Result<(), Error> {
+pub(super) fn check_path(path: &str) -> Result<(), Error> {
     if path.split('.').any(bad_field_name) {
         return Err(Error::invalid(format!("{:?} is not a field path", path)));
     }
     Ok(())
 }
 
-fn set(doc: &mut Document, path: &str, value: Value) -> Result<(), Error> {
+pub(super) fn set(doc: &mut Document, path: &str, value: Value) -> Result<(), Error> {
     if path.contains('.') {
         doc.set_path(path, value)
     } else {
@@ -33,7 +33,7 @@ fn set(doc: &mut Document, path: &str, value: Value) -> Result<(), Error> {
     }
 }
 
-fn text<'a>(stage: &str, spec: &'a Document, name: &str) -> Result<&'a str, Error> {
+pub(super) fn text<'a>(stage: &str, spec: &'a Document, name: &str) -> Result<&'a str, Error> {
     match spec.fields.get(name) {
         Some(Value::String(text)) if !text.is_empty() => Ok(text),
         _ => Err(Error::invalid(format!("{} needs {} as a string", stage, name))),
@@ -553,6 +553,10 @@ impl Lookup {
         Ok(lookup)
     }
 
+    pub fn from(&self) -> &str {
+        &self.from
+    }
+
     pub fn apply<'a>(&'a self, input: Docs<'a>, db: &'a Database) -> Docs<'a> {
         Box::new(Joining { input, spec: self, db, how: None })
     }
@@ -677,7 +681,7 @@ impl<'a> Iterator for Joining<'a> {
     }
 }
 
-fn join_values<'a>(doc: &'a Document, path: &str) -> Vec<&'a Value> {
+pub(super) fn join_values<'a>(doc: &'a Document, path: &str) -> Vec<&'a Value> {
     let mut values = Vec::new();
     for value in doc.resolve(path) {
         match value {
@@ -695,8 +699,22 @@ fn id_of(doc: &Document) -> &Value {
     doc.fields.get("_id").unwrap_or(&NULL)
 }
 
-fn by_id(a: &Document, b: &Document) -> Ordering {
+pub(super) fn by_id(a: &Document, b: &Document) -> Ordering {
     id_of(a).sort_cmp(id_of(b))
+}
+
+// stored documents have no names that start with $, and one in the filter would be read as an operator
+pub(super) fn in_filter(foreign: &str, values: &[&Value]) -> Document {
+    let candidates = values
+        .iter()
+        .filter(
+            |value|
+                !matches!(value, Value::Document(doc) if doc.fields.keys().any(|name| name.starts_with('$')))
+        )
+        .map(|value| (*value).clone())
+        .collect();
+    let in_list = Document::from_pairs(vec![("$in", Value::Array(candidates))]);
+    Document::from_pairs(vec![(foreign, Value::Document(in_list))])
 }
 
 fn find_in(
@@ -707,17 +725,7 @@ fn find_in(
     let Some(other) = other else {
         return Ok(Vec::new());
     };
-    // stored documents have no names that start with $, and one in the filter would be read as an operator
-    let candidates = values
-        .iter()
-        .filter(
-            |value|
-                !matches!(value, Value::Document(doc) if doc.fields.keys().any(|name| name.starts_with('$')))
-        )
-        .map(|value| (*value).clone())
-        .collect();
-    let in_list = Document::from_pairs(vec![("$in", Value::Array(candidates))]);
-    let filter = Document::from_pairs(vec![(foreign, Value::Document(in_list))]);
+    let filter = in_filter(foreign, values);
     let mut found = other.find(&filter, &FindOptions::default())?;
     found.sort_by(|a, b| by_id(a, b));
     Ok(

@@ -21,7 +21,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document, Error> {
 pub fn encode(doc: &Document) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&[0u8; 4]);
-    put_document(&mut out, doc);
+    put_document(&mut out, doc, true);
     let len = (out.len() - 4) as u32;
     out[..4].copy_from_slice(&len.to_le_bytes());
     out
@@ -30,6 +30,7 @@ pub fn encode(doc: &Document) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::object_id::ObjectId;
     use crate::document::value::Value;
 
     fn doc(name: &str, value: Value) -> Document {
@@ -100,6 +101,72 @@ mod tests {
             value = Value::Array(vec![value]);
         }
         assert_eq!(code(decode(&encode(&doc("a", value))[4..])), "limit");
+    }
+
+    #[test]
+    fn fields_go_out_in_the_order_of_their_names_like_in_json() {
+        for size in [5usize, 24, 25, 60] {
+            let pairs = |names: Vec<usize>| {
+                let fields = names
+                    .into_iter()
+                    .map(|i| (format!("k{:02}", i), Value::Int(i as i64)))
+                    .collect::<Vec<_>>();
+                let inner = Document::from_pairs(
+                    fields
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.clone()))
+                        .collect()
+                );
+                doc("list", Value::Array(vec![Value::Document(inner)]))
+            };
+            let forward = encode(&pairs((0..size).collect()));
+            let backward = encode(&pairs((0..size).rev().collect()));
+            assert!(forward == backward, "{} fields", size);
+        }
+    }
+
+    #[test]
+    fn a_plain_date_or_id_document_is_a_date_or_id_like_in_json() {
+        let hex = "0123456789abcdef01234567";
+        let id = Value::Document(doc("$oid", Value::String(hex.to_string())));
+        let date = Value::Document(doc("$date", Value::Int(5)));
+        let nested = Value::Array(vec![Value::Document(doc("$date", Value::Int(6)))]);
+        let body = Document::from_pairs(vec![("id", id), ("when", date), ("list", nested)]);
+        let got = decode(&encode(&body)[4..]).unwrap();
+        assert!(got.fields["id"] == Value::ObjectId(ObjectId::from_hex(hex).unwrap()));
+        assert!(got.fields["when"] == Value::Date(5));
+        assert!(got.fields["list"] == Value::Array(vec![Value::Date(6)]));
+    }
+
+    #[test]
+    fn a_regex_document_is_a_regex_on_the_wire_too() {
+        let inner = Document::from_pairs(
+            vec![
+                ("pattern", Value::String(String::from("^a"))),
+                ("options", Value::String(String::from("i")))
+            ]
+        );
+        let re = Value::Document(doc("$regularExpression", Value::Document(inner)));
+        let body = Document::from_pairs(vec![("re", re)]);
+        let got = decode(&encode(&body)[4..]).unwrap();
+        assert!(got.fields["re"] == Value::regex("^a", "i").unwrap());
+        let again = decode(&encode(&got)[4..]).unwrap();
+        assert!(again.fields["re"] == got.fields["re"]);
+    }
+
+    #[test]
+    fn other_documents_with_such_a_key_stay_documents() {
+        let two = Document::from_pairs(vec![("$date", Value::Int(5)), ("x", Value::Int(1))]);
+        for odd in [
+            doc("$date", Value::String(String::from("x"))),
+            doc("$oid", Value::String(String::from("nope"))),
+            doc("$date", Value::Float(1.5)),
+            two,
+        ] {
+            let body = doc("a", Value::Document(odd));
+            let got = decode(&encode(&body)[4..]).unwrap();
+            assert!(got == body);
+        }
     }
 
     // cargo test --release codec_bench -- --ignored --nocapture

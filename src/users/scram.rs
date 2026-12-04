@@ -138,6 +138,11 @@ impl Exchange {
         &self.name
     }
 
+    // changes with every new password, since each one gets a new salt
+    pub fn stored_key(&self) -> [u8; 32] {
+        self.stored_key
+    }
+
     // the client's last message, "c=biws,r=<nonce>,p=<proof>". Gives the grants and the server's "v=<signature>"
     pub fn finish(self, client_final: &str) -> Result<(Vec<Grant>, String), Error> {
         let failed = || Error::unauthorized("authentication failed");
@@ -222,7 +227,14 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
+// the client's first message, for a server that logs in to another one
+pub fn client_first(name: &str) -> Result<String, Error> {
+    let mut nonce = [0u8; NONCE_LEN];
+    random(&mut nonce)?;
+    Ok(format!("n,,n={},r={}", name, base64(&nonce)))
+}
+
+// the last message, and the signature the server has to answer with
 pub fn client_final(password: &str, client_first: &str, server_first: &str) -> (String, String) {
     let bare = client_first.strip_prefix("n,,").unwrap();
     let field = |key: &str| {

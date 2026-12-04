@@ -323,7 +323,31 @@ fn walk_value(
     }
 }
 
-fn first_match(
+// `$` needs a condition on the array in the filter, checked before any document is read
+pub fn check_first(filter: &Document, array_path: &str) -> Result<(), Error> {
+    if !mentions(filter, array_path) {
+        return Err(
+            Error::invalid(
+                format!("the positional $ needs a condition on {} in the filter", array_path)
+            )
+        );
+    }
+    first_match(filter, array_path, &[]).map(|_| ())
+}
+
+fn mentions(filter: &Document, path: &str) -> bool {
+    filter.fields
+        .iter()
+        .any(|(key, condition)| {
+            if key == "$and" {
+                matches!(condition, Value::Array(subs) if subs.iter().any(|sub| matches!(sub, Value::Document(sub) if mentions(sub, path))))
+            } else {
+                key == path || key.strip_prefix(path).is_some_and(|rest| rest.starts_with('.'))
+            }
+        })
+}
+
+pub fn first_match(
     filter: &Document,
     array_path: &str,
     items: &[Value]

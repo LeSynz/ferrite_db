@@ -1,7 +1,7 @@
 use std::net::{ TcpListener, ToSocketAddrs };
 use std::path::{ Path, PathBuf };
 use std::process;
-use std::sync::Arc;
+use std::sync::{ Arc, RwLock };
 #[cfg(unix)]
 use std::sync::atomic::{ AtomicI32, Ordering };
 #[cfg(unix)]
@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::engine::databases::{ Databases, USERS_LOG };
 use crate::engine::{ memory, migrate };
+use crate::replication::{ Status, follower };
 use crate::server::{ auth, tls };
 use crate::storage::log::{ self, SyncPolicy };
 use crate::users::store::UserStore;
@@ -19,6 +20,7 @@ mod engine;
 mod error;
 mod protocol;
 mod query;
+mod replication;
 mod server;
 mod storage;
 mod users;
@@ -65,6 +67,61 @@ fn sync_logs_on_signal(databases: Arc<Databases>, users_log: PathBuf) {
 
 #[cfg(not(unix))]
 fn sync_logs_on_signal(_databases: Arc<Databases>, _users_log: PathBuf) {}
+
+fn env_text(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(text) => Some(text),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            eprintln!("{} is not valid text", name);
+            process::exit(1);
+        }
+    }
+}
+
+// FERRITE_REPLICATE_FROM makes this server a follower. The rest is how it logs in to the leader
+fn follower_config() -> Option<follower::Config> {
+    let leader = env_text("FERRITE_REPLICATE_FROM")?;
+    let token = env_text("FERRITE_REPLICATE_TOKEN");
+    let login = match (env_text("FERRITE_REPLICATE_USER"), env_text("FERRITE_REPLICATE_PASSWORD")) {
+        (Some(user), Some(password)) => Some((user, password)),
+        (None, None) => None,
+        _ => {
+            eprintln!("FERRITE_REPLICATE_USER and FERRITE_REPLICATE_PASSWORD have to be set together");
+            process::exit(1);
+        }
+    };
+    if token.is_some() && login.is_some() {
+        eprintln!("give FERRITE_REPLICATE_TOKEN or a user and password, not both");
+        process::exit(1);
+    }
+    if !leader.contains(':') {
+        eprintln!("FERRITE_REPLICATE_FROM is host:port");
+        process::exit(1);
+    }
+
+    let ca = std::env::var_os("FERRITE_REPLICATE_TLS_CA");
+    let cert = std::env::var_os("FERRITE_REPLICATE_TLS_CERT");
+    let key = std::env::var_os("FERRITE_REPLICATE_TLS_KEY");
+    let tls = match (ca, cert, key) {
+        (Some(ca), Some(cert), Some(key)) =>
+            Some((ca, Some((cert, key)))),
+        (Some(ca), None, None) => Some((ca, None)),
+        (None, None, None) => None,
+        _ => {
+            eprintln!("FERRITE_REPLICATE_TLS_CERT and _KEY go together and need FERRITE_REPLICATE_TLS_CA");
+            process::exit(1);
+        }
+    };
+    let tls = tls.map(|(ca, identity)| {
+        let identity = identity.as_ref().map(|(cert, key)| (Path::new(cert), Path::new(key)));
+        tls::client_config(Path::new(&ca), identity).unwrap_or_else(|e| {
+            eprintln!("{}", e);
+            process::exit(1);
+        })
+    });
+    Some(follower::Config { leader, token, login, tls })
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -206,7 +263,13 @@ fn main() {
             process::exit(1);
         }
     }
-    let databases = Databases::open(&data, policy).unwrap_or_else(|e| {
+    let replicate = follower_config();
+    let opened = if replicate.is_some() {
+        Databases::open_replica(&data, policy)
+    } else {
+        Databases::open(&data, policy)
+    };
+    let databases = opened.unwrap_or_else(|e| {
         eprintln!("{}", e);
         process::exit(1);
     });
@@ -216,6 +279,7 @@ fn main() {
         process::exit(1);
     });
     let databases = Arc::new(databases);
+    let users = Arc::new(RwLock::new(users));
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("cannot listen on {}: {}", addr, e);
         process::exit(1);
@@ -240,13 +304,22 @@ fn main() {
         },
         if token.is_some() {
             " (token required)"
-        } else if users.auth_required() {
+        } else if users.read().is_ok_and(|users| users.auth_required()) {
             " (login required)"
         } else {
             ""
         }
     );
-    server::serve_with(listener, databases, users, server::Limits::default(), token, tls);
+    let status = match &replicate {
+        Some(config) => Status::follower(&config.leader),
+        None => Status::leader(),
+    };
+    let status = Arc::new(status);
+    if let Some(config) = replicate {
+        println!("read only, following {}", config.leader);
+        follower::spawn(config, databases.clone(), users.clone(), status.clone());
+    }
+    server::serve(listener, databases, users, server::Limits::default(), token, tls, status);
 }
 
 // checks the name as given, since that is what gets bound

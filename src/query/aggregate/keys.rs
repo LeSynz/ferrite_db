@@ -58,6 +58,7 @@ pub fn cost(value: &Value) -> usize {
             Value::String(text) => text.len() + ALLOCATION,
             Value::Array(items) => items.iter().map(cost).sum::<usize>() + ALLOCATION,
             Value::Document(doc) => document_cost(doc),
+            Value::Regex(re) => re.pattern.len() + re.options.len() + 2 * ALLOCATION,
             _ => 0,
         })
 }
@@ -97,6 +98,12 @@ pub fn encode_key(value: &Value, out: &mut Vec<u8>) {
         Value::Date(ms) => {
             out.push(6);
             out.extend(ms.to_le_bytes());
+        }
+        Value::Regex(re) => {
+            out.push(9);
+            out.extend((re.pattern.len() as u64).to_le_bytes());
+            out.extend(re.pattern.as_bytes());
+            out.extend(re.options.as_bytes());
         }
         Value::Array(items) => {
             out.push(7);

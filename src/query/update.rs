@@ -579,8 +579,25 @@ fn rename(doc: &mut Document, name: &str, target: &Value) -> Result<(), Error> {
         return Err(Error::invalid("$rename needs a string"));
     };
     match take(doc, name)? {
+        Some(_) if through_array(doc, new) =>
+            Err(
+                Error::invalid(
+                    format!("cannot $rename {} to {}, {} goes through an array", name, new, new)
+                )
+            ),
         Some(value) => doc.set_path(new, value),
         None => Ok(()),
+    }
+}
+
+fn through_array(doc: &Document, path: &str) -> bool {
+    let Some((first, rest)) = path.split_once('.') else {
+        return false;
+    };
+    match doc.fields.get(first) {
+        Some(Value::Array(_)) => true,
+        Some(Value::Document(inner)) => through_array(inner, rest),
+        _ => false,
     }
 }
 
@@ -1285,6 +1302,28 @@ mod tests {
             assert!(refused(r#"{"a":1,"b":2}"#, change), "{}", change);
         }
         assert!(refused(r#"{"a":[{"x":1}]}"#, r#"{"$rename":{"a.x":"b"}}"#));
+        for (doc, change, wanted) in [
+            (
+                r#"{"a":[{"x":1}]}"#,
+                r#"{"$rename":{"a.x":"b"}}"#,
+                "cannot $rename a.x, it goes through an array",
+            ),
+            (
+                r#"{"a":1,"b":[1]}"#,
+                r#"{"$rename":{"a":"b.c"}}"#,
+                "cannot $rename a to b.c, b.c goes through an array",
+            ),
+            (
+                r#"{"a":{"x":1},"b":{"c":[{"y":1}]}}"#,
+                r#"{"$rename":{"a.x":"b.c.y"}}"#,
+                "cannot $rename a.x to b.c.y, b.c.y goes through an array",
+            ),
+        ] {
+            let mut doc = json(doc);
+            let err = apply_update(&mut doc, &json(change)).unwrap_err();
+            assert_eq!(err.to_string(), wanted);
+        }
+        assert_eq!(after(r#"{"b":[1]}"#, r#"{"$rename":{"zzz":"b.y"}}"#), r#"{"b":[1]}"#);
         assert!(refused(r#"{"a":1,"b":2}"#, r#"{"$rename":{"a":"b.c"}}"#));
         assert_eq!(after(r#"{"a":{"b":1}}"#, r#"{"$rename":{"zzz.b":"c"}}"#), r#"{"a":{"b":1}}"#);
     }

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{ Path, PathBuf };
 use std::sync::Arc;
 use std::sync::atomic::{ AtomicU64, Ordering };
 
 use super::{ check_name, Grant, User };
 use crate::error::Error;
-use crate::storage::log::{ Entry, Log, SyncPolicy };
+use crate::storage::log::{ self, Entry, Log, Mark, SyncPolicy };
 
 const COMPACT_MIN: usize = 1000;
 
@@ -13,6 +13,7 @@ const COMPACT_MIN: usize = 1000;
 pub struct UserStore {
     users: HashMap<String, User>,
     log: Option<Log>,
+    path: Option<PathBuf>,
     compact_min: usize,
     // once there has been a user there is a login for good, even if the users are gone
     auth_seen: bool,
@@ -24,6 +25,7 @@ impl UserStore {
         UserStore {
             users: HashMap::new(),
             log: None,
+            path: None,
             compact_min: COMPACT_MIN,
             auth_seen: false,
             generation: Arc::new(AtomicU64::new(0)),
@@ -44,7 +46,39 @@ impl UserStore {
                 })
         })?;
         store.log = Some(log);
+        store.path = Some(path.to_path_buf());
         Ok(store)
+    }
+
+    pub fn mark(&self) -> Option<Arc<Mark>> {
+        self.log.as_ref().map(Log::mark)
+    }
+
+    // log records from a leader, applied and then appended as they came. Users are not changed by hand on a replica
+    pub fn apply_raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let records = log::decode_records(bytes)?;
+        let count = records.iter().map(Vec::len).sum();
+        for entry in records.into_iter().flatten() {
+            self.apply(entry)?;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        match &mut self.log {
+            Some(log) => log.append_raw(bytes, count),
+            None => Ok(()),
+        }
+    }
+
+    // an empty users log again, for when the leader rewrote its own
+    pub fn reset(&mut self) -> Result<(), Error> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        self.log = None;
+        log::remove(&path)?;
+        self.log = Some(Log::open(&path, SyncPolicy::Always, |_| Ok(()))?);
+        self.users.clear();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn apply(&mut self, entry: Entry) -> Result<(), Error> {
@@ -195,6 +229,10 @@ mod tests {
 
     fn user(role: Role) -> User {
         User::new("a long enough password", role).unwrap()
+    }
+
+    fn shop_grant(role: Role) -> Grant {
+        Grant { db: String::from("shop"), collection: None, role }
     }
 
     fn star(role: Role) -> Option<Vec<Grant>> {
@@ -438,21 +476,21 @@ mod tests {
         fs::write(&path, OLD).unwrap();
         {
             let mut users = UserStore::open(&path).unwrap();
-            let grants = vec![Grant { db: String::from("shop"), role: Role::Read }];
+            let grants = vec![shop_grant(Role::Read)];
             users.update_user("reader", None, Some(grants)).unwrap();
         }
         assert_eq!(ops(&path), vec![6, 6, 6, 6, 6, 7, 22]);
         let users = UserStore::open(&path).unwrap();
         let reader = login(&users, "reader", "reader password").unwrap();
-        assert_eq!(reader, vec![Grant { db: String::from("shop"), role: Role::Read }]);
+        assert_eq!(reader, vec![shop_grant(Role::Read)]);
         fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn grants_are_made_changed_and_kept_through_a_restart_and_a_compaction() {
         let path = temp_log("grants");
-        let shop = |role| Grant { db: String::from("shop"), role };
-        let logs = |role| Grant { db: String::from("logs"), role };
+        let shop = |role| Grant { db: String::from("shop"), collection: None, role };
+        let logs = |role| Grant { db: String::from("logs"), collection: None, role };
         {
             let mut users = UserStore::open(&path).unwrap();
             users.create_user("boss", user(Role::Admin)).unwrap();
@@ -497,22 +535,116 @@ mod tests {
         let mut users = UserStore::new();
         let on_shop = User::with_grants(
             "a long enough password",
-            vec![Grant { db: String::from("shop"), role: Role::Admin }]
+            vec![shop_grant(Role::Admin)]
         ).unwrap();
         assert!(users.create_user("shopkeeper", on_shop).is_err());
         users.create_user("boss", user(Role::Admin)).unwrap();
         let on_shop = User::with_grants(
             "a long enough password",
-            vec![Grant { db: String::from("shop"), role: Role::Admin }]
+            vec![shop_grant(Role::Admin)]
         ).unwrap();
         users.create_user("shopkeeper", on_shop).unwrap();
 
         assert!(users.drop_user("boss").is_err());
-        let only_shop = vec![Grant { db: String::from("shop"), role: Role::Admin }];
+        let only_shop = vec![shop_grant(Role::Admin)];
         assert!(users.update_user("boss", None, Some(only_shop)).is_err());
         users.update_user("shopkeeper", None, star(Role::Admin)).unwrap();
-        let only_read = vec![Grant { db: String::from("shop"), role: Role::Read }];
+        let only_read = vec![shop_grant(Role::Read)];
         users.update_user("boss", None, Some(only_read)).unwrap();
         assert!(users.drop_user("shopkeeper").is_err());
+    }
+
+    // written by 0.6.0: grants on databases (op 22), and a user dropped after
+    const BEFORE_COLLECTIONS: &[u8] = include_bytes!("fixtures/grants_users.bin");
+
+    #[test]
+    fn a_users_log_from_before_collection_grants_still_loads_and_logs_in() {
+        let path = temp_log("before_collections");
+        fs::write(&path, BEFORE_COLLECTIONS).unwrap();
+        assert_eq!(ops(&path), vec![22, 22, 22, 22, 7]);
+
+        let users = UserStore::open(&path).unwrap();
+        let shop = |role| Grant { db: String::from("shop"), collection: None, role };
+        let logs = |role| Grant { db: String::from("logs"), collection: None, role };
+        let listed: Vec<_> = users
+            .users()
+            .into_iter()
+            .map(|(name, grants)| (name, grants.to_vec()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("auditor", vec![shop(Role::Read), logs(Role::Read)]),
+                ("boss", vec![Grant::all(Role::Admin)]),
+                ("shopper", vec![shop(Role::ReadWrite)])
+            ]
+        );
+        for (name, _) in &listed {
+            assert!(login(&users, name, &format!("{} password", name)).is_some(), "{}", name);
+            assert_eq!(login(&users, name, "not the password"), None, "{}", name);
+        }
+        assert_eq!(login(&users, "gone", "gone password"), None);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_log_with_no_collection_grants_is_still_written_in_the_form_older_versions_read() {
+        let path = temp_log("still_op_22");
+        fs::write(&path, BEFORE_COLLECTIONS).unwrap();
+        let mut users = UserStore::open(&path).unwrap();
+        users.compact();
+        let own = vec![Grant::all(Role::Read)];
+        let new = User::with_grants("a long enough password", own).unwrap();
+        users.create_user("new", new).unwrap();
+        drop(users);
+        assert_eq!(ops(&path), vec![22, 22, 22, 22]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn collection_grants_are_made_changed_and_kept_through_a_restart_and_a_compaction() {
+        let path = temp_log("collection_grants");
+        let on = |db: &str, collection: &str, role| Grant {
+            db: db.to_string(),
+            collection: Some(collection.to_string()),
+            role,
+        };
+        let shop = shop_grant(Role::Read);
+        let make = |grants| User::with_grants("a long enough password", grants).unwrap();
+        {
+            let mut users = UserStore::open(&path).unwrap();
+            users.create_user("boss", user(Role::Admin)).unwrap();
+            let amy = make(vec![shop.clone(), on("shop", "orders", Role::ReadWrite)]);
+            users.create_user("amy", amy).unwrap();
+            users.create_user("bea", make(vec![on("logs", "app", Role::Read)])).unwrap();
+            let both = vec![on("logs", "app", Role::Read), on("logs", "web", Role::Read)];
+            users.update_user("bea", None, Some(both)).unwrap();
+        }
+        let check = |users: &UserStore| {
+            let listed: Vec<_> = users
+                .users()
+                .into_iter()
+                .map(|(n, g)| (n, g.to_vec()))
+                .collect();
+            assert_eq!(
+                listed,
+                vec![
+                    ("amy", vec![shop.clone(), on("shop", "orders", Role::ReadWrite)]),
+                    ("bea", vec![on("logs", "app", Role::Read), on("logs", "web", Role::Read)]),
+                    ("boss", vec![Grant::all(Role::Admin)])
+                ]
+            );
+        };
+        let mut users = UserStore::open(&path).unwrap();
+        check(&users);
+        assert!(login(&users, "amy", "a long enough password").is_some());
+        users.compact();
+        drop(users);
+        // a user with no collection grant is still written the way older versions read
+        let mut written = ops(&path);
+        written.sort();
+        assert_eq!(written, vec![22, 23, 23]);
+        check(&UserStore::open(&path).unwrap());
+        fs::remove_file(&path).unwrap();
     }
 }

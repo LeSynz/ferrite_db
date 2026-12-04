@@ -31,7 +31,7 @@ enum Kind {
     Count,
 }
 
-enum State {
+pub(super) enum State {
     Sum(Num),
     Avg(Num, i64),
     Best(Option<Value>, bool),
@@ -51,17 +51,53 @@ impl Group {
         let Some(id) = spec.fields.get("_id") else {
             return Err(Error::invalid("$group needs an _id, null to put everything in one group"));
         };
-        let mut fields = Vec::new();
-        for (name, accumulator) in &spec.fields {
-            if name == "_id" {
-                continue;
+        Ok(Group { id: Expr::compile(id)?, fields: accumulators(spec)? })
+    }
+
+    // the output of $bucket and $bucketAuto, which have no _id of their own and count by default
+    pub fn output(spec: Option<&Value>) -> Result<Group, Error> {
+        let fields = match spec {
+            None => {
+                let one = Accumulator { kind: Kind::Sum, expr: Expr::Literal(Value::Int(1)) };
+                vec![(String::from("count"), one)]
             }
-            if name.is_empty() || name.contains('.') || name.starts_with('$') {
-                return Err(Error::invalid(format!("{:?} is not allowed as a field name", name)));
+            Some(Value::Document(spec)) if !spec.fields.contains_key("_id") => accumulators(spec)?,
+            Some(_) => {
+                return Err(Error::invalid("output takes a document of accumulators, with no _id"));
             }
-            fields.push((name.to_string(), accumulator_from(name, accumulator)?));
+        };
+        Ok(Group { id: Expr::Literal(Value::Null), fields })
+    }
+
+    pub(super) fn start(&self, budget: &mut Budget) -> Result<Vec<State>, Error> {
+        budget.charge(GROUP_SIZE * (1 + self.fields.len()))?;
+        Ok(
+            self.fields
+                .iter()
+                .map(|(_, accumulator)| State::new(accumulator.kind))
+                .collect()
+        )
+    }
+
+    pub(super) fn add(
+        &self,
+        states: &mut [State],
+        doc: &Document,
+        budget: &mut Budget
+    ) -> Result<(), Error> {
+        for ((_, accumulator), state) in self.fields.iter().zip(states) {
+            state.add(accumulator.expr.get(doc)?, budget)?;
         }
-        Ok(Group { id: Expr::compile(id)?, fields })
+        Ok(())
+    }
+
+    pub(super) fn finish(&self, id: Value, states: Vec<State>) -> Result<Document, Error> {
+        let mut doc = Document::new();
+        doc.fields.insert("_id", id);
+        for ((name, _), state) in self.fields.iter().zip(states) {
+            doc.fields.insert(name.as_str(), state.finish()?);
+        }
+        Ok(doc)
     }
 
     pub fn counting(id: &Value) -> Result<Group, Error> {
@@ -109,6 +145,20 @@ impl Group {
         }
         Ok(out)
     }
+}
+
+fn accumulators(spec: &Document) -> Result<Vec<(String, Accumulator)>, Error> {
+    let mut fields = Vec::new();
+    for (name, accumulator) in &spec.fields {
+        if name == "_id" {
+            continue;
+        }
+        if name.is_empty() || name.contains('.') || name.starts_with('$') {
+            return Err(Error::invalid(format!("{:?} is not allowed as a field name", name)));
+        }
+        fields.push((name.to_string(), accumulator_from(name, accumulator)?));
+    }
+    Ok(fields)
 }
 
 fn accumulator_from(name: &str, spec: &Value) -> Result<Accumulator, Error> {

@@ -17,6 +17,7 @@ pub struct Keys {
 }
 
 // fields encoded one after another, so the key sorts the way the values do
+#[derive(Clone)]
 pub struct Compound {
     fields: Vec<String>,
     unique: bool,
@@ -145,7 +146,7 @@ impl Compound {
                 Value::Document(ops) if is_operator_doc(ops) => {
                     return self.ranged(prefix, fixed, ops);
                 }
-                Value::Document(_) | Value::Array(_) => {
+                Value::Document(_) | Value::Array(_) | Value::Regex(_) => {
                     break;
                 }
                 value => {
@@ -352,6 +353,11 @@ fn put(out: &mut Vec<u8>, value: &Value, exact: bool) {
         Value::Date(ms) => {
             out.push(7);
             out.extend_from_slice(&((*ms as u64) ^ (1 << 63)).to_be_bytes());
+        }
+        Value::Regex(re) => {
+            out.push(8);
+            put_text(out, &re.pattern);
+            put_text(out, &re.options);
         }
     }
 }

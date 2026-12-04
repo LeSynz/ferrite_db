@@ -1,6 +1,6 @@
 use crate::document::document::Document;
 use crate::document::fields::Fields;
-use crate::document::json::{ MAX_DEPTH, MAX_VALUES };
+use crate::document::json::{ object_id_or_document, MAX_DEPTH, MAX_VALUES };
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::error::Error;
@@ -15,6 +15,7 @@ const ID: u8 = 6;
 const ARRAY: u8 = 7;
 const DOCUMENT: u8 = 8;
 const DATE: u8 = 9;
+const REGEX: u8 = 10;
 
 const PREALLOCATE: usize = 1024;
 
@@ -32,15 +33,23 @@ pub fn put_id(out: &mut Vec<u8>, id: &ObjectId) {
     out.extend_from_slice(id.as_bytes());
 }
 
-pub fn put_document(out: &mut Vec<u8>, doc: &Document) {
+// the log keeps the order fields were added in, the wire writes them by name like JSON does
+pub fn put_document(out: &mut Vec<u8>, doc: &Document, by_name: bool) {
     put_u32(out, doc.fields.len() as u32);
-    for (name, value) in &doc.fields {
-        put_string(out, name);
-        put_value(out, value);
+    if by_name {
+        doc.fields.for_each_by_name(|name, value| {
+            put_string(out, name);
+            put_value(out, value, true);
+        });
+    } else {
+        for (name, value) in &doc.fields {
+            put_string(out, name);
+            put_value(out, value, false);
+        }
     }
 }
 
-pub fn put_value(out: &mut Vec<u8>, value: &Value) {
+pub fn put_value(out: &mut Vec<u8>, value: &Value, by_name: bool) {
     match value {
         Value::Null => out.push(NULL),
         Value::Bool(false) => out.push(FALSE),
@@ -65,16 +74,21 @@ pub fn put_value(out: &mut Vec<u8>, value: &Value) {
             out.push(DATE);
             out.extend_from_slice(&ms.to_le_bytes());
         }
+        Value::Regex(re) => {
+            out.push(REGEX);
+            put_string(out, &re.pattern);
+            put_string(out, &re.options);
+        }
         Value::Array(items) => {
             out.push(ARRAY);
             put_u32(out, items.len() as u32);
             for item in items {
-                put_value(out, item);
+                put_value(out, item, by_name);
             }
         }
         Value::Document(doc) => {
             out.push(DOCUMENT);
-            put_document(out, doc);
+            put_document(out, doc, by_name);
         }
     }
 }
@@ -83,17 +97,17 @@ pub struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
     budget: usize,
-    finite: bool,
+    wire: bool,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, pos: 0, budget: usize::MAX, finite: false }
+        Reader { bytes, pos: 0, budget: usize::MAX, wire: false }
     }
 
     // for bytes from a client: the limits JSON has, at most MAX_VALUES values and no NaN or infinity
     pub fn for_wire(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, pos: 0, budget: MAX_VALUES, finite: true }
+        Reader { bytes, pos: 0, budget: MAX_VALUES, wire: true }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
@@ -178,7 +192,7 @@ impl<'a> Reader<'a> {
             FLOAT => {
                 let bytes = self.take(8)?;
                 let n = f64::from_le_bytes(bytes.try_into().unwrap());
-                if self.finite && !n.is_finite() {
+                if self.wire && !n.is_finite() {
                     return Err(Error::bad_request("a number can't be NaN or infinity"));
                 }
                 Ok(Value::Float(n))
@@ -188,6 +202,14 @@ impl<'a> Reader<'a> {
             DATE => {
                 let bytes = self.take(8)?;
                 Ok(Value::Date(i64::from_le_bytes(bytes.try_into().unwrap())))
+            }
+            REGEX => {
+                let pattern = self.string()?;
+                let options = self.string()?;
+                match Value::regex(&pattern, &options) {
+                    Some(regex) => Ok(regex),
+                    None => Err(Error::storage("a regex has options besides i, m, s and x")),
+                }
             }
             ARRAY => {
                 if depth + 1 > MAX_DEPTH {
@@ -200,7 +222,13 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Value::Array(items))
             }
-            DOCUMENT => Ok(Value::Document(self.document_at(depth + 1)?)),
+            DOCUMENT => {
+                let doc = self.document_at(depth + 1)?;
+                if self.wire {
+                    return Ok(object_id_or_document(doc));
+                }
+                Ok(Value::Document(doc))
+            }
             tag => Err(Error::storage(format!("unknown value type {}", tag))),
         }
     }
@@ -223,7 +251,7 @@ mod tests {
 
     fn write(doc: &Document) -> Vec<u8> {
         let mut out = Vec::new();
-        put_document(&mut out, doc);
+        put_document(&mut out, doc, false);
         out
     }
 
@@ -264,6 +292,7 @@ mod tests {
                 ("id", Value::ObjectId(id)),
                 ("when", Value::Date(1_700_000_000_123)),
                 ("before", Value::Date(-62_135_596_800_000)),
+                ("re", Value::regex("^a.*\\d$", "mi").unwrap()),
                 (
                     "list",
                     Value::Array(
@@ -278,6 +307,23 @@ mod tests {
             ]
         );
         assert!(read(&write(&original)).unwrap() == original);
+    }
+
+    #[test]
+    fn a_log_without_regexes_reads_as_before_and_a_bad_regex_is_refused() {
+        // an entry as an older version wrote it: a date, no regex tag anywhere
+        let mut old = vec![1, 0, 0, 0, 1, 0, 0, 0, b'd', DATE];
+        old.extend_from_slice(&5i64.to_le_bytes());
+        assert!(read(&old).unwrap() == doc(vec![("d", Value::Date(5))]));
+
+        let mut bytes = vec![1, 0, 0, 0, 1, 0, 0, 0, b'r', REGEX];
+        put_string(&mut bytes, "x");
+        put_string(&mut bytes, "gi");
+        assert!(read(&bytes).is_err());
+        let mut bytes = vec![1, 0, 0, 0, 1, 0, 0, 0, b'r', REGEX];
+        put_string(&mut bytes, "x");
+        put_string(&mut bytes, "im");
+        assert!(read(&bytes).unwrap() == doc(vec![("r", Value::regex("x", "im").unwrap())]));
     }
 
     #[test]

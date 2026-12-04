@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use regex::{ Regex, RegexBuilder };
 
+use crate::document::value::Value;
 use crate::error::Error;
 
 // a pattern is user input run on every document, so its length and compiled size are bounded
@@ -58,10 +59,14 @@ thread_local! {
 }
 
 pub fn check_options(options: &str) -> Result<(), Error> {
-    if options.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
-        return Ok(());
-    }
-    Err(Error::invalid("$options can have i, m, s and x in it"))
+    stored("", options).map(|_| ())
+}
+
+// the regex as a stored value, which is what a stored regex is compared with
+pub fn stored(pattern: &str, options: &str) -> Result<Value, Error> {
+    Value::regex(pattern, options).ok_or_else(||
+        Error::invalid("$options can have i, m, s and x in it")
+    )
 }
 
 // Shared, since cloning a Regex builds a new set of scratch space for it each time.

@@ -8,7 +8,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{ CertificateDer, CertificateRevocationListDer, PrivateKeyDer };
 use rustls::server::WebPkiClientVerifier;
 use rustls::crypto::CryptoProvider;
-use rustls::{ RootCertStore, ServerConfig };
+use rustls::{ ClientConfig, RootCertStore, ServerConfig };
 
 const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
@@ -196,6 +196,24 @@ fn watch(tls: &Arc<Tls>, files: Files, every: Duration) {
             }
         }
     });
+}
+
+// for a server that connects to another: it trusts the authority in `ca`, and shows `identity` if the other one asks for a certificate
+pub fn client_config(ca: &Path, identity: Option<(&Path, &Path)>) -> Result<Arc<ClientConfig>, String> {
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(read_roots(ca)?);
+    let config = match identity {
+        Some((cert, key)) => {
+            let (certs, key) = read_identity(cert, key)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("the certificate and the key don't go together: {}", e))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    Ok(Arc::new(config))
 }
 
 #[cfg(test)]

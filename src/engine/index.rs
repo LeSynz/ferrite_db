@@ -9,7 +9,7 @@ use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 
 // equal values share a key, Int(1) and Float(1.0) too. Arrays and documents have none and are never indexed
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Null,
     Bool(bool),
@@ -28,7 +28,7 @@ fn key(value: &Value) -> Option<Key> {
         Value::String(s) => Some(Key::String(s.clone())),
         Value::ObjectId(id) => Some(Key::ObjectId(*id)),
         Value::Date(ms) => Some(Key::Date(*ms)),
-        Value::Array(_) | Value::Document(_) => None,
+        Value::Array(_) | Value::Document(_) | Value::Regex(_) => None,
     }
 }
 
@@ -144,6 +144,7 @@ fn emit_merged(
 pub type Found<'a> = Box<dyn Iterator<Item = ObjectId> + 'a>;
 
 // the ids that have one value. Most values belong to one document, and then there is no table at all
+#[derive(Clone)]
 pub(super) enum Ids {
     One(ObjectId),
     Many(Box<HashSet<ObjectId>>),
@@ -229,7 +230,7 @@ impl<'a> IntoIterator for &'a Ids {
 }
 
 // which ids have which value, used for the values themselves and for the elements of arrays
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Postings {
     entries: HashMap<Key, Ids>,
     numbers: BTreeMap<u64, Ids>,
@@ -272,6 +273,7 @@ impl Postings {
 }
 
 // docs go under `whole` once and under `elements` once per array element, so a lookup for 3 finds [1, 2, 3]
+#[derive(Clone)]
 pub struct Index {
     field: String,
     pub unique: bool,

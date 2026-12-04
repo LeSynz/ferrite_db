@@ -37,6 +37,10 @@ fn add_equalities(doc: &mut Document, filter: &Document) -> Result<(), Error> {
                     }
                 }
             }
+            // a pattern to match, so it says nothing about what the new document holds
+            Value::Regex(_) => {
+                continue;
+            }
             plain => plain,
         };
 
@@ -120,6 +124,16 @@ mod tests {
         assert_eq!(seeded(r#"{"$or":[{"a":1},{"b":2}]}"#), "{}");
         assert_eq!(seeded(r#"{"a":1,"$and":[{"a":{"$eq":1.0}}]}"#), r#"{"a":1}"#);
         assert!(seed(&json(r#"{"a":1,"$or":[{"a":{"$eq":2}}]}"#)).is_err());
+    }
+
+    #[test]
+    fn a_regex_condition_is_a_pattern_and_seeds_nothing_but_an_eq_of_one_does() {
+        let pattern = r#"{"$regularExpression":{"pattern":"^ab","options":""}}"#;
+        assert_eq!(seeded(&format!(r#"{{"a":{},"b":1}}"#, pattern)), r#"{"b":1}"#);
+        assert_eq!(
+            seeded(&format!(r#"{{"a":{{"$eq":{}}}}}"#, pattern)),
+            format!(r#"{{"a":{}}}"#, pattern)
+        );
     }
 
     #[test]

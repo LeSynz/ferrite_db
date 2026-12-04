@@ -12,6 +12,9 @@ pub enum Error {
     DuplicateKey(String),
     Unauthorized(String),
     Limit(String),
+    Conflict(String),
+    // a replica takes no writes
+    ReadOnly(String),
     // the disk, or the log on it. Not the client's doing
     Storage(String),
 }
@@ -41,6 +44,14 @@ impl Error {
         Error::Limit(message.into())
     }
 
+    pub fn conflict(message: impl Into<String>) -> Error {
+        Error::Conflict(message.into())
+    }
+
+    pub fn read_only(message: impl Into<String>) -> Error {
+        Error::ReadOnly(message.into())
+    }
+
     pub fn storage(message: impl Into<String>) -> Error {
         Error::Storage(message.into())
     }
@@ -54,6 +65,8 @@ impl Error {
             Error::DuplicateKey(_) => "duplicate_key",
             Error::Unauthorized(_) => "unauthorized",
             Error::Limit(_) => "limit",
+            Error::Conflict(_) => "conflict",
+            Error::ReadOnly(_) => "read_only",
             Error::Storage(_) => "storage",
         }
     }
@@ -66,6 +79,8 @@ impl Error {
             | Error::DuplicateKey(m)
             | Error::Unauthorized(m)
             | Error::Limit(m)
+            | Error::Conflict(m)
+            | Error::ReadOnly(m)
             | Error::Storage(m) => m,
         }
     }
@@ -117,6 +132,8 @@ mod tests {
             (Error::duplicate_key("g"), "duplicate_key"),
             (Error::unauthorized("d"), "unauthorized"),
             (Error::limit("e"), "limit"),
+            (Error::conflict("h"), "conflict"),
+            (Error::read_only("i"), "read_only"),
             (Error::storage("f"), "storage"),
         ];
         let mut codes = Vec::new();

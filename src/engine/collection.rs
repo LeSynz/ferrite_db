@@ -17,12 +17,14 @@ const PROBE: usize = 4096;
 
 const SHRINK_ABOVE: usize = 1024;
 
+#[derive(Clone)]
 pub struct Collection {
     docs: HashMap<ObjectId, Document>,
     indexes: HashMap<String, Index>,
     compounds: Vec<Compound>,
     guarded: bool,
     names: HashSet<Name>,
+    version: u64,
 }
 
 impl Collection {
@@ -33,7 +35,16 @@ impl Collection {
             compounds: Vec::new(),
             guarded: false,
             names: HashSet::new(),
+            version: 0,
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn stamp(&mut self, version: u64) {
+        self.version = version;
     }
 
     pub fn insert(&mut self, doc: Document) -> Result<ObjectId, Error> {
@@ -2555,6 +2566,40 @@ mod tests {
         assert!(indexed.candidates(&eq("a", Value::Int(1))).is_some());
         assert!(indexed.candidates(&eq("b", Value::Int(1))).is_none());
         assert!(indexed.candidates(&eq("a", Value::Array(vec![]))).is_none());
+    }
+
+    #[test]
+    fn a_regex_condition_is_not_an_equality_key_on_a_compound_index() {
+        let mut plain = Collection::new();
+        let mut indexed = Collection::new();
+        for (a, name) in [(1, "abc"), (1, "xyz"), (2, "abd"), (1, "abz")] {
+            let doc = Document::from_pairs(vec![("a", Value::Int(a)), ("name", s(name))]);
+            plain.insert(doc.clone()).unwrap();
+            indexed.insert(doc).unwrap();
+        }
+        indexed.create_index(&names(&["a", "name"]), false).unwrap();
+        let found = |collection: &Collection, filter: &Document| {
+            let mut found: Vec<String> = collection
+                .find(filter, &FindOptions::default())
+                .unwrap()
+                .into_iter()
+                .filter_map(|doc| {
+                    match doc.fields.get("name") {
+                        Some(Value::String(name)) => Some(name.clone()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            found.sort();
+            found
+        };
+
+        let starts = Value::regex("^ab", "").unwrap();
+        let filter = Document::from_pairs(vec![("a", Value::Int(1)), ("name", starts)]);
+        let expected = found(&plain, &filter);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(found(&indexed, &filter), expected);
+        assert_eq!(indexed.count(&filter).unwrap(), 2);
     }
 
     #[test]

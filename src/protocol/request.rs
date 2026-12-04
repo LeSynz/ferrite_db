@@ -4,7 +4,8 @@ use crate::document::json::from_json;
 use crate::document::object_id::ObjectId;
 use crate::document::value::Value;
 use crate::engine::database::Database;
-use crate::query::aggregate::{ self, Pipeline };
+use crate::query::aggregate::{ self, Output, Pipeline };
+use crate::query::filter::validate;
 use crate::query::find::{ Direction, FindOptions };
 use crate::query::projection::Projection;
 use crate::users::store::UserStore;
@@ -125,6 +126,20 @@ pub enum Request {
     ListCollections,
     ListDatabases,
     Use,
+    Begin,
+    Commit,
+    Abort,
+    // the server keeps the connection and pushes a change at a time. `filter` is run on each event
+    Watch {
+        collection: Option<String>,
+        filter: Document,
+        resume: Option<String>,
+    },
+    // a follower asking for the logs of the server, each with how much of it the follower has: the length of the file and the checksum of its last record
+    Replicate {
+        logs: Vec<(String, u64, u32)>,
+    },
+    ReplicationStatus,
 }
 
 pub struct Call {
@@ -190,6 +205,28 @@ impl Request {
             "use" => {
                 return Ok(Request::Use);
             }
+            "begin" => {
+                return Ok(Request::Begin);
+            }
+            "commit" => {
+                return Ok(Request::Commit);
+            }
+            "abort" => {
+                return Ok(Request::Abort);
+            }
+            "watch" => {
+                return Ok(Request::Watch {
+                    collection: optional_text(&mut msg, "collection")?,
+                    filter: watch_filter(msg.fields.get("pipeline"))?,
+                    resume: optional_text(&mut msg, "resumeAfter")?,
+                });
+            }
+            "replicate" => {
+                return Ok(Request::Replicate { logs: take_positions(&mut msg)? });
+            }
+            "replicationStatus" => {
+                return Ok(Request::ReplicationStatus);
+            }
             "createUser" => {
                 let grants = take_grants(&mut msg)?.ok_or_else(|| {
                     Error::bad_request("createUser needs grants, or a role for all databases")
@@ -239,7 +276,7 @@ impl Request {
                     options: one_match(&msg)?,
                     upsert: read_flag(&msg, "upsert")?,
                     after: returns_after(&msg)?,
-                    projection: read_projection(&msg)?,
+                    projection: read_projection(&msg, None)?,
                     filter: take_document(&mut msg, "filter")?,
                     update: take_update(&mut msg)?,
                 })
@@ -248,7 +285,7 @@ impl Request {
                 Ok(Request::FindOneAndDelete {
                     collection,
                     options: one_match(&msg)?,
-                    projection: read_projection(&msg)?,
+                    projection: read_projection(&msg, None)?,
                     filter: take_document(&mut msg, "filter")?,
                 })
             }
@@ -269,13 +306,9 @@ impl Request {
                     skip: whole_number(&msg, "skip", 0)?.unwrap_or(0),
                     limit: whole_number(&msg, "limit", 1)?,
                 };
-                let projection = read_projection(&msg)?;
-                Ok(Request::Find {
-                    collection,
-                    filter: optional_filter(&mut msg)?,
-                    options,
-                    projection,
-                })
+                let filter = optional_filter(&mut msg)?;
+                let projection = read_projection(&msg, Some(&filter))?;
+                Ok(Request::Find { collection, filter, options, projection })
             }
             "count" => Ok(Request::Count { collection, filter: optional_filter(&mut msg)? }),
             "aggregate" => {
@@ -288,7 +321,7 @@ impl Request {
                 Ok(Request::Get {
                     collection,
                     id: msg.id_field("id")?,
-                    projection: read_projection(&msg)?,
+                    projection: read_projection(&msg, None)?,
                 })
             }
             "update" => {
@@ -333,18 +366,26 @@ impl Request {
     }
 
     pub fn is_write(&self) -> bool {
+        if let Request::Aggregate { pipeline, .. } = self {
+            return pipeline.output().is_some();
+        }
         !matches!(
             self,
             Request::Find { .. } |
                 Request::Get { .. } |
                 Request::Count { .. } |
-                Request::Aggregate { .. } |
                 Request::ListIndexes { .. } |
                 Request::Users |
                 Request::Distinct { .. } |
                 Request::ListCollections |
                 Request::ListDatabases |
-                Request::Use
+                Request::Use |
+                Request::Begin |
+                Request::Commit |
+                Request::Abort |
+                Request::Watch { .. } |
+                Request::Replicate { .. } |
+                Request::ReplicationStatus
         )
     }
 
@@ -355,8 +396,80 @@ impl Request {
             Request::CreateUser { .. } |
                 Request::UpdateUser { .. } |
                 Request::DropUser { .. } |
-                Request::Users
+                Request::Users |
+                Request::Replicate { .. } |
+                Request::ReplicationStatus
         )
+    }
+
+    // the collections it is about with the role each takes, none for what is about the database
+    pub fn collections(&self) -> Vec<(&str, Role)> {
+        match self {
+            Request::Aggregate { collection, pipeline } => {
+                // what a writing pipeline writes is the output's role, the source is only read
+                let mut named = vec![(collection.as_str(), Role::Read)];
+                named.extend(pipeline.lookups().into_iter().map(|from| (from, Role::Read)));
+                if let Some(output) = pipeline.output() {
+                    if output.database().is_none() {
+                        named.push((output.collection(), Role::ReadWrite));
+                    }
+                }
+                named
+            }
+            | Request::Insert { collection, .. }
+            | Request::InsertMany { collection, .. }
+            | Request::Find { collection, .. }
+            | Request::Get { collection, .. }
+            | Request::Count { collection, .. }
+            | Request::Distinct { collection, .. }
+            | Request::FindOneAndUpdate { collection, .. }
+            | Request::FindOneAndDelete { collection, .. }
+            | Request::Replace { collection, .. }
+            | Request::Update { collection, .. }
+            | Request::Delete { collection, .. }
+            | Request::DeleteMany { collection, .. }
+            | Request::CreateIndex { collection, .. }
+            | Request::DropIndex { collection, .. }
+            | Request::ListIndexes { collection, .. }
+            | Request::Drop { collection } => vec![(collection.as_str(), self.needs())],
+            Request::Watch { collection: Some(collection), .. } => vec![(collection, Role::Read)],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn output(&self) -> Option<&Output> {
+        match self {
+            Request::Aggregate { pipeline, .. } => pipeline.output(),
+            _ => None,
+        }
+    }
+
+    // the other database an $out or $merge writes to, which the user needs write access to as well
+    pub fn output_database(&self) -> Option<&str> {
+        match self {
+            Request::Aggregate { pipeline, .. } => pipeline.output()?.database(),
+            _ => None,
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        match self {
+            Request::Aggregate { pipeline, .. } => pipeline.output().is_none(),
+            | Request::Insert { .. }
+            | Request::InsertMany { .. }
+            | Request::Find { .. }
+            | Request::Get { .. }
+            | Request::Count { .. }
+            | Request::Distinct { .. }
+            | Request::ListIndexes { .. }
+            | Request::Update { .. }
+            | Request::Delete { .. }
+            | Request::DeleteMany { .. }
+            | Request::FindOneAndUpdate { .. }
+            | Request::FindOneAndDelete { .. }
+            | Request::Replace { .. } => true,
+            _ => false,
+        }
     }
 
     pub fn needs(&self) -> Role {
@@ -366,8 +479,14 @@ impl Request {
             | Request::Count { .. }
             | Request::ListIndexes { .. } => Role::Read,
             Request::Distinct { .. } | Request::ListCollections => Role::Read,
-            Request::ListDatabases | Request::Use => Role::Read,
-            Request::Aggregate { .. } => Role::Read,
+            | Request::ListDatabases
+            | Request::Use
+            | Request::Begin
+            | Request::Commit
+            | Request::Abort
+            | Request::Watch { .. } => Role::Read,
+            Request::Aggregate { pipeline, .. } if pipeline.output().is_none() => Role::Read,
+            | Request::Aggregate { .. }
             | Request::Insert { .. }
             | Request::InsertMany { .. }
             | Request::FindOneAndUpdate { .. }
@@ -384,7 +503,7 @@ impl Request {
     }
 }
 
-// `grants` is a list of {"db", "role"}. A `role` alone is the shorthand for one grant on all databases
+// `grants` is a list of {"db", "collection"?, "role"}. A `role` alone is one grant on all databases
 fn take_grants(msg: &mut Document) -> Result<Option<Vec<Grant>>, Error> {
     let list = msg.fields.remove("grants");
     let role = optional_text(msg, "role")?;
@@ -407,14 +526,69 @@ fn take_grants(msg: &mut Document) -> Result<Option<Vec<Grant>>, Error> {
     Ok(Some(grants))
 }
 
+fn take_positions(msg: &mut Document) -> Result<Vec<(String, u64, u32)>, Error> {
+    let bad = || Error::bad_request("logs must be {name: {\"pos\": bytes, \"crc\": checksum}}");
+    let Some(Value::Document(logs)) = msg.fields.remove("logs") else {
+        return Err(bad());
+    };
+    let mut positions = Vec::new();
+    for (name, value) in logs.fields.iter() {
+        let Value::Document(at) = value else {
+            return Err(bad());
+        };
+        let (Some(Value::Int(pos)), Some(Value::Int(crc))) = (
+            at.fields.get("pos"),
+            at.fields.get("crc"),
+        ) else {
+            return Err(bad());
+        };
+        let (Ok(pos), Ok(crc)) = (u64::try_from(*pos), u32::try_from(*crc)) else {
+            return Err(bad());
+        };
+        positions.push((name.to_string(), pos, crc));
+    }
+    Ok(positions)
+}
+
 fn grant(item: Value) -> Result<Grant, Error> {
     let Value::Document(mut item) = item else {
         return Err(Error::bad_request("grants must be a list of {\"db\", \"role\"}"));
     };
     Ok(Grant {
         db: take_text(&mut item, "db")?,
+        collection: optional_text(&mut item, "collection")?,
         role: Role::parse(&take_text(&mut item, "role")?)?,
     })
+}
+
+// a watch pipeline is $match stages only, which all have to hold, and they are run on the event
+fn watch_filter(pipeline: Option<&Value>) -> Result<Document, Error> {
+    let stages = match pipeline {
+        None => {
+            return Ok(Document::new());
+        }
+        Some(Value::Array(stages)) => stages,
+        Some(_) => {
+            return Err(Error::bad_request("pipeline must be a list of $match stages"));
+        }
+    };
+    let mut filters = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let filter = match stage {
+            Value::Document(stage) if stage.fields.len() == 1 => stage.fields.get("$match"),
+            _ => None,
+        };
+        let Some(Value::Document(filter)) = filter else {
+            return Err(Error::bad_request("a watch pipeline takes only $match stages"));
+        };
+        validate(filter)?;
+        filters.push(filter.clone());
+    }
+    if filters.len() <= 1 {
+        return Ok(filters.pop().unwrap_or_else(Document::new));
+    }
+    let all = filters.into_iter().map(Value::Document).collect();
+    Ok(Document::from_pairs(vec![("$and", Value::Array(all))]))
 }
 
 fn index_fields(msg: &mut Document) -> Result<Vec<String>, Error> {
@@ -440,10 +614,15 @@ fn index_fields(msg: &mut Document) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-fn read_projection(msg: &Document) -> Result<Option<Projection>, Error> {
+// the filter is for the positional $, which only find takes
+fn read_projection(msg: &Document, filter: Option<&Document>) -> Result<Option<Projection>, Error> {
     match msg.fields.get("projection") {
         None => Ok(None),
-        Some(Value::Document(spec)) => Projection::parse(spec).map(Some),
+        Some(Value::Document(spec)) =>
+            match filter {
+                Some(filter) => Projection::parse_for_find(spec, filter).map(Some),
+                None => Projection::parse(spec).map(Some),
+            }
         Some(_) => Err(Error::bad_request("projection must be a document")),
     }
 }
@@ -698,7 +877,7 @@ pub fn read_users(users: &UserStore) -> Document {
         .map(|(name, grants)| {
             let mut pairs = vec![("name", Value::String(name.to_string()))];
             // what a client from before grants reads
-            if let [Grant { db, role }] = grants {
+            if let [Grant { db, collection: None, role }] = grants {
                 if db == ALL {
                     pairs.push(("role", Value::String(role.name().to_string())));
                 }
@@ -706,14 +885,14 @@ pub fn read_users(users: &UserStore) -> Document {
             let list = grants
                 .iter()
                 .map(|grant| {
-                    Value::Document(
-                        Document::from_pairs(
-                            vec![
-                                ("db", Value::String(grant.db.clone())),
-                                ("role", Value::String(grant.role.name().to_string()))
-                            ]
-                        )
-                    )
+                    let mut pairs = vec![
+                        ("db", Value::String(grant.db.clone())),
+                        ("role", Value::String(grant.role.name().to_string()))
+                    ];
+                    if let Some(collection) = &grant.collection {
+                        pairs.push(("collection", Value::String(collection.clone())));
+                    }
+                    Value::Document(Document::from_pairs(pairs))
                 })
                 .collect();
             pairs.push(("grants", Value::Array(list)));
@@ -740,6 +919,7 @@ fn weigh(value: &Value) -> usize {
         Value::String(text) => text.len() + 2,
         Value::ObjectId(_) => 35,
         Value::Date(_) => 10,
+        Value::Regex(re) => re.pattern.len() + re.options.len() + 60,
         Value::Array(items) => {
             2 + items.len().saturating_sub(1) + items.iter().map(weigh).sum::<usize>()
         }
@@ -783,6 +963,7 @@ impl Request {
             | Request::Insert { collection, .. }
             | Request::InsertMany { collection, .. }
             | Request::CreateIndex { collection, .. } => Some(collection),
+            Request::Aggregate { pipeline, .. } => pipeline.output().map(Output::collection),
             | Request::Update { collection, upsert: true, .. }
             | Request::FindOneAndUpdate { collection, upsert: true, .. }
             | Request::Replace { collection, upsert: true, .. } => Some(collection),
@@ -894,6 +1075,16 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
         Request::Replace { collection, filter, doc, options, upsert } => {
             return counted(db.replace_in(&collection, &filter, doc, &options, upsert));
         }
+        Request::Aggregate { collection, pipeline } => {
+            let written = match pipeline.output() {
+                Some(output) =>
+                    aggregate::collect(db, &collection, &pipeline).and_then(|docs| {
+                        output.write(db, docs)
+                    }),
+                None => Err(Error::bad_request("not a write to a collection")),
+            };
+            return written_reply(written);
+        }
         Request::Delete { collection, id } => {
             db.delete_in(&collection, &id).map(|deleted| ("deleted", Value::Int(deleted as i64)))
         }
@@ -917,6 +1108,16 @@ pub fn write_shared(db: &Database, request: Request) -> Document {
 
     match result {
         Ok((name, value)) => ok(name, value),
+        Err(e) => error(&e),
+    }
+}
+
+// like the reply to an aggregate that has no documents to give back
+pub fn written_reply(result: Result<usize, Error>) -> Document {
+    match result {
+        Ok(count) => {
+            ok_all(vec![("docs", Value::Array(Vec::new())), ("count", Value::Int(count as i64))])
+        }
         Err(e) => error(&e),
     }
 }
@@ -946,6 +1147,39 @@ fn ok(name: &str, value: Value) -> Document {
 fn ok_all(mut pairs: Vec<(&str, Value)>) -> Document {
     pairs.insert(0, ("ok", Value::Bool(true)));
     Document::from_pairs(pairs)
+}
+
+pub fn began() -> Document {
+    ok("began", Value::Bool(true))
+}
+
+pub fn committed(ops: usize) -> Document {
+    ok_all(vec![("committed", Value::Bool(true)), ("ops", Value::Int(ops as i64))])
+}
+
+pub fn aborted() -> Document {
+    ok("aborted", Value::Bool(true))
+}
+
+pub fn ended(e: &Error) -> Document {
+    with_ended(error(e))
+}
+
+pub fn with_ended(mut reply: Document) -> Document {
+    reply.fields.insert("aborted", Value::Bool(true));
+    reply
+}
+
+pub fn is_error(reply: &Document) -> bool {
+    matches!(reply.fields.get("ok"), Some(Value::Bool(false)))
+}
+
+pub fn watching(token: &str) -> Document {
+    ok_all(vec![("watching", Value::Bool(true)), ("token", Value::String(token.to_string()))])
+}
+
+pub fn replicating() -> Document {
+    ok("replicating", Value::Bool(true))
 }
 
 pub fn selected_database(name: &str) -> Document {
@@ -1787,6 +2021,39 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_with_an_out_or_merge_writes_and_says_how_many() {
+        let mut db = Database::new();
+        for doc in [r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#] {
+            inserted_id(&mut db, doc);
+        }
+        let out = r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$match":{"n":{"$gt":1}}},{"$out":"big"}]}"#;
+        let request = Request::parse(out).unwrap();
+        assert!(request.is_write());
+        assert_eq!(request.needs(), Role::ReadWrite);
+        assert_eq!(request.creates(), Some("big"));
+        assert_eq!(request.output_database(), None);
+        let reply = run(&mut db, out);
+        assert!(succeeded(&reply));
+        assert_eq!(to_json(&reply.fields["docs"]), "[]");
+        assert_eq!(to_json(&reply.fields["count"]), "2");
+        let reply = run(&mut db, r#"{"cmd":"aggregate","collection":"big","pipeline":[{"$count":"n"}]}"#);
+        assert_eq!(to_json(&reply.fields["docs"]), r#"[{"n":2}]"#);
+
+        let merge = r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$merge":{"into":"big","whenNotMatched":"discard"}}]}"#;
+        let reply = run(&mut db, merge);
+        assert_eq!(to_json(&reply.fields["count"]), "2");
+        let reply = run(&mut db, r#"{"cmd":"aggregate","collection":"big","pipeline":[{"$count":"n"}]}"#);
+        assert_eq!(to_json(&reply.fields["docs"]), r#"[{"n":2}]"#);
+
+        let elsewhere = r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$out":{"db":"other","coll":"x"}}]}"#;
+        assert_eq!(Request::parse(elsewhere).unwrap().output_database(), Some("other"));
+        let bad = r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$out":"a"},{"$limit":1}]}"#;
+        assert_eq!(code_of(&mut db, bad), "invalid");
+        let clash = r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$group":{"_id":"$n"}},{"$out":"a"}]}"#;
+        assert_eq!(code_of(&mut db, clash), "invalid");
+    }
+
+    #[test]
     fn aggregate_with_a_bad_pipeline_is_an_error_and_not_a_panic() {
         let mut db = Database::new();
         inserted_id(&mut db, r#"{"a":1}"#);
@@ -1794,7 +2061,7 @@ mod tests {
             (r#"{"cmd":"aggregate","collection":"users"}"#, "bad_request"),
             (r#"{"cmd":"aggregate","collection":"users","pipeline":{}}"#, "bad_request"),
             (r#"{"cmd":"aggregate","collection":"users","pipeline":[1]}"#, "bad_request"),
-            (r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$out":"x"}]}"#, "invalid"),
+            (r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$collStats":{}}]}"#, "invalid"),
             (r#"{"cmd":"aggregate","pipeline":[]}"#, "bad_request"),
             (
                 r#"{"cmd":"aggregate","collection":"users","pipeline":[{"$project":{"x":{"$divide":[1,0]}}}]}"#,
@@ -2039,13 +2306,42 @@ mod tests {
     }
 
     #[test]
+    fn find_projects_the_first_matching_element() {
+        let mut db = Database::new();
+        let doc = r#"{"cmd":"insert","collection":"c","doc":{"n":1,"s":[{"k":1,"v":"a"},{"k":2,"v":"b"},{"k":2,"v":"c"}]}}"#;
+        assert!(succeeded(&run(&mut db, doc)));
+
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","projection":{"s":{"$elemMatch":{"k":2}},"_id":0}}"#
+        );
+        assert_eq!(found_docs(&reply), [r#"{"s":[{"k":2,"v":"b"}]}"#]);
+
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","filter":{"s.v":"c"},"projection":{"s.$":1,"_id":0}}"#
+        );
+        assert_eq!(found_docs(&reply), [r#"{"s":[{"k":2,"v":"c"}]}"#]);
+
+        // a filter with nothing to say about the array can't tell which element is meant
+        let reply = run(
+            &mut db,
+            r#"{"cmd":"find","collection":"c","filter":{"n":1},"projection":{"s.$":1}}"#
+        );
+        assert_eq!(reply_code(&reply), "invalid");
+        let get = r#"{"cmd":"get","collection":"c","id":{"$oid":"000000000000000000000000"},"projection":{"s.$":1}}"#;
+        assert_eq!(reply_code(&run(&mut db, get)), "invalid");
+    }
+
+    #[test]
     fn a_bad_projection_is_an_error_and_not_an_empty_answer() {
         let mut db = Database::new();
         run(&mut db, r#"{"cmd":"insert","collection":"c","doc":{"a":1,"b":2}}"#);
         for (projection, code) in [
             (r#"{"a":1,"b":0}"#, "invalid"),
             (r#"{"a":{"$slice":"x"}}"#, "invalid"),
-            (r#"{"a":{"$elemMatch":{"x":1}}}"#, "invalid"),
+            (r#"{"a":{"$elemMatch":1}}"#, "invalid"),
+            (r#"{"a.$":1}"#, "invalid"),
             (r#"{"a":"x"}"#, "invalid"),
             (r#"{"a":1,"a.b":1}"#, "invalid"),
             (r#"[1]"#, "bad_request"),
@@ -2203,10 +2499,15 @@ mod tests {
             (format!(r#"{{"cmd":"count",{}}}"#, c), Role::Read),
             (format!(r#"{{"cmd":"distinct",{},"field":"a"}}"#, c), Role::Read),
             (format!(r#"{{"cmd":"aggregate",{},"pipeline":[]}}"#, c), Role::Read),
+            (format!(r#"{{"cmd":"aggregate",{},"pipeline":[{{"$out":"x"}}]}}"#, c), Role::ReadWrite),
+            (format!(r#"{{"cmd":"aggregate",{},"pipeline":[{{"$merge":"x"}}]}}"#, c), Role::ReadWrite),
             (format!(r#"{{"cmd":"listIndexes",{}}}"#, c), Role::Read),
             (r#"{"cmd":"listCollections"}"#.to_string(), Role::Read),
             (r#"{"cmd":"use","db":"x"}"#.to_string(), Role::Read),
             (r#"{"cmd":"listDatabases"}"#.to_string(), Role::Read),
+            (r#"{"cmd":"begin"}"#.to_string(), Role::Read),
+            (r#"{"cmd":"commit"}"#.to_string(), Role::Read),
+            (r#"{"cmd":"abort"}"#.to_string(), Role::Read),
             (format!(r#"{{"cmd":"insert",{},"doc":{{}}}}"#, c), Role::ReadWrite),
             (format!(r#"{{"cmd":"insert",{},"docs":[{{}}]}}"#, c), Role::ReadWrite),
             (
@@ -2229,6 +2530,97 @@ mod tests {
             assert!(!request.at_server_level(), "{}", line);
             assert_eq!(request.needs(), needs, "{}", line);
         }
+    }
+
+    #[test]
+    fn a_request_lists_the_collections_it_names_and_the_role_each_one_takes() {
+        let named = |line: &str| {
+            let request = Request::parse(line).ok().unwrap_or_else(|| panic!("{}", line));
+            format!("{:?}", request.collections())
+        };
+        assert_eq!(named(r#"{"cmd":"find","collection":"a"}"#), r#"[("a", Read)]"#);
+        assert_eq!(named(r#"{"cmd":"count","collection":"a"}"#), r#"[("a", Read)]"#);
+        assert_eq!(named(r#"{"cmd":"insert","collection":"a","doc":{}}"#), r#"[("a", ReadWrite)]"#);
+        assert_eq!(named(r#"{"cmd":"drop","collection":"a"}"#), r#"[("a", ReadWrite)]"#);
+        let index = r#"{"cmd":"createIndex","collection":"a","field":"x"}"#;
+        assert_eq!(named(index), r#"[("a", ReadWrite)]"#);
+        assert_eq!(named(r#"{"cmd":"listIndexes","collection":"a"}"#), r#"[("a", Read)]"#);
+        let lookup = r#"{"$lookup":{"from":"b","localField":"x","foreignField":"y","as":"z"}}"#;
+        let two = format!(
+            r#"{{"cmd":"aggregate","collection":"a","pipeline":[{},{}]}}"#,
+            lookup,
+            lookup
+        );
+        assert_eq!(named(&two), r#"[("a", Read), ("b", Read), ("b", Read)]"#);
+        let plain = r#"{"cmd":"aggregate","collection":"a","pipeline":[{"$limit":1}]}"#;
+        assert_eq!(named(plain), r#"[("a", Read)]"#);
+
+        for line in [
+            r#"{"cmd":"compact"}"#,
+            r#"{"cmd":"dropDatabase"}"#,
+            r#"{"cmd":"listCollections"}"#,
+            r#"{"cmd":"listDatabases"}"#,
+            r#"{"cmd":"use","db":"x"}"#,
+            r#"{"cmd":"users"}"#,
+        ] {
+            assert_eq!(named(line), "[]", "{}", line);
+        }
+    }
+
+    #[test]
+    fn grants_can_name_a_collection_and_it_is_checked() {
+        let parse = |line: &str| Request::parse(line).ok().unwrap();
+        let make = |grants: &str| {
+            format!(
+                r#"{{"cmd":"createUser","user":"a","password":"correct horse","grants":{}}}"#,
+                grants
+            )
+        };
+        let mixed = r#"[{"db":"shop","role":"read"},{"db":"shop","collection":"orders","role":"readWrite"}]"#;
+        let ok = parse(&make(mixed));
+        let Ok(Some(user)) = ok.keys() else { panic!("no keys") };
+        assert_eq!(user.grants[0].collection, None);
+        assert_eq!(user.grants[1].collection.as_deref(), Some("orders"));
+        assert_eq!(user.grants[1].role, Role::ReadWrite);
+
+        for (grants, code) in [
+            (r#"[{"db":"shop","collection":1,"role":"read"}]"#, "bad_request"),
+            (r#"[{"db":"shop","collection":"","role":"read"}]"#, "invalid"),
+            (r#"[{"db":"shop","collection":"orders","role":"admin"}]"#, "invalid"),
+            (r#"[{"db":"*","collection":"orders","role":"read"}]"#, "invalid"),
+            (
+                r#"[{"db":"shop","collection":"a","role":"read"},{"db":"shop","collection":"a","role":"readWrite"}]"#,
+                "invalid",
+            ),
+        ] {
+            let error = Request::parse(&make(grants)).err().unwrap();
+            assert_eq!(error.code(), code, "{}", grants);
+        }
+        // the same collection in two databases is two grants
+        let two = r#"[{"db":"a","collection":"x","role":"read"},{"db":"b","collection":"x","role":"read"}]"#;
+        assert!(Request::parse(&make(two)).is_ok());
+    }
+
+    #[test]
+    fn the_users_listing_shows_the_collection_of_a_grant() {
+        let mut users = UserStore::new();
+        for line in [
+            r#"{"cmd":"createUser","user":"boss","password":"boss password","role":"admin"}"#,
+            r#"{"cmd":"createUser","user":"amy","password":"amy password","grants":[{"db":"shop","role":"read"},{"db":"shop","collection":"orders","role":"readWrite"}]}"#,
+            r#"{"cmd":"createUser","user":"bea","password":"bea password","grants":[{"db":"shop","collection":"orders","role":"read"}]}"#,
+        ] {
+            assert!(succeeded(&run_users(&mut users, line)), "{}", line);
+        }
+        let text = to_json(&Value::Document(run_users(&mut users, r#"{"cmd":"users"}"#)));
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"ok":true,"users":["#,
+                r#"{"grants":[{"db":"shop","role":"read"},{"collection":"orders","db":"shop","role":"readWrite"}],"name":"amy"},"#,
+                r#"{"grants":[{"collection":"orders","db":"shop","role":"read"}],"name":"bea"},"#,
+                r#"{"grants":[{"db":"*","role":"admin"}],"name":"boss","role":"admin"}]}"#
+            )
+        );
     }
 
     #[test]
@@ -2593,5 +2985,62 @@ mod tests {
         let call = Call::from_document(message).ok().unwrap();
         assert_eq!(call.db.as_deref(), Some("shop"));
         assert!(matches!(call.request, Request::Count { .. }));
+    }
+
+    fn watch(line: &str) -> (Option<String>, Document, Option<String>) {
+        match Request::parse(line).unwrap() {
+            Request::Watch { collection, filter, resume } => (collection, filter, resume),
+            _ => panic!("not a watch"),
+        }
+    }
+
+    #[test]
+    fn a_watch_may_name_a_collection_a_match_pipeline_and_a_token() {
+        let (collection, filter, resume) = watch(r#"{"cmd":"watch"}"#);
+        assert!(collection.is_none() && filter.fields.is_empty() && resume.is_none());
+
+        let (collection, filter, resume) = watch(
+            r#"{"cmd":"watch","collection":"c","resumeAfter":"1a.5","pipeline":[{"$match":{"op":"insert"}}]}"#
+        );
+        assert_eq!(collection.as_deref(), Some("c"));
+        assert_eq!(resume.as_deref(), Some("1a.5"));
+        assert_eq!(to_json(&Value::Document(filter)), r#"{"op":"insert"}"#);
+
+        let (_, filter, _) = watch(
+            r#"{"cmd":"watch","pipeline":[{"$match":{"op":"insert"}},{"$match":{"doc.n":1}}]}"#
+        );
+        assert_eq!(
+            to_json(&Value::Document(filter)),
+            r#"{"$and":[{"op":"insert"},{"doc.n":1}]}"#
+        );
+    }
+
+    #[test]
+    fn a_watch_pipeline_is_only_match_stages_with_a_usable_filter() {
+        for line in [
+            r#"{"cmd":"watch","pipeline":[{"$project":{"a":1}}]}"#,
+            r#"{"cmd":"watch","pipeline":[{"$match":{"a":1},"$limit":1}]}"#,
+            r#"{"cmd":"watch","pipeline":[{"$match":5}]}"#,
+            r#"{"cmd":"watch","pipeline":[5]}"#,
+            r#"{"cmd":"watch","pipeline":{"$match":{}}}"#,
+            r#"{"cmd":"watch","pipeline":[{"$match":{"$bogus":1}}]}"#,
+            r#"{"cmd":"watch","collection":5}"#,
+            r#"{"cmd":"watch","resumeAfter":5}"#,
+        ] {
+            let error = Request::parse(line).err().unwrap();
+            assert!(matches!(error.code(), "bad_request" | "invalid"), "{}", line);
+        }
+    }
+
+    #[test]
+    fn a_watch_needs_read_on_its_collection_or_on_the_database() {
+        let one = Request::parse(r#"{"cmd":"watch","collection":"c"}"#).unwrap();
+        assert!(!one.is_write() && !one.exclusive() && one.creates().is_none());
+        assert!(matches!(one.needs(), Role::Read));
+        assert_eq!(one.collections(), vec![("c", Role::Read)]);
+
+        let all = Request::parse(r#"{"cmd":"watch"}"#).unwrap();
+        assert!(!all.is_write() && matches!(all.needs(), Role::Read));
+        assert!(all.collections().is_empty());
     }
 }

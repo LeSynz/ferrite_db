@@ -114,7 +114,7 @@ fn a_bad_pipeline_is_an_error_that_names_the_stage() {
     );
 
     fails(&db, "people", r#"[{"$nope": 1}]"#, "$nope is not a supported pipeline stage");
-    fails(&db, "people", r#"[{"$facet": {}}]"#, "$facet is not a supported");
+    fails(&db, "people", r#"[{"$collStats": {}}]"#, "$collStats is not a supported");
     fails(&db, "people", r#"[{"$match": 5}]"#, "$match: ");
     fails(&db, "people", r#"[{"$match": {"$bad": 1}}]"#, "$match: unknown operator");
     fails(&db, "people", r#"[{"$project": 5}]"#, "$project: ");
@@ -1255,7 +1255,7 @@ fn lookup_specs_are_checked() {
         &with(
             r#"{"from": "custs", "localField": "a", "foreignField": "b", "as": "x", "pipeline": []}"#
         ),
-        "\"pipeline\" is not supported in $lookup"
+        "\"localField\" is not supported in $lookup with a pipeline"
     );
     fails(
         &db,
@@ -1557,3 +1557,6 @@ fn borrowed_documents_are_copied_only_when_changed() {
     }).unwrap();
     assert_eq!(owned, [false, false]);
 }
+
+mod stages;
+mod writes;

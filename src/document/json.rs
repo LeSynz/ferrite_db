@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use super::document::Document;
-use super::fields::{ LIST_MAX, Name, name_order };
+use super::fields::Name;
 use super::object_id::ObjectId;
 use super::value::Value;
 
@@ -38,6 +38,13 @@ fn write_value(out: &mut String, value: &Value) {
         }
         Value::Date(ms) => {
             let _ = write!(out, "{{\"$date\":{}}}", ms);
+        }
+        Value::Regex(re) => {
+            out.push_str("{\"$regularExpression\":{\"pattern\":");
+            write_string(out, &re.pattern);
+            out.push_str(",\"options\":");
+            write_string(out, &re.options);
+            out.push_str("}}");
         }
         Value::Array(items) => {
             out.push('[');
@@ -87,33 +94,17 @@ fn write_string(out: &mut String, text: &str) {
 }
 
 fn write_document(out: &mut String, doc: &Document) {
-    match doc.fields.as_list() {
-        Some(list) if list.len() <= LIST_MAX => {
-            let mut order = [0; LIST_MAX];
-            let order = name_order(list, &mut order);
-            write_fields(
-                out,
-                order.iter().map(|&i| (&*list[i as usize].0, &list[i as usize].1))
-            );
-        }
-        _ => {
-            let mut fields: Vec<(&str, &Value)> = doc.fields.iter().collect();
-            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            write_fields(out, fields.into_iter());
-        }
-    }
-}
-
-fn write_fields<'a>(out: &mut String, fields: impl Iterator<Item = (&'a str, &'a Value)>) {
     out.push('{');
-    for (i, (name, value)) in fields.enumerate() {
-        if i > 0 {
+    let mut first = true;
+    doc.fields.for_each_by_name(|name, value| {
+        if !first {
             out.push(',');
         }
+        first = false;
         write_string(out, name);
         out.push(':');
         write_value(out, value);
-    }
+    });
     out.push('}');
 }
 
@@ -423,8 +414,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-// {"$oid": "..."} is an id and {"$date": milliseconds} a date, as to_json writes them
-fn object_id_or_document(doc: Document) -> Value {
+// {"$oid": "..."} is an id and {"$date": milliseconds} a date, as to_json writes them.
+// {"$regularExpression": {"pattern": "...", "options": "i"}} is a regex, MongoDB's own spelling,
+// since {"$regex": ...} is also the filter operator and can't be told apart from it
+pub fn object_id_or_document(doc: Document) -> Value {
     if doc.fields.len() == 1 {
         match (doc.fields.get("$oid"), doc.fields.get("$date")) {
             (Some(Value::String(hex)), _) => {
@@ -437,8 +430,29 @@ fn object_id_or_document(doc: Document) -> Value {
             }
             _ => {}
         }
+        if let Some(Value::Document(inner)) = doc.fields.get("$regularExpression") {
+            if let Some(regex) = regex_value(inner) {
+                return regex;
+            }
+        }
     }
     Value::Document(doc)
+}
+
+// anything but i, m, s and x in the options leaves it a plain document
+fn regex_value(inner: &Document) -> Option<Value> {
+    let Some(Value::String(pattern)) = inner.fields.get("pattern") else {
+        return None;
+    };
+    let options = match inner.fields.get("options") {
+        None => "",
+        Some(Value::String(options)) => options,
+        Some(_) => return None,
+    };
+    if inner.fields.keys().any(|key| key != "pattern" && key != "options") {
+        return None;
+    }
+    Value::regex(pattern, options)
 }
 
 #[cfg(test)]
@@ -781,6 +795,36 @@ mod tests {
         }
         let doc = from_json(r#"{"made":{"$date":5},"list":[{"$date":6}]}"#).unwrap();
         assert_eq!(to_json(&doc), r#"{"list":[{"$date":6}],"made":{"$date":5}}"#);
+    }
+
+    #[test]
+    fn a_regex_round_trips_with_sorted_options() {
+        let text = r#"{"$regularExpression":{"pattern":"^a\\d","options":"mi"}}"#;
+        let re = from_json(text).unwrap();
+        assert!(re == Value::regex("^a\\d", "im").unwrap());
+        assert_eq!(to_json(&re), r#"{"$regularExpression":{"pattern":"^a\\d","options":"im"}}"#);
+        assert!(round_trip(&re) == re);
+
+        let bare = from_json(r#"{"$regularExpression":{"pattern":"x"}}"#).unwrap();
+        assert!(bare == Value::regex("x", "").unwrap());
+        let text = r#"[{"$regularExpression":{"pattern":"x","options":"ii"}}]"#;
+        let twice = from_json(text).unwrap();
+        assert_eq!(to_json(&twice), text.replace("ii", "i"));
+    }
+
+    #[test]
+    fn something_that_only_looks_like_a_regex_stays_a_document() {
+        for text in [
+            r#"{"$regularExpression":{"pattern":"x","options":"g"}}"#,
+            r#"{"$regularExpression":{"pattern":"x","options":1}}"#,
+            r#"{"$regularExpression":{"options":"i"}}"#,
+            r#"{"$regularExpression":{"pattern":"x","other":1}}"#,
+            r#"{"$regularExpression":"x"}"#,
+            r#"{"$regularExpression":{"pattern":"x"},"y":1}"#,
+            r#"{"$regex":"x","$options":"i"}"#,
+        ] {
+            assert!(matches!(from_json(text), Ok(Value::Document(_))), "{}", text);
+        }
     }
 
     #[test]

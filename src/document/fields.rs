@@ -136,6 +136,25 @@ impl Fields {
         }
     }
 
+    // by name, the order JSON and the binary wire both write a document in
+    pub fn for_each_by_name<'a>(&'a self, mut each: impl FnMut(&'a str, &'a Value)) {
+        match self.as_list() {
+            Some(list) if list.len() <= LIST_MAX => {
+                let mut order = [0; LIST_MAX];
+                for &i in name_order(list, &mut order) {
+                    each(&list[i as usize].0, &list[i as usize].1);
+                }
+            }
+            _ => {
+                let mut fields: Vec<(&str, &Value)> = self.iter().collect();
+                fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (name, value) in fields {
+                    each(name, value);
+                }
+            }
+        }
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(name, _)| name)
     }

@@ -136,6 +136,52 @@ impl Expr {
     }
 }
 
+// a stage's spec with each $$name that has a value put in as a $literal, so a value that starts with $ is not read as a path
+pub fn bind(spec: &Value, vars: &[(String, Value)]) -> Value {
+    match spec {
+        Value::String(text) => variable(text, vars).map_or_else(|| spec.clone(), literal),
+        Value::Array(items) => Value::Array(items.iter().map(|item| bind(item, vars)).collect()),
+        Value::Document(doc) => {
+            let mut out = Document::new();
+            for (name, item) in &doc.fields {
+                out.fields.insert(name, bind(item, vars));
+            }
+            Value::Document(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn literal(value: Value) -> Value {
+    Value::Document(Document::from_pairs(vec![("$literal", value)]))
+}
+
+fn variable(text: &str, vars: &[(String, Value)]) -> Option<Value> {
+    let body = text.strip_prefix("$$")?;
+    let (name, path) = match body.split_once('.') {
+        Some((name, path)) => (name, Some(path)),
+        None => (body, None),
+    };
+    let mut current = &vars.iter().find(|(known, _)| known == name)?.1;
+    for part in path.into_iter().flat_map(|path| path.split('.')) {
+        current = match current {
+            Value::Document(doc) => doc.fields.get(part).unwrap_or(&Value::Null),
+            _ => &Value::Null,
+        };
+    }
+    Some(current.clone())
+}
+
+// a variable of $lookup's let: a lower case letter, then letters, digits and _
+pub fn check_variable(name: &str) -> Result<(), Error> {
+    let mut chars = name.chars();
+    let first = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+    if !first || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(Error::invalid(format!("{:?} is not a variable name", name)));
+    }
+    Ok(())
+}
+
 fn compile(value: &Value, depth: usize) -> Result<Expr, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::limit("an expression is nested too deeply"));
@@ -313,6 +359,7 @@ pub fn type_name(value: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::ObjectId(_) => "objectId",
         Value::Date(_) => "date",
+        Value::Regex(_) => "regex",
         Value::Array(_) => "array",
         Value::Document(_) => "object",
     }

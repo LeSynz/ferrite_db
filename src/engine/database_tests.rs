@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::*;
+use super::super::feed::{ Subscription, Wait };
 use crate::server::{ exclusive, shared };
 use crate::document::value::Value;
 use crate::query::find::Direction;
@@ -207,6 +208,41 @@ fn churn(db: &mut Database, times: i64) {
     for _ in 0..times {
         db.update("users", &age_over(0), &add_to_age(1), None).unwrap();
     }
+}
+
+#[test]
+fn a_regex_value_survives_a_restart_and_compaction() {
+    let json = |text: &str| {
+        let Value::Document(doc) = crate::document::json::from_json(text).unwrap() else {
+            panic!("not a document")
+        };
+        doc
+    };
+    let count_of = |db: &Database, filter: &str| db.count("c", &json(filter)).unwrap();
+    let by_regex = r#"{"re":{"$regularExpression":{"pattern":"^a","options":"i"}}}"#;
+    let path = temp_log("regex_value");
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        let first = r#"{"n":1,"re":{"$regularExpression":{"pattern":"^a","options":"i"}}}"#;
+        let set = r#"{"$set":{"re":{"$regularExpression":{"pattern":"b"}}}}"#;
+        db.insert("c", json(first)).unwrap();
+        db.insert("c", json(r#"{"n":2}"#)).unwrap();
+        db.create_index("c", "re").unwrap();
+        db.update("c", &json(r#"{"n":2}"#), &json(set), None).unwrap();
+        assert_eq!(count_of(&db, by_regex), 1);
+    }
+    for round in 0..2 {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(count_of(&db, by_regex), 1);
+        assert_eq!(count_of(&db, r#"{"re":{"$type":"regex"}}"#), 2);
+        assert_eq!(count_of(&db, r#"{"re":{"$regex":"b"}}"#), 1);
+        let docs = db.find("c", &json(r#"{"n":1}"#), &FindOptions::default()).unwrap();
+        assert!(docs[0].get_path("re") == Value::regex("^a", "i").as_ref());
+        if round == 0 {
+            db.compact().unwrap();
+        }
+    }
+    fs::remove_file(&path).unwrap();
 }
 
 #[test]
@@ -1080,7 +1116,7 @@ fn a_collection_that_is_busy_does_not_hold_up_another() {
     db.insert("free", json(r#"{"a":1}"#)).unwrap();
     let db = std::sync::Arc::new(db);
 
-    let held = writing(db.cell("busy").unwrap(), "busy").unwrap();
+    let held = db.writing(db.cell("busy").unwrap(), "busy").unwrap();
 
     let other = std::sync::Arc::clone(&db);
     finishes_within(5, move || {
@@ -1327,7 +1363,7 @@ fn a_collection_left_half_changed_by_a_panic_is_read_but_not_written() {
     let panicked = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let _held = writing(cell, "bad").unwrap();
+                let _held = db.writing(cell, "bad").unwrap();
                 panic!("a bug somewhere");
             })
             .join()
@@ -2062,4 +2098,336 @@ fn what_was_replayed_and_what_it_left_is_counted() {
     let db = Database::open(&path, SyncPolicy::Always).unwrap();
     assert_eq!(db.recovered(), (7, 4));
     fs::remove_file(&path).unwrap();
+}
+
+fn drained(subscription: &Subscription) -> Vec<Arc<Event>> {
+    match subscription.wait(Duration::ZERO) {
+        Wait::Events(events) => events,
+        _ => Vec::new(),
+    }
+}
+
+fn text_of(event: &Event, name: &str) -> String {
+    match event.doc.fields.get(name) {
+        Some(Value::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+fn ops(events: &[Arc<Event>]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| format!("{}:{}", text_of(event, "op"), text_of(event, "coll")))
+        .collect()
+}
+
+fn doc_of(event: &Event) -> &Document {
+    match event.doc.fields.get("doc") {
+        Some(Value::Document(doc)) => doc,
+        _ => panic!("no doc in the event"),
+    }
+}
+
+#[test]
+fn every_kind_of_change_is_published_in_the_order_it_was_logged() {
+    let path = temp_log("feed_order");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    let subscription = db.feed().watch(None).unwrap();
+
+    let first = db.insert("users", person(1)).unwrap();
+    db.insert_many_in("users", vec![person(2), person(3)]).unwrap();
+    db.update("users", &age_over(2), &add_to_age(10), None).unwrap();
+    db.replace_in("users", &json(r#"{"age":1}"#), person(5), &FindOptions::default(), false)
+        .unwrap();
+    db.delete("users", &first).unwrap();
+    db.create_index("users", "age").unwrap();
+    db.delete_many("users", &Document::new(), None).unwrap();
+    db.insert("users", person(7)).unwrap();
+    db.drop_collection("users").unwrap();
+
+    let events = drained(&subscription);
+    assert_eq!(
+        ops(&events),
+        [
+            "insert:users",
+            "insert:users",
+            "insert:users",
+            "update:users",
+            "replace:users",
+            "delete:users",
+            "createIndex:users",
+            "delete:users",
+            "delete:users",
+            "insert:users",
+            "drop:users",
+        ]
+    );
+    let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "{:?}", seqs);
+
+    assert_eq!(text_of(&events[0], "db"), "");
+    assert!(events[0].doc.fields.get("id") == Some(&Value::ObjectId(first)));
+    assert!(doc_of(&events[0]).fields.get("age") == Some(&Value::Int(1)));
+    // the whole document after the update, not what the update said
+    assert!(doc_of(&events[3]).fields.get("age") == Some(&Value::Int(13)));
+    assert!(doc_of(&events[4]).fields.get("age") == Some(&Value::Int(5)));
+    assert!(events[5].doc.fields.get("id") == Some(&Value::ObjectId(first)));
+    assert!(events[5].doc.fields.get("doc").is_none());
+    assert!(events[10].doc.fields.get("id").is_none());
+    let Some(Value::Array(fields)) = events[6].doc.fields.get("fields") else {
+        panic!("no fields on createIndex")
+    };
+    assert!(fields == &vec![Value::String(String::from("age"))]);
+    for event in &events {
+        assert!(matches!(event.doc.fields.get("token"), Some(Value::String(_))));
+    }
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn the_other_write_paths_publish_too() {
+    let mut db = Database::new();
+    let subscription = db.feed().watch(None).unwrap();
+    db.ensure_collection("c");
+    let by_a = |a: i64| json(&format!(r#"{{"a":{}}}"#, a));
+    let set_b = json(r#"{"$set":{"b":1}}"#);
+
+    db.upsert_in("c", &by_a(1), &set_b, None).unwrap();
+    db.upsert_in("c", &by_a(1), &json(r#"{"$set":{"b":2}}"#), None).unwrap();
+    let updated = db
+        .find_one_and_update_in("c", &by_a(1), &set_b, &FindOptions::default(), false, true)
+        .unwrap();
+    assert!(updated.is_some());
+    db.find_one_and_delete_in("c", &by_a(1), &FindOptions::default()).unwrap();
+    db.replace_all_in("c", vec![row(1, 1), row(2, 2)]).unwrap();
+
+    let events = drained(&subscription);
+    assert_eq!(
+        ops(&events),
+        ["insert:c", "update:c", "update:c", "delete:c", "drop:c", "insert:c", "insert:c"]
+    );
+    assert!(doc_of(&events[1]).fields.get("b") == Some(&Value::Int(2)));
+    assert!(doc_of(&events[2]).fields.get("b") == Some(&Value::Int(1)));
+}
+
+#[test]
+fn a_change_that_fails_publishes_nothing() {
+    let path = temp_log("feed_failed");
+    let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+    db.ensure_collection("c");
+    assert!(made(&db, &["a"], true));
+    db.insert("c", row(1, 1)).unwrap();
+    let subscription = db.feed().watch(None).unwrap();
+
+    assert_eq!(db.insert("c", row(1, 2)).unwrap_err().code(), "duplicate_key");
+    db.insert("c", row(2, 2)).unwrap();
+    let clash = json(r#"{"$set":{"a":1}}"#);
+    assert!(db.update("c", &json(r#"{"a":2}"#), &clash, None).is_err());
+    assert!(db.update("c", &json(r#"{"a":{"$bogus":1}}"#), &clash, None).is_err());
+    assert_eq!(db.update("c", &json(r#"{"a":99}"#), &clash, None).unwrap(), 0);
+    assert!(!db.delete("c", &ObjectId::new()).unwrap());
+
+    assert_eq!(ops(&drained(&subscription)), ["insert:c"]);
+
+    db.log_mut().fail_next_write_after(9);
+    assert!(matches!(db.insert("c", row(3, 3)).unwrap_err(), Error::Storage(_)));
+    assert!(drained(&subscription).is_empty());
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn nothing_is_built_or_numbered_while_nobody_watches() {
+    let mut db = Database::new();
+    let feed = db.feed();
+    let before = feed.token();
+    assert!(!feed.recording());
+
+    let id = db.insert("c", row(1, 1)).unwrap();
+    db.update("c", &Document::new(), &json(r#"{"$set":{"b":2}}"#), None).unwrap();
+    db.delete("c", &id).unwrap();
+
+    assert_eq!(feed.token(), before);
+    assert!(!feed.recording());
+}
+
+#[test]
+fn a_watcher_that_starts_late_sees_only_what_comes_after() {
+    let mut db = Database::new();
+    db.insert("c", row(1, 1)).unwrap();
+    let subscription = db.feed().watch(None).unwrap();
+    assert!(drained(&subscription).is_empty());
+    db.insert("c", row(2, 2)).unwrap();
+    assert_eq!(drained(&subscription).len(), 1);
+}
+
+#[test]
+fn closing_the_database_publishes_the_drop_and_ends_the_watchers() {
+    let mut db = Database::new();
+    let subscription = db.feed().watch(None).unwrap();
+    db.insert("c", row(1, 1)).unwrap();
+    db.close();
+
+    let Wait::Events(events) = subscription.wait(Duration::ZERO) else { panic!("no events") };
+    assert_eq!(ops(&events), ["insert:c", "dropDatabase:"]);
+    assert!(matches!(subscription.wait(Duration::ZERO), Wait::Ended(_)));
+    assert!(db.feed().watch(None).is_err());
+}
+
+fn with_id(n: i64) -> Document {
+    Document::from_pairs(vec![("_id", Value::ObjectId(ObjectId::new())), ("n", Value::Int(n))])
+}
+
+#[test]
+fn an_out_is_all_or_nothing_after_a_crash_at_any_byte() {
+    let path = temp_log("out_torn");
+    let before;
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.insert("users", person(0)).unwrap();
+        before = fs::metadata(&path).unwrap().len() as usize;
+        db.replace_all_in("users", (1..6).map(person).collect()).unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+
+    let torn = temp_log("out_torn_copy");
+    for cut in before..=whole.len() {
+        fs::write(&torn, &whole[..cut]).unwrap();
+        let db = Database::open(&torn, SyncPolicy::Always).unwrap();
+        let expected = if cut == whole.len() { 5 } else { 1 };
+        assert_eq!(count(&db, "users"), expected, "cut at {} of {}", cut, whole.len());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(&torn).unwrap();
+}
+
+#[test]
+fn a_merge_is_all_or_nothing_after_a_crash_at_any_byte() {
+    let path = temp_log("merge_torn");
+    let before;
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.insert("users", person(0)).unwrap();
+        before = fs::metadata(&path).unwrap().len() as usize;
+        db.merge_in("users", (1..6).map(with_id).collect(), &Merge::default()).unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+
+    let torn = temp_log("merge_torn_copy");
+    for cut in before..=whole.len() {
+        fs::write(&torn, &whole[..cut]).unwrap();
+        let db = Database::open(&torn, SyncPolicy::Always).unwrap();
+        let expected = if cut == whole.len() { 6 } else { 1 };
+        assert_eq!(count(&db, "users"), expected, "cut at {} of {}", cut, whole.len());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(&torn).unwrap();
+}
+
+#[test]
+fn an_insert_of_many_is_all_or_nothing_after_a_crash_at_any_byte() {
+    let path = temp_log("many_torn");
+    let before;
+    {
+        let mut db = Database::open(&path, SyncPolicy::Always).unwrap();
+        db.insert("users", person(0)).unwrap();
+        before = fs::metadata(&path).unwrap().len() as usize;
+        let docs = (1..6).map(person).collect();
+        db.insert_many_in("users", docs).unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+
+    let torn = temp_log("many_torn_copy");
+    for cut in before..=whole.len() {
+        fs::write(&torn, &whole[..cut]).unwrap();
+        let db = Database::open(&torn, SyncPolicy::Always).unwrap();
+        let expected = if cut == whole.len() { 6 } else { 1 };
+        assert_eq!(count(&db, "users"), expected, "cut at {} of {}", cut, whole.len());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(&torn).unwrap();
+}
+
+#[test]
+fn an_out_leaves_the_bodies_out_of_events_past_the_budget() {
+    let mut db = Database::new();
+    let doc = |n: i64| {
+        Document::from_pairs(vec![("n", Value::Int(n)), ("text", Value::String("x".repeat(5000)))])
+    };
+    let cost = crate::query::aggregate::document_cost(&doc(1));
+    db.feed = Arc::new(Feed::with_limits("t", 100, 100, cost * 5, Duration::from_secs(3600)));
+    let subscription = db.feed().watch(None).unwrap();
+    db.ensure_collection("c");
+
+    db.replace_all_in("c", (1..=5).map(doc).collect()).unwrap();
+
+    let events = drained(&subscription);
+    assert_eq!(events.len(), 6);
+    let with_body = events.iter().filter(|event| event.doc.fields.contains_key("doc")).count();
+    let left_out = events.iter().filter(|event| event.doc.fields.contains_key("truncated")).count();
+    assert_eq!((with_body, left_out), (2, 3));
+    assert!(events[3].doc.fields.get("op") == Some(&Value::String(String::from("insert"))));
+}
+
+#[test]
+fn a_replica_that_fails_halfway_still_publishes_what_it_applied() {
+    let (from, to) = (temp_log("half_leader"), temp_log("half_replica"));
+    let id = ObjectId::new();
+    let with = |id: &ObjectId, n: i64| {
+        Document::from_pairs(vec![("_id", Value::ObjectId(*id)), ("n", Value::Int(n))])
+    };
+    let bytes = {
+        let mut leader = Database::open(&from, SyncPolicy::Always).unwrap();
+        leader.insert("c", with(&ObjectId::new(), 1)).unwrap();
+        leader.insert("c", with(&id, 2)).unwrap();
+        let (_, end) = leader.mark().unwrap().read();
+        log::read_records_at(&mut fs::File::open(&from).unwrap(), 8, end, 1 << 20).unwrap()
+    };
+    let mut replica = Database::open_replica(&to, SyncPolicy::Always).unwrap();
+    replica.insert("c", with(&id, 9)).unwrap();
+    let subscription = replica.feed().watch(None).unwrap();
+
+    assert!(replica.apply_raw(&bytes).is_err());
+    assert_eq!(ops(&drained(&subscription)), ["insert:c"]);
+    fs::remove_file(&from).unwrap();
+    fs::remove_file(&to).unwrap();
+}
+
+#[test]
+fn a_replica_applies_the_leaders_records_with_the_same_events_and_the_same_bytes() {
+    let (from, to) = (temp_log("replica_leader"), temp_log("replica_copy"));
+    let mut leader = Database::open(&from, SyncPolicy::Always).unwrap();
+    let mut replica = Database::open_replica(&to, SyncPolicy::Always).unwrap();
+    let (watching_leader, watching_replica) = (
+        leader.feed().watch(None).unwrap(),
+        replica.feed().watch(None).unwrap(),
+    );
+
+    leader.insert("users", person(1)).unwrap();
+    leader.insert_many_in("users", vec![person(2), person(3)]).unwrap();
+    leader.update("users", &age_over(2), &add_to_age(10), None).unwrap();
+    leader.create_index("users", "age").unwrap();
+    leader.delete_many("users", &age_over(5), None).unwrap();
+    leader.log_group(vec![
+        Entry::Insert { collection: String::from("more"), doc: person(8) },
+        Entry::Insert { collection: String::from("more"), doc: person(9) },
+    ]).unwrap();
+
+    let (_, end) = leader.mark().unwrap().read();
+    let bytes = log::read_records_at(&mut fs::File::open(&from).unwrap(), 8, end, 1 << 20).unwrap();
+    replica.apply_raw(&bytes).unwrap();
+
+    assert_eq!(count(&replica, "users"), count(&leader, "users"));
+    assert_eq!(count(&replica, "more"), 2);
+    assert_eq!(ops(&drained(&watching_replica)), ops(&drained(&watching_leader)));
+    assert_eq!(replica.mark().unwrap().read().1, end);
+    drop((leader, replica));
+    assert_eq!(fs::read(&from).unwrap(), fs::read(&to).unwrap());
+
+    // what is not whole is refused before anything is changed
+    let mut replica = Database::open_replica(&temp_log("replica_cut"), SyncPolicy::Always).unwrap();
+    assert!(replica.apply_raw(&bytes[..bytes.len() - 1]).is_err());
+    assert_eq!(count(&replica, "users"), 0);
+    assert_eq!(replica.mark().unwrap().read().1, 8);
+    fs::remove_file(&from).unwrap();
+    fs::remove_file(&to).unwrap();
 }

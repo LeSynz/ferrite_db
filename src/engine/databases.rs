@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use super::database::Database;
 use crate::error::Error;
-use crate::storage::log::{ self, Durable, SyncPolicy };
+use crate::storage::log::{ self, Durable, Mark, SyncPolicy };
 
 const MAX_NAME: usize = 64;
 
@@ -19,6 +19,9 @@ const MAX_DATABASES: usize = 256;
 const RESERVED: [&str; 3] = ["admin", "local", "_users"];
 
 pub const USERS_LOG: &str = "_users.log";
+
+// what the users log is called next to the databases, where no database can have the name
+pub const USERS_LOG_NAME: &str = "_users";
 
 fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
@@ -40,11 +43,13 @@ pub fn check_name(name: &str) -> Result<(), Error> {
 pub struct Handle {
     pub db: RwLock<Database>,
     pub durable: Option<Durable>,
+    // lets a replication stream follow the log without taking a lock
+    pub mark: Option<Arc<Mark>>,
 }
 
 impl Handle {
     pub fn empty() -> Handle {
-        Handle { db: RwLock::new(Database::new()), durable: None }
+        Handle { db: RwLock::new(Database::new()), durable: None, mark: None }
     }
 }
 
@@ -52,6 +57,8 @@ impl Handle {
 pub struct Databases {
     dir: Option<PathBuf>,
     policy: SyncPolicy,
+    // a replica keeps the leader's log as it is, so it never compacts
+    replica: bool,
     full: Arc<AtomicBool>,
     map: RwLock<HashMap<String, Arc<Handle>>>,
 }
@@ -66,6 +73,14 @@ fn writing<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 impl Databases {
     pub fn open(dir: &Path, policy: SyncPolicy) -> Result<Databases, Error> {
+        Databases::open_as(dir, policy, false)
+    }
+
+    pub fn open_replica(dir: &Path, policy: SyncPolicy) -> Result<Databases, Error> {
+        Databases::open_as(dir, policy, true)
+    }
+
+    fn open_as(dir: &Path, policy: SyncPolicy, replica: bool) -> Result<Databases, Error> {
         fs
             ::create_dir_all(dir)
             .map_err(|e| {
@@ -80,6 +95,7 @@ impl Databases {
         let databases = Databases {
             dir: Some(dir.to_path_buf()),
             policy,
+            replica,
             full: Arc::new(AtomicBool::new(false)),
             map: RwLock::new(HashMap::new()),
         };
@@ -104,7 +120,7 @@ impl Databases {
             }
             let name = name.to_string();
             let started = Instant::now();
-            let handle = databases.load(&path)?;
+            let handle = databases.load(&name, &path)?;
             let (replayed, documents) = reading(&handle.db).recovered();
             println!(
                 "recovered {}: {} log entries replayed, {} documents, {} ms",
@@ -123,16 +139,22 @@ impl Databases {
         Databases {
             dir: None,
             policy: SyncPolicy::Always,
+            replica: false,
             full: Arc::new(AtomicBool::new(false)),
             map: RwLock::new(HashMap::new()),
         }
     }
 
-    fn load(&self, path: &Path) -> Result<Arc<Handle>, Error> {
-        let mut db = Database::open(path, self.policy)?;
+    fn load(&self, name: &str, path: &Path) -> Result<Arc<Handle>, Error> {
+        let mut db = if self.replica {
+            Database::open_replica(path, self.policy)?
+        } else {
+            Database::open(path, self.policy)?
+        };
+        db.set_name(name);
         db.share_full_flag(self.full.clone());
-        let durable = db.durable();
-        Ok(Arc::new(Handle { db: RwLock::new(db), durable }))
+        let (durable, mark) = (db.durable(), db.mark());
+        Ok(Arc::new(Handle { db: RwLock::new(db), durable, mark }))
     }
 
     pub fn full_flag(&self) -> Arc<AtomicBool> {
@@ -156,15 +178,28 @@ impl Databases {
             return Err(Error::limit(format!("there can be at most {} databases", MAX_DATABASES)));
         }
         let handle = match &self.dir {
-            Some(dir) => self.load(&dir.join(format!("{}.log", name)))?,
+            Some(dir) => self.load(name, &dir.join(format!("{}.log", name)))?,
             None => {
                 let mut db = Database::new();
+                db.set_name(name);
                 db.share_full_flag(self.full.clone());
-                Arc::new(Handle { db: RwLock::new(db), durable: None })
+                Arc::new(Handle { db: RwLock::new(db), durable: None, mark: None })
             }
         };
         map.insert(name.to_string(), handle.clone());
         Ok(handle)
+    }
+
+    // None for a server with no data directory, which has no logs
+    pub fn log_path(&self, name: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        Some(
+            if name == USERS_LOG_NAME {
+                dir.join(USERS_LOG)
+            } else {
+                dir.join(format!("{}.log", name))
+            }
+        )
     }
 
     pub fn names(&self) -> Vec<String> {

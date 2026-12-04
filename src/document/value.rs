@@ -16,11 +16,31 @@ pub enum Value {
     ObjectId(ObjectId),
     // milliseconds since 1970, in UTC
     Date(i64),
+    Regex(Box<RegexValue>),
     Array(Vec<Value>),
     Document(Document),
 }
 
+// options are some of i, m, s and x, sorted, so two equal regexes are ==. Boxed to keep Value small
+#[derive(Clone, PartialEq)]
+pub struct RegexValue {
+    pub pattern: String,
+    pub options: String,
+}
+
 impl Value {
+    // None if the options are anything but i, m, s and x
+    pub fn regex(pattern: &str, options: &str) -> Option<Value> {
+        if !options.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
+            return None;
+        }
+        let mut options: Vec<char> = options.chars().collect();
+        options.sort_unstable();
+        options.dedup();
+        let (pattern, options) = (pattern.to_string(), options.into_iter().collect());
+        Some(Value::Regex(Box::new(RegexValue { pattern, options })))
+    }
+
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
@@ -55,6 +75,9 @@ impl Value {
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::ObjectId(a), Value::ObjectId(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
+            (Value::Regex(a), Value::Regex(b)) => {
+                a.pattern.cmp(&b.pattern).then_with(|| a.options.cmp(&b.options))
+            }
             (Value::Array(a), Value::Array(b)) => {
                 for (x, y) in a.iter().zip(b) {
                     let order = x.sort_cmp(y);
@@ -97,6 +120,7 @@ impl Value {
             Value::ObjectId(_) => 5,
             Value::Bool(_) => 6,
             Value::Date(_) => 7,
+            Value::Regex(_) => 8,
         }
     }
 
